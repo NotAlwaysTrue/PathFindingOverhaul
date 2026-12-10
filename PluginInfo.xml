@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<PluginInfos notsyncedinmultiplayer="false" >
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Windows/Server/PathFindingReworkServer.dll" platforms="Windows" targets="Server" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Windows/Server/Clipper2Lib.dll" platforms="Windows" targets="Server" />
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Windows/Client/PathFindingReworkClient.dll" platforms="Windows" targets="Client" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Windows/Client/Clipper2Lib.dll" platforms="Windows" targets="Client" />
+
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Linux/Server/PathFindingReworkServer.dll" platforms="Linux" targets="Server" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Linux/Server/Clipper2Lib.dll" platforms="Linux" targets="Server" />
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Linux/Client/PathFindingReworkClient.dll" platforms="Linux" targets="Client" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Linux/Client/Clipper2Lib.dll" platforms="Linux" targets="Client" />
+
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Mac/Server/PathFindingReworkServer.dll" platforms="Mac" targets="Server" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Mac/Server/Clipper2Lib.dll" platforms="Mac" targets="Server" />
+  <MainAssemblyInfo assemblypath="%ModDir%/bin/Mac/Client/PathFindingReworkClient.dll" platforms="Mac" targets="Client" />
+  <ExtraAssemblyInfo assemblypath="%ModDir%/bin/Mac/Client/Clipper2Lib.dll" platforms="Mac" targets="Client" />
+</PluginInfos>

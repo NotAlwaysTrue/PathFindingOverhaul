@@ -1,0 +1,158 @@
+using Barotrauma;
+using Clipper2Lib;
+using FarseerPhysics;
+using FarseerPhysics.Collision.Shapes;
+using FarseerPhysics.Dynamics;
+using Microsoft.Xna.Framework;
+
+namespace PathFindingRework;
+
+// Coordinates are relative to the rigid body. Its transform is the only part
+// that changes after the round's clearance meshes have been prepared.
+internal sealed class MovingSurface
+{
+    internal readonly Body Body;
+    private readonly Vector2[][] polygons;
+    private readonly Vector2 min, max;
+    internal bool Active => Body.World != null && Body.Enabled;
+    internal Vector2 Position => ConvertUnits.ToDisplayUnits(Body.Position);
+    internal Vector2 Center => ToWorld((min+max)*0.5f);
+    private readonly float radius;
+    internal float Radius => radius;
+    internal bool Overlaps(Vector2 lo,Vector2 hi)
+    {
+        var p = Center;
+        return Active && p.X+radius >= lo.X && p.X-radius <= hi.X && p.Y+radius >= lo.Y && p.Y-radius <= hi.Y;
+    }
+    internal Vector2 ToWorld(Vector2 p) => ConvertUnits.ToDisplayUnits(Body.GetWorldPoint(ConvertUnits.ToSimUnits(p)));
+    internal Vector2 ToLocal(Vector2 p) => ConvertUnits.ToDisplayUnits(Body.GetLocalPoint(ConvertUnits.ToSimUnits(p)));
+
+    internal MovingSurface(Body body)
+    {
+        Body = body;
+        polygons = body.FixtureList.Where(f => !f.IsSensor).Select(f => f.Shape).OfType<PolygonShape>()
+            .Select(p => p.Vertices.Select(ConvertUnits.ToDisplayUnits).ToArray()).ToArray();
+        min = new(float.PositiveInfinity);
+        max = new(float.NegativeInfinity);
+        foreach (var polygon in polygons)
+            foreach (var vertex in polygon)
+            { min = Vector2.Min(min,vertex); max = Vector2.Max(max,vertex); }
+        radius = Vector2.Distance(min,max)*0.5f;
+    }
+
+    internal bool Near(Vector2 point, float margin)
+    {
+        Vector2 p = ToLocal(point);
+        return p.X >= min.X-margin && p.X <= max.X+margin && p.Y >= min.Y-margin && p.Y <= max.Y+margin;
+    }
+
+    internal Paths64 Shell(AgentShape agent)
+    {
+        if (polygons.Length == 0) { return []; }
+        float radius = Math.Max(agent.Low.Length(),agent.High.Length());
+        float margin = ExteriorObstacles.ShellMargin + radius;
+        Vector2 lo = agent.Low, hi = agent.High;
+        if (!Body.FixedRotation || Body.Rotation != 0)
+        { lo = new(-radius); hi = new(radius); }
+        var solids = new Paths64(polygons.Select(p => MeshMath.Expand(p,lo,hi)));
+        return Clipper.Difference(new Paths64 { MeshMath.Box(min.X-margin,min.Y-margin,max.X+margin,max.Y+margin) },
+            solids,FillRule.NonZero);
+    }
+}
+
+internal sealed partial class NavigationWorld
+{
+    private readonly Dictionary<Body,MovingSurface> movingSurfaces = new();
+    private readonly List<MovingSurface> mobileTerrain = new();
+    private readonly Dictionary<(int X,int Y),List<MovingSurface>> fixedIce = new();
+    private readonly Dictionary<object,List<(RegionKey Key,AgentShape Shape)>> ownedMeshes = new();
+    private World? observedWorld;
+    internal IEnumerable<MovingSurface> MovingSurfaces => mobileTerrain;
+    internal bool IsMovingSurface(Body body) => movingSurfaces.ContainsKey(body);
+    internal bool MovingObstacleNear(Vector2 lo,Vector2 hi)
+    {
+        foreach (var surface in mobileTerrain)
+        { if (surface.Overlaps(lo,hi)) { return true; } }
+        if (fixedIce.Count == 0) { return false; }
+        var min = RegionKey.Ocean(lo); var max = RegionKey.Ocean(hi);
+        for (int x=min.X; x<=max.X; x++)
+            for (int y=min.Y; y<=max.Y; y++)
+                if (fixedIce.TryGetValue((x,y),out var candidates))
+                    foreach (var surface in candidates)
+                    { if (surface.Overlaps(lo,hi)) { return true; } }
+        return false;
+    }
+
+    private void PrepareMovingSurfaces(Level loaded)
+    {
+        observedWorld = GameMain.World;
+        observedWorld.BodyRemoved += OnBodyRemoved;
+        var wallBodies = loaded.ExtraWalls.Select(w => w.Body).Where(b => b != null).ToHashSet();
+        var iceBodies = loaded.ExtraWalls.OfType<DestructibleLevelWall>().Where(w => !w.Destroyed).Select(w => w.Body).ToHashSet();
+        foreach (var body in observedWorld.BodyList)
+        {
+            if (body.BodyType == BodyType.Static && !iceBodies.Contains(body) || !(wallBodies.Contains(body) || body.UserData is LevelObject) ||
+                !body.FixtureList.Any(f => !f.IsSensor && f.Shape is PolygonShape)) { continue; }
+            var surface = new MovingSurface(body);
+            movingSurfaces.Add(body,surface);
+            if (body.BodyType != BodyType.Static) { mobileTerrain.Add(surface); continue; }
+            var min = RegionKey.Ocean(surface.Center-new Vector2(surface.Radius));
+            var max = RegionKey.Ocean(surface.Center+new Vector2(surface.Radius));
+            for (int x=min.X; x<=max.X; x++)
+                for (int y=min.Y; y<=max.Y; y++)
+                {
+                    if (!fixedIce.TryGetValue((x,y),out var list)) { fixedIce[(x,y)] = list = []; }
+                    list.Add(surface);
+                }
+        }
+    }
+
+    private void OnBodyRemoved(World sender,Body body)
+    {
+        if (!movingSurfaces.Remove(body,out var surface)) { return; }
+        if (!mobileTerrain.Remove(surface))
+        {
+            var min = RegionKey.Ocean(surface.Center-new Vector2(surface.Radius));
+            var max = RegionKey.Ocean(surface.Center+new Vector2(surface.Radius));
+            for (int x=min.X; x<=max.X; x++)
+                for (int y=min.Y; y<=max.Y; y++)
+                    if (fixedIce.TryGetValue((x,y),out var list))
+                    { list.Remove(surface); if (list.Count == 0) { fixedIce.Remove((x,y)); } }
+        }
+        RemoveOwnedMeshes(surface);
+    }
+
+    internal void RemoveSubmarine(Submarine sub)
+    {
+        RemoveOwnedMeshes(sub);
+        ExteriorObstacles.Remove(sub);
+        stairs.Remove(sub);
+        adjacentRooms.Clear();
+        foreach (var port in dockingAnchors.Keys.Where(p => p.Item.Submarine == sub).ToArray()) { dockingAnchors.Remove(port); }
+        foreach (var hull in dockingRooms.Keys.Where(h => h.Submarine == sub).ToArray()) { dockingRooms.Remove(hull); }
+        outsideGaps.Clear();
+    }
+
+    private void RemoveOwnedMeshes(object owner)
+    {
+        if (!ownedMeshes.Remove(owner,out var keys)) { return; }
+        foreach (var id in keys)
+        {
+            if (!regions.Remove(id,out var entry)) { continue; }
+            var region = entry.Mesh;
+            region.Obsolete = true;
+            foreach (var index in shellIndexes.Values)
+            {
+                if (!index.Shells.Remove(region,out var contacts)) { continue; }
+                index.Offsets.Remove(region);
+                foreach (var c in contacts)
+                {
+                    if (index.Tiles.TryGetValue(c.Tile,out var list))
+                    { list.Remove(c); if (list.Count == 0) { index.Tiles.Remove(c.Tile); } }
+                }
+            }
+            foreach (var map in bakedReach.Values)
+                foreach (var island in region.Islands) { map.Known.Remove(island); }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+﻿using Barotrauma;
+using Barotrauma.Plugins;
+using HarmonyLib;
+
+namespace PathFindingRework;
+
+public sealed partial class PathFindingRework : IBarotraumaPlugin
+{
+    private readonly Harmony harmony = new("NotAlwaysTrue.PathFindingRework");
+    internal static IDebugConsole Console { get; private set; } = null!;
+    internal static IGameNetwork Network { get; private set; } = null!;
+    private bool ready;
+
+    public void Init() { }
+
+    public void OnContentLoaded()
+    {
+        ResetRound();
+        if (Level.Loaded is { Generating: false } level) { LegacyNavigationPoints.RemoveNavigationPoints(level); }
+        if (ready) { return; }
+        Console = PluginServiceProvider.GetService<IDebugConsole>();
+        Network = PluginServiceProvider.GetService<IGameNetwork>();
+        harmony.PatchAll(typeof(PathFindingRework).Assembly);
+        PluginServiceProvider.GetService<ISimpleHookService>().RegisterHook<PluginRoundStartedDelegate>(PrepareNavigation);
+        Network.RegisterNetworkHeaders<DebugHeader>();
+        InitPlatform();
+        RegisterDebugCommands();
+        ready = true;
+    }
+
+    public void Dispose()
+    {
+        harmony.UnpatchSelf();
+        if (ready)
+        {
+            PluginServiceProvider.GetService<ISimpleHookService>().DeregisterHook<PluginRoundStartedDelegate>(PrepareNavigation);
+            DeregisterDebugCommands();
+            DisposePlatform();
+        }
+        ready = false;
+        ResetRound();
+    }
+
+    private static void PrepareNavigation(GameSession session) => NavigationWorld.Instance.PrepareRound();
+
+    internal static void ResetRound()
+    {
+        LegacyNavigationPoints.Clear();
+        NavigationWorld.Instance.Clear();
+        Navigator.Reset();
+        Swimming.Clear();
+        LegacySearch.Calls = 0;
+        SimulationTime.Clear();
+        ResetPlatform();
+    }
+
+    static partial void InitPlatform();
+    static partial void DisposePlatform();
+    static partial void ResetPlatform();
+}
