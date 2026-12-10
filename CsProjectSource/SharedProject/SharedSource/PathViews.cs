@@ -92,15 +92,27 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool Allowed(RoutePoint n) => (filter == null || filter(View(n))) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);
 
-    internal float Step(RoutePoint a, RoutePoint b)
+    internal float Step(RoutePoint a, RoutePoint b, RoutePoint? passageApproach = null)
     {
         float exposure = ConvertUnits.ToSimUnits(Vector2.Distance(a.World,b.World));
         if (DistanceOnly) { return exposure; }
+        Vector2? approach = null;
+        if (b.Gap?.ConnectedDoor is Door door)
+        {
+            RoutePoint source = passageApproach ?? a;
+            Vector2 offset = source.World - door.Item.WorldPosition;
+            if (Math.Abs(door.IsHorizontal ? offset.Y : offset.X) < 2)
+            {
+                approach = source.Region.Key.Hull?.WorldPosition ?? 2 * door.Item.WorldPosition - b.World;
+            }
+            else { approach = source.World; }
+        }
+        using var doorApproach = new DoorApproachPenalty.Scope(approach);
         var single = finder.GetSingleNodePenalty;
         float? singleCost = single == null ? 0f : single(View(b));
         if (singleCost == null || filter != null && !filter(View(b)))
         {
-            BlockedReason = b.Gap?.ConnectedDoor is Door door ? $"Door {door.Item.ID} rejected by access or node filter" : "Node filter or single-node callback rejected passage";
+            BlockedReason = b.Gap?.ConnectedDoor is Door blockedDoor ? $"Door {blockedDoor.Item.ID} rejected by access or node filter" : "Node filter or single-node callback rejected passage";
             return float.PositiveInfinity;
         }
         float? penalty = !vanillaHelm && finder.GetNodePenalty != null ? finder.GetNodePenalty(View(a),View(b)) : singleCost;

@@ -143,6 +143,50 @@ internal static class RouteInvalidation
     }
 }
 
+[HarmonyPatch]
+internal static class DoorApproachPenalty
+{
+    [ThreadStatic] private static Vector2? approach;
+
+    internal readonly struct Scope : IDisposable
+    {
+        private readonly Vector2? previous;
+
+        internal Scope(Vector2? position)
+        {
+            previous = approach;
+            approach = position;
+        }
+
+        public void Dispose() => approach = previous;
+    }
+
+    // The native door-button filter is a closure inside GetSingleNodePenalty.
+    static MethodBase TargetMethod() => typeof(IndoorsSteeringManager).GetNestedTypes(BindingFlags.NonPublic)
+        .SelectMany(AccessTools.GetDeclaredMethods)
+        .Single(m => m.Name == "<GetSingleNodePenalty>b__0" &&
+            m.GetParameters() is [{ ParameterType: Type parameter }] && parameter == typeof(Controller));
+
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var character = AccessTools.DeclaredField(typeof(IndoorsSteeringManager), "character");
+        var getter = AccessTools.PropertyGetter(typeof(Entity), nameof(Entity.WorldPosition));
+        var replacement = AccessTools.DeclaredMethod(typeof(DoorApproachPenalty), nameof(ApproachPosition));
+        bool loadsCharacter = false;
+        foreach (var instruction in instructions)
+        {
+            if (loadsCharacter && instruction.Calls(getter))
+            {
+                yield return new CodeInstruction(OpCodes.Call, replacement).MoveLabelsFrom(instruction);
+            }
+            else { yield return instruction; }
+            loadsCharacter = instruction.LoadsField(character);
+        }
+    }
+
+    private static Vector2 ApproachPosition(Character character) => approach ?? character.WorldPosition;
+}
+
 [HarmonyPatch(typeof(MapEntity), nameof(MapEntity.UpdateAll))]
 internal static class GeometryQueue
 {

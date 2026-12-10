@@ -581,9 +581,9 @@ internal sealed partial class NavigationWorld
             var offset = button.Item.WorldPosition - door.Item.WorldPosition;
             if (button.Item.IsHidden || offset.LengthSquared() > MathF.Pow(button.Item.InteractDistance + manager!.GetColliderLength(),2) ||
                 !ISpatialEntity.IsTargetVisible(button.Item,door.Item)) { return false; }
-            var approach = actor.WorldPosition - door.Item.WorldPosition;
-            bool sameSide = door.IsHorizontal ? Math.Sign(offset.Y) == Math.Sign(approach.Y) : Math.Sign(offset.X) == Math.Sign(approach.X);
-            return sameSide || door.Item.GetDirectlyConnectedComponent<MotionSensor>()?.TriggersOn(actor) == true;
+            // This cache is for connectivity. A path search checks the actual
+            // side of approach on each directed crossing.
+            return true;
         }
         bool allowed = manager?.CanAccessDoor(door,ButtonAccessible) == true;
         if (cached && allowed != entry.Allowed) { access.Revision++; }

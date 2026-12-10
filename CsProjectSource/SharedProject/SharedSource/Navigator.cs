@@ -114,8 +114,29 @@ internal static class Navigator
         string cause = previous.Invalidation ?? (previous.Goal is not Vector2 old ? "New route" :
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
         previous.Goal = b; previous.Invalidation = null;
-        var path = Search(a, b, shape, startHull, policy, visibility, $"{cause} ({reason})", currentStairs, currentPath,
-            directSwim: overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks);
+        string description = $"{cause} ({reason})";
+        SteeringPath path;
+        if (endFilter != null && shape.Actor?.AIController is HumanAIController human &&
+            human.ObjectiveManager.GetFirstActiveObjective<AIObjectiveGoTo>() is { Target: Gap leak } approach &&
+            leak.ConnectedWall != null && Vector2.DistanceSquared(leak.WorldPosition, b) < 4)
+        {
+            // A breach is centered in the wall. Its position can be outside every Hull.
+            // Approach it from a linked room without requiring a passage through the breach.
+            SteeringPath? repairPath = null;
+            Vector2 workPosition = b - (shape.Actor.AnimController.AimSourceWorldPos - shape.Actor.WorldPosition);
+            foreach (Hull room in leak.linkedTo.OfType<Hull>().OrderByDescending(h => h == shape.Actor.CurrentHull))
+            {
+                var candidate = Search(a, workPosition, shape, startHull, policy, visibility, description, currentStairs,
+                    currentPath, false, room, approach.CloseEnough);
+                if (!candidate.Unreachable) { repairPath = candidate; break; }
+            }
+            path = repairPath ?? NoPath("No reachable welding position in a room adjoining the leak");
+        }
+        else
+        {
+            path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
+                directSwim: overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks);
+        }
         if (Routes.TryGetValue(path, out var record)) { record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager); }
         Queries++;
         if (path.Unreachable) { Failed++; }
@@ -148,11 +169,12 @@ internal static class Navigator
     }
 
     private static (Face? Face, Vector2 Point) Endpoint(Vector2 p, AgentShape shape, Hull? hint, QueryPolicy policy, bool first, bool visibility,
-        Structure? stairs = null, SteeringPath? current = null, Submarine? preferred = null)
+        Structure? stairs = null, SteeringPath? current = null, Submarine? preferred = null,
+        Hull? workRoom = null, float reach = float.PositiveInfinity)
     {
-        var h = shape.Character ? Hull.FindHull(p, hint) : null;
+        var h = workRoom ?? (shape.Character ? Hull.FindHull(p, hint) : null);
         var world = NavigationWorld.Instance;
-        if (h != null && preferred != null && h.Submarine != preferred && preferred.entityGrid?.GetEntities(p-preferred.Position) is { } nearby)
+        if (workRoom == null && h != null && preferred != null && h.Submarine != preferred && preferred.entityGrid?.GetEntities(p-preferred.Position) is { } nearby)
         {
             foreach (var entity in nearby)
             {
@@ -195,7 +217,8 @@ internal static class Navigator
                 policy.Endpoint(face, point, first) && (!visibility || Visible(p, point, region));
             // Points inside an excluded island must never snap through its wall.
             var occupied = region.Project(p,0.04f,raw:true).Face;
-            if (occupied != null && !world.Reachable(occupied,shape)) { return (null,default); }
+            if (workRoom == null && occupied != null && !world.Reachable(occupied,shape)) { return (null,default); }
+            range = Math.Min(range, reach);
             var best = region.Project(p,range,Allowed,stairs != null || current != null ? Preference : null,raw:true);
             if (best.Face == null || world.Reachable(best.Face,shape)) { return best; }
             return region.Project(p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
@@ -223,11 +246,12 @@ internal static class Navigator
     }
 
     private static SteeringPath Search(Vector2 start, Vector2 end, AgentShape shape, Hull? startHull, QueryPolicy policy, bool visibility, string reason,
-        Structure? currentStairs, SteeringPath? currentPath, bool directSwim)
+        Structure? currentStairs, SteeringPath? currentPath, bool directSwim, Hull? workRoom = null,
+        float reach = float.PositiveInfinity)
     {
         var home = shape.Actor?.CurrentHull?.Submarine ?? shape.Actor?.Submarine;
         var source = Endpoint(start, shape, startHull ?? shape.Actor?.CurrentHull, policy, true, visibility, currentStairs, currentPath,home);
-        var target = Endpoint(end, shape, null, policy, false, visibility, preferred:home);
+        var target = Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
         if (source.Face == null) { return NoPath("No visible traversable start for this agent or start filter"); }
         if (target.Face == null) { return NoPath("No visible traversable destination for this agent or end filter"); }
         RoutePoint src = new(source.Face.Region, source.Point), dst = new(target.Face.Region, target.Point);
@@ -290,7 +314,7 @@ internal static class Navigator
                     float step = policy.Step(v.Node, via);
                     if (!float.IsFinite(step)) { continue; }
                     // Evaluate the transition itself even for a zero-length room-to-room portal.
-                    float crossing = via == landing ? 0 : policy.Step(via, landing);
+                    float crossing = via == landing ? 0 : policy.Step(via, landing, v.Node);
                     float score = v.G + step + crossing;
                     if (!float.IsFinite(score) || best.TryGetValue(state, out previous) && previous <= score) { continue; }
                     best[state] = score;
