@@ -46,13 +46,13 @@ internal static class LegacyNavigationPoints
     // Terrain, modules and docking still use the temporary graph during generation.
     static void Postfix(Level __instance) => RemoveNavigationPoints(__instance);
 
-    internal static void RemoveNavigationPoints(Level level)
+    internal static void RemoveNavigationPoints(Level? level)
     {
         pending.Clear();
         Remove(level, MapEntity.MapEntityList.OfType<WayPoint>());
     }
 
-    private static void Remove(Level level, IEnumerable<WayPoint> candidates)
+    private static void Remove(Level? level, IEnumerable<WayPoint> candidates)
     {
         var removed = candidates.Where(w => !w.Removed && (w.SpawnType & ~SpawnType.Disabled) == SpawnType.Path && !w.Tags.Any()).ToHashSet();
         if (removed.Count == 0) { return; }
@@ -76,9 +76,12 @@ internal static class LegacyNavigationPoints
                 if (removed.Contains(wp)) { wreck.wayPoints[i] = PathViews.Location(wp.WorldPosition, wp.Submarine, wp.CurrentHull); }
             }
         }
-        foreach (var tunnel in level.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
-        foreach (var cave in level.Caves)
-            foreach (var tunnel in cave.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
+        if (level != null)
+        {
+            foreach (var tunnel in level.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
+            foreach (var cave in level.Caves)
+                foreach (var tunnel in cave.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
+        }
         foreach (var point in removed) { point.Remove(); }
     }
 
@@ -88,7 +91,8 @@ internal static class LegacyNavigationPoints
     internal static void Clear() { pending.Clear(); scanCandidates.Clear(); }
     internal static void Flush()
     {
-        if (Level.Loaded is not { Generating: false } level) { return; }
+        var level = Level.Loaded;
+        if (level is not { Generating: false } && !NavigationWorld.Instance.IsEditorTest) { return; }
         if (scanCandidates.Count != 0 && ScanMissions().All(s => s.scanTargets.Count != 0))
         { pending.UnionWith(scanCandidates); scanCandidates.Clear(); }
         if (pending.Count == 0) { return; }
@@ -102,7 +106,7 @@ internal static class LegacyNavigationPoints
         static IEnumerable<MethodBase> TargetMethods() => typeof(WayPoint).GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         static void Postfix(WayPoint __instance)
         {
-            if (Level.Loaded is { Generating: false }) { pending.Add(__instance); }
+            if (Level.Loaded is { Generating: false } || NavigationWorld.Instance.IsEditorTest) { pending.Add(__instance); }
         }
     }
 }

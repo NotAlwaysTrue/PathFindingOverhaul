@@ -21,15 +21,33 @@ public sealed partial class PathFindingRework
         {
             if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; }
         });
+        if (GameMain.SubEditorScreen != null) { InstallEditorMeshButton(GameMain.SubEditorScreen); }
+    }
+
+    // TestSubmarine restores the editor's layer visibility after StartRound.
+    // The submarine and its crew at this point belong to the test session.
+    [HarmonyPatch(typeof(SubEditorScreen),"TestSubmarine")]
+    private static class SubEditorTestStarted
+    {
+        static void Postfix() => PrepareSubEditorTest();
+    }
+
+    static partial void PrepareSubEditorTest()
+    {
+        if (Screen.Selected != GameMain.GameScreen || GameMain.GameSession?.GameMode is not TestGameMode ||
+            Level.Loaded != null || Submarine.MainSub is not { } main) { return; }
+        LegacyNavigationPoints.RemoveNavigationPoints(null);
+        NavigationWorld.Instance.PrepareEditorTest(main);
     }
 
     static partial void DisposePlatform()
     {
         helms.Clear();
+        RemoveEditorMeshButtons();
         if (selection.Target != 0) { Select(0); }
     }
 
-    static partial void ResetPlatform() { selection = new(0, selection.Generation + 1); remoteRoute = null; showingHelms = false; helms.Clear(); MeshPreview.Clear(); }
+    static partial void ResetPlatform() { selection = new(0, selection.Generation + 1); remoteRoute = null; showingHelms = false; helms.Clear(); MeshPreview.Clear(); RemoveTestMeshButton(); }
 
     [HarmonyPatch(typeof(Steering), "UpdateAutoPilot")]
     private static class TrackActiveHelm
@@ -78,7 +96,9 @@ public sealed partial class PathFindingRework
                 if (show) { helms.UnionWith(Powered.PoweredList.OfType<Steering>().Where(s => s.AutoPilot)); }
             }
             if (selection.Target != 0 && (!HumanAIController.DebugAI || Entity.FindEntityByID(selection.Target) == null)) { Select(0); }
-            if (HumanAIController.DebugAI && Screen.Selected is GameScreen or SubEditorScreen && Screen.Selected.Cam is Camera cam)
+            bool showMesh = Screen.Selected is SubEditorScreen || NavigationWorld.Instance.IsEditorTest
+                ? showEditorMesh : HumanAIController.DebugAI;
+            if (showMesh && Screen.Selected is GameScreen or SubEditorScreen && Screen.Selected.Cam is Camera cam)
             {
                 if (selection.Target == 0) { MeshPreview.UpdateDefault(cam); }
                 else { MeshPreview.Update(cam, DebugShape()); }
@@ -92,9 +112,11 @@ public sealed partial class PathFindingRework
     {
         static void Postfix(GameScreen __instance, SpriteBatch spriteBatch)
         {
-            if (!HumanAIController.DebugAI || Screen.Selected != __instance) { return; }
+            bool showMesh = NavigationWorld.Instance.IsEditorTest ? showEditorMesh : HumanAIController.DebugAI;
+            if (Screen.Selected != __instance || (!showMesh && !HumanAIController.DebugAI)) { return; }
             spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.NonPremultiplied, transformMatrix: __instance.Cam.Transform);
-            DrawOverlay(spriteBatch, __instance.Cam);
+            if (showMesh) { DrawNavigationLayer(spriteBatch,__instance.Cam); }
+            if (HumanAIController.DebugAI) { DrawRoutes(spriteBatch,__instance.Cam); }
             spriteBatch.End();
         }
     }
@@ -104,7 +126,7 @@ public sealed partial class PathFindingRework
     {
         static void Postfix(SpriteBatch spriteBatch, bool editing)
         {
-            if (HumanAIController.DebugAI && editing && Screen.Selected is SubEditorScreen editor) { DrawOverlay(spriteBatch, editor.Cam); }
+            if (showEditorMesh && editing && Screen.Selected is SubEditorScreen editor) { DrawNavigationLayer(spriteBatch,editor.Cam); }
         }
     }
 
@@ -119,7 +141,7 @@ public sealed partial class PathFindingRework
         return agent;
     }
 
-    private static void DrawOverlay(SpriteBatch spriteBatch, Camera cam)
+    private static void DrawNavigationLayer(SpriteBatch spriteBatch, Camera cam)
     {
         var view = cam.WorldView;
         var agent = DebugShape();
@@ -137,6 +159,10 @@ public sealed partial class PathFindingRework
             Line(pos - dir, pos + dir, color, width * 2);
             if (cam.Zoom > 0.6f) { GUI.DrawString(spriteBatch, DrawPos(pos), label, Color.White); }
         }
+    }
+
+    private static void DrawRoutes(SpriteBatch spriteBatch,Camera cam)
+    {
         if (selection.Target != 0)
         {
             var target = Entity.FindEntityByID(selection.Target);

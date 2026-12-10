@@ -81,6 +81,7 @@ internal sealed partial class NavigationWorld
     private ReachMap Reachability(AgentShape shape)
     {
         if (frozen) { return BakedProfile(shape) is AgentShape profile ? bakedReach[profile] : emptyReach; }
+        if (IsEditorTest) { return BuildOrigins(shape); }
         if (shape.Vessel is Submarine vessel)
         {
             bool cached = vesselReach.TryGetValue(shape, out var entry);
@@ -116,8 +117,8 @@ internal sealed partial class NavigationWorld
     internal ReachMap BuildOrigins(AgentShape shape)
     {
         var map = new ReachMap { Revision = ++nextReachRevision };
-        var station = level!.StartOutpost;
-        var origin = level.StartPosition;
+        var station = editorTestSub ?? level?.StartOutpost;
+        var origin = level?.StartPosition ?? station!.WorldPosition;
         void SeedRoom(Hull hull, Vector2 point)
         {
             var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape), raw: true);
@@ -220,7 +221,7 @@ internal sealed partial class NavigationWorld
     internal ReachMap? PreviewOrigin(AgentShape shape)
     {
         if (Level.Loaded != level) { Clear(); level = Level.Loaded; }
-        if (level == null) { return null; }
+        if (level == null && !IsEditorTest) { return null; }
         var source = Reachability(shape);
         if (frozen) { return source; }
         if (previewSource != source)

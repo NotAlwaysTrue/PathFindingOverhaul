@@ -52,17 +52,17 @@ internal sealed class MeshPreview
     internal static void Update(Camera cam, AgentShape shape)
     {
         using var timing = new SimulationTime.Section();
-        if (sea.level != null || sea.work != null) { sea.Reset(); }
+        if (sea.level != null || sea.work != null || sea.requested != 0) { sea.Reset(); }
         primary.UpdateLayer(cam,shape,Scope.All,1.5);
     }
 
     internal static void UpdateDefault(Camera cam)
     {
         using var timing = new SimulationTime.Section();
-        bool hasSea = Level.Loaded != null;
+        bool hasSea = Level.Loaded != null || NavigationWorld.Instance.IsEditorTest;
         primary.UpdateLayer(cam,NavigationWorld.Instance.CrewShape,Scope.Vessels,hasSea ? 0.75 : 1.5);
         if (hasSea) { sea.UpdateLayer(cam,AgentShape.Swimmer(32,64),Scope.Sea,0.75); }
-        else if (sea.level != null) { sea.Reset(); }
+        else if (sea.level != null || sea.work != null || sea.requested != 0) { sea.Reset(); }
     }
 
     private void UpdateLayer(Camera cam, AgentShape shape, Scope visible, double budget)
@@ -74,7 +74,7 @@ internal sealed class MeshPreview
         var bounds = new Window(min.X, max.X, min.Y, max.Y);
         if (level != Level.Loaded || agent != shape || scope != visible) { Reset(); level = Level.Loaded; agent = shape; scope = visible; }
         long start = Stopwatch.GetTimestamp();
-        if (NavigationWorld.Instance.Frozen && level != null && requested > 0)
+        if (NavigationWorld.Instance.Frozen && requested > 0)
         {
             if (published != null && !published.OriginStillOpen())
             {
@@ -159,10 +159,10 @@ internal sealed class MeshPreview
             }
         }
         int tile = RegionKey.TileSize;
-        if (scope != Scope.Vessels && Level.Loaded is Level l)
+        if (scope != Scope.Vessels && NavigationWorld.Instance.SeaBounds is { } seaBounds)
         {
-            for (int y = Math.Max(bounds.Bottom, (int)Math.Floor(l.BottomPos / (double)tile)); y <= Math.Min(bounds.Top, l.Size.Y / tile); y++)
-                for (int x = Math.Max(-1, bounds.Left); x <= Math.Min(bounds.Right, l.Size.X / tile); x++)
+            for (int y = Math.Max(bounds.Bottom, seaBounds.Bottom); y <= Math.Min(bounds.Top, seaBounds.Top); y++)
+                for (int x = Math.Max(seaBounds.Left,bounds.Left); x <= Math.Min(bounds.Right,seaBounds.Right); x++)
                 { keys.Add(new(null, x, y)); }
         }
         var visible = keys.ToHashSet();

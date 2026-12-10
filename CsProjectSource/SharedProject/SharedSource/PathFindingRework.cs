@@ -17,7 +17,7 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
     {
         ResetRound();
         if (Level.Loaded is { Generating: false } level) { LegacyNavigationPoints.RemoveNavigationPoints(level); }
-        if (ready) { return; }
+        if (ready) { PrepareSubEditorTest(); return; }
         Console = PluginServiceProvider.GetService<IDebugConsole>();
         Network = PluginServiceProvider.GetService<IGameNetwork>();
         harmony.PatchAll(typeof(PathFindingRework).Assembly);
@@ -26,6 +26,7 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
         InitPlatform();
         RegisterDebugCommands();
         ready = true;
+        PrepareSubEditorTest();
     }
 
     public void Dispose()
@@ -55,6 +56,7 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
     }
 
     static partial void InitPlatform();
+    static partial void PrepareSubEditorTest();
     static partial void DisposePlatform();
     static partial void ResetPlatform();
 }

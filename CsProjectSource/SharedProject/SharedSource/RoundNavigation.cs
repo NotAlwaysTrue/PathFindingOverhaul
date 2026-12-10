@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using HarmonyLib;
+using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
@@ -23,6 +24,10 @@ internal sealed partial class NavigationWorld
     private bool frozen;
     private bool preparing;
     internal bool Frozen => frozen;
+    private Submarine? editorTestSub;
+    internal bool IsEditorTest => editorTestSub != null;
+    internal readonly record struct TileBounds(int Left,int Bottom,int Right,int Top);
+    internal TileBounds? SeaBounds { get; private set; }
     private AgentShape? crewShape;
     internal AgentShape CrewShape => crewShape ??= LoadCrewShape();
 
@@ -63,11 +68,38 @@ internal sealed partial class NavigationWorld
     {
         if (Level.Loaded is not Level loaded) { return; }
         if (frozen && level == loaded) { return; }
+        int size = RegionKey.TileSize;
+        PrepareMeshes(loaded,null,new(-1,(int)Math.Ceiling(loaded.BottomPos/(double)size)-1,loaded.Size.X/size,loaded.Size.Y/size));
+    }
+
+#if CLIENT
+    internal void PrepareEditorTest(Submarine main)
+    {
+        if (frozen && editorTestSub == main) { return; }
+        var low = main.WorldPosition;
+        var high = low;
+        foreach (var sub in Submarine.Loaded)
+        {
+            var r = sub.Borders;
+            low = Vector2.Min(low,sub.WorldPosition+new Vector2(r.Left,r.Y-r.Height));
+            high = Vector2.Max(high,sub.WorldPosition+new Vector2(r.Right,r.Y));
+        }
+        // A submarine test has open water but no generated level boundary.
+        var lo = RegionKey.Ocean(low);
+        var hi = RegionKey.Ocean(high);
+        PrepareMeshes(null,main,new(lo.X-2,lo.Y-2,hi.X+2,hi.Y+2));
+    }
+#endif
+
+    private void PrepareMeshes(Level? loaded,Submarine? testSub,TileBounds bounds)
+    {
         Clear();
         level = loaded;
+        editorTestSub = testSub;
+        SeaBounds = bounds;
         preparing = true;
         ExteriorObstacles.PrepareMobile();
-        PrepareMovingSurfaces(loaded);
+        if (loaded != null) { PrepareMovingSurfaces(loaded); }
         foreach (var port in DockingPort.List)
         {
             if (port.Door?.LinkedGap is not Gap gap || gap.linkedTo.OfType<Hull>().FirstOrDefault(h =>
@@ -92,8 +124,8 @@ internal sealed partial class NavigationWorld
         {
             if (sub.Info.Type != SubmarineType.Player &&
                 !Item.ItemList.Any(i => i.Submarine == sub && i.GetComponent<Steering>()?.AutoPilot == true)) { continue; }
-            var bounds = sub.GetDockedBorders();
-            profiles.Add(new(bounds.Left,bounds.Y - bounds.Height,bounds.Right,bounds.Y,false,sub));
+            var vesselBounds = sub.GetDockedBorders();
+            profiles.Add(new(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub));
         }
         // Late spawns and mod callers select a precomputed envelope that contains
         // their collider. They cannot allocate a new mesh during gameplay.
@@ -118,21 +150,19 @@ internal sealed partial class NavigationWorld
         }
         foreach (var profile in profiles)
         {
-            if (preparedProfiles.Add(profile)) { PrepareProfile(loaded,profile); }
+            if (preparedProfiles.Add(profile)) { PrepareProfile(bounds,profile); }
         }
         PreparationMilliseconds += timer.Elapsed.TotalMilliseconds;
         preparing = false;
         frozen = true;
     }
 
-    private void PrepareProfile(Level loaded, AgentShape shape)
+    private void PrepareProfile(TileBounds bounds, AgentShape shape)
     {
-        int size = RegionKey.TileSize;
-        int bottom = (int)Math.Ceiling(loaded.BottomPos / (double)size) - 1;
         var regions = new List<Region>();
-        for (int y = bottom; y <= loaded.Size.Y / size; y++)
+        for (int y = bounds.Bottom; y <= bounds.Top; y++)
         {
-            for (int x = -1; x <= loaded.Size.X / size; x++)
+            for (int x = bounds.Left; x <= bounds.Right; x++)
             { regions.Add(Geometry(new(null,x,y),shape)); }
         }
         PrepareShells(shape,regions);

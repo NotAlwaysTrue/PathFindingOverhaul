@@ -61,6 +61,8 @@ internal sealed partial class NavigationWorld
         adjacentRooms.Clear();
         preparedProfiles.Clear();
         crewShape = null;
+        editorTestSub = null;
+        SeaBounds = null;
         profileMatches.Clear();
         bakedReach.Clear();
         shellIndexes.Clear();
@@ -177,7 +179,7 @@ internal sealed partial class NavigationWorld
     internal bool Reachable(Face face, AgentShape shape)
     {
         if (!face.Allows(shape)) { return false; }
-        if (level == null) { return true; }
+        if (level == null && !IsEditorTest) { return true; }
         var origins = Reachability(shape);
         return frozen && face.Region.Key.IsShell ? ShellReachable(face.Island,shape,origins) :
             ReachedFromStart(face.Island,shape,origins);
@@ -481,8 +483,10 @@ internal sealed partial class NavigationWorld
         }
         return true;
     }
-    private static bool InBounds(RegionKey k, Vector2 start, Vector2 end)
+    private bool InBounds(RegionKey k, Vector2 start, Vector2 end)
     {
+        if (SeaBounds is { } bounds)
+        { return k.X>=bounds.Left && k.X<=bounds.Right && k.Y>=bounds.Bottom && k.Y<=bounds.Top; }
         int size = RegionKey.TileSize;
         if (Level.Loaded is Level l)
         { return k.X >= -1 && k.X * size <= l.Size.X && k.Y * size <= l.Size.Y && (k.Y + 1) * size >= l.BottomPos; }
