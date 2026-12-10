@@ -1,6 +1,10 @@
 ﻿using Barotrauma;
 using Barotrauma.Plugins;
 using HarmonyLib;
+using System.Runtime.CompilerServices;
+
+[assembly: IgnoresAccessChecksTo("Barotrauma")]
+[assembly: IgnoresAccessChecksTo("DedicatedServer")]
 
 namespace PathFindingRework;
 
