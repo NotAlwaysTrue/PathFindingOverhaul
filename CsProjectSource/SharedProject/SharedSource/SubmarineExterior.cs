@@ -23,10 +23,10 @@ internal sealed partial class NavigationWorld
     }
     private readonly Dictionary<(int,int,int,int,bool,Submarine?),ShellIndex> shellIndexes = new();
 
-    private ShellIndex? GetShellIndex(AgentShape shape)
+    private ShellIndex GetShellIndex(AgentShape shape)
     {
-        if (frozen && BakedProfile(shape) is AgentShape profile) { shape = profile; }
-        if (!shellIndexes.TryGetValue((shape.Left,shape.Bottom,shape.Right,shape.Top,shape.Character,shape.Vessel),out var index)) { return null; }
+        var key = (shape.Left,shape.Bottom,shape.Right,shape.Top,shape.Character,shape.Vessel);
+        if (!shellIndexes.TryGetValue(key,out var index)) { shellIndexes.Add(key,index = BuildShellIndex(shape)); }
         if (index.Checked == Timing.TotalTime) { return index; }
         index.Checked = Timing.TotalTime;
         foreach (var (region,contacts) in index.Shells)
@@ -49,34 +49,29 @@ internal sealed partial class NavigationWorld
         return index;
     }
 
-    private void PrepareShells(AgentShape shape,List<Region> regions)
+    private ShellIndex BuildShellIndex(AgentShape shape)
     {
-        var key = (shape.Left,shape.Bottom,shape.Right,shape.Top,shape.Character,shape.Vessel);
-        if (!shellIndexes.TryGetValue(key,out var index))
+        var index = new ShellIndex();
+        var frames = Submarine.Loaded.Where(s => !ExteriorObstacles.IsFixedScene(s) &&
+                (shape.Character || shape.Vessel != null && !shape.Vessel.IsConnectedTo(s)))
+            .Select(RegionKey.Shell).Concat(MovingSurfaces.Select(s => new RegionKey(null,0,0,Surface:s)));
+        foreach (var frame in frames)
         {
-            shellIndexes[key] = index = new();
-            var frames = Submarine.Loaded.Where(s => !ExteriorObstacles.IsFixedScene(s) &&
-                    (shape.Character || shape.Vessel != null && !shape.Vessel.IsConnectedTo(s)))
-                .Select(RegionKey.Shell).Concat(MovingSurfaces.Select(s => new RegionKey(null,0,0,Surface:s)));
-            foreach (var frame in frames)
+            var region = Geometry(frame,shape);
+            if (region.Boundary.Count == 0) { continue; }
+            var points = region.Boundary.SelectMany(e => new[]{e.Edge.A,e.Edge.B}).ToArray();
+            float left=points.Min(p=>p.X),right=points.Max(p=>p.X),bottom=points.Min(p=>p.Y),top=points.Max(p=>p.Y);
+            var contacts = new List<SeaContact>();
+            foreach (var (face,edge) in region.Boundary)
             {
-                var region = Geometry(frame,shape);
-                if (region.Boundary.Count == 0) { continue; }
-                var points = region.Boundary.SelectMany(e => new[]{e.Edge.A,e.Edge.B}).ToArray();
-                float left=points.Min(p=>p.X),right=points.Max(p=>p.X),bottom=points.Min(p=>p.Y),top=points.Max(p=>p.Y);
-                var contacts = new List<SeaContact>();
-                foreach (var (face,edge) in region.Boundary)
-                {
-                    if (!(edge.A.X==edge.B.X && (edge.A.X==left || edge.A.X==right)) &&
-                        !(edge.A.Y==edge.B.Y && (edge.A.Y==bottom || edge.A.Y==top))) { continue; }
-                    int count = Math.Max(1,(int)Math.Ceiling(Vector2.Distance(edge.A,edge.B)/512));
-                    for (int i=0;i<count;i++) { contacts.Add(new(face,Vector2.Lerp(edge.A,edge.B,(i+0.5f)/count))); }
-                }
-                index.Shells.Add(region,contacts);
+                if (!(edge.A.X==edge.B.X && (edge.A.X==left || edge.A.X==right)) &&
+                    !(edge.A.Y==edge.B.Y && (edge.A.Y==bottom || edge.A.Y==top))) { continue; }
+                int count = Math.Max(1,(int)Math.Ceiling(Vector2.Distance(edge.A,edge.B)/512));
+                for (int i=0;i<count;i++) { contacts.Add(new(face,Vector2.Lerp(edge.A,edge.B,(i+0.5f)/count))); }
             }
+            index.Shells.Add(region,contacts);
         }
-        regions.AddRange(index.Shells.Keys);
-        GetShellIndex(shape);
+        return index;
     }
 
     internal RegionKey OpenWaterKey(Vector2 point,AgentShape shape,Submarine? preferred=null)
@@ -145,7 +140,7 @@ internal sealed partial class NavigationWorld
         foreach (var (gap,hull) in openings)
         {
             var room = Geometry(RegionKey.Room(hull),shape);
-            if (room.PassagesFor(shape).TryGetValue(gap,out var anchor) && origins.Known.GetValueOrDefault(anchor.Face.Island) &&
+            if (PassageAnchors(room,shape).TryGetValue(gap,out var anchor) && origins.Known.GetValueOrDefault(anchor.Face.Island) &&
                 Usable(gap,0,shape) && ThroughGap(anchor.Face,gap,hull,shape) is Crossing exit &&
                 exit.To.Island == island) { return true; }
         }

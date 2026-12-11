@@ -546,7 +546,7 @@ internal static class ExploreCandidates
     {
         var c = objective.character;
         var result = new List<WayPoint>();
-        var shape = AgentShape.Swimmer(c.AIController.MinGapSize, c.AIController.MinGapSize);
+        var shape = AgentShape.ForCharacter(c.AIController);
         int scale = RegionKey.TileSize;
         var origin = RegionKey.Ocean(c.WorldPosition);
         int range = (int)Math.Ceiling((double)AIObjectiveExploreOutside.MaxTargetDistance / scale);

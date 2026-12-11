@@ -44,7 +44,8 @@ internal sealed partial class NavigationWorld
 
     private BreachIndex? GetBreachIndex(AgentShape shape)
     {
-        if (!frozen || breachedWalls.Count == 0 || !shape.Character || BakedProfile(shape) is not AgentShape profile) { return null; }
+        if (!frozen || breachedWalls.Count == 0 || !shape.Character) { return null; }
+        var profile = Profile(shape);
         if (breachIndexes.TryGetValue(profile,out var index)) { return index; }
         index = new();
         foreach (var wall in breachedWalls)
@@ -92,7 +93,7 @@ internal sealed partial class NavigationWorld
 
     private void ExtendDockReachability(AgentShape profile, BreachIndex index)
     {
-        var original = bakedReach[profile].Known;
+        var original = Reachability(profile).Known;
         var frontier = new Queue<FaceIsland>();
         foreach (var (from,exits) in index.Faces)
         {
@@ -103,10 +104,8 @@ internal sealed partial class NavigationWorld
         {
             foreach (var from in island.Faces)
             {
-                if (from.ExitsFor(profile) is { } baked)
-                {
-                    foreach (var exit in baked) { Connect(from,exit); }
-                }
+                var center = from.Region.ToWorld(from.Center);
+                foreach (var exit in StaticExits(from,profile,center,center)) { Connect(from,exit); }
                 if (index.Faces.TryGetValue(from,out var exits))
                 {
                     foreach (var exit in exits) { Connect(from,exit); }

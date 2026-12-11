@@ -80,7 +80,20 @@ internal sealed partial class NavigationWorld
 
     private ReachMap Reachability(AgentShape shape)
     {
-        if (frozen) { return BakedProfile(shape) is AgentShape profile ? bakedReach[profile] : emptyReach; }
+        if (frozen)
+        {
+            var profile = Profile(shape);
+            if (bakedReach.TryGetValue(profile,out var exact)) { return exact; }
+            HashSet<FaceIsland> dockingIslands = new();
+            if (profile.Character)
+            {
+                foreach (var _ in TraceDockingIslands(profile,dockingIslands)) { }
+            }
+            exact = BuildOriginsForProfile(profile,dockingIslands.Contains);
+            foreach (var island in dockingIslands) { exact.Known.TryAdd(island,true); }
+            bakedReach.Add(profile,exact);
+            return exact;
+        }
         if (IsEditorTest) { return BuildOrigins(shape); }
         if (shape.Vessel is Submarine vessel)
         {
@@ -215,7 +228,8 @@ internal sealed partial class NavigationWorld
             {
                 foreach (var n in f.Neighbors)
                 { if (n.Face.Island != current && n.Face.Allows(shape)) { Visit(n.Face,current); } }
-                foreach (var c in Crossings(f, shape, shape.Right - shape.Left, map.Origin, map.Origin, upstream: true))
+                foreach (var c in Crossings(f,shape,shape.Right - shape.Left,map.Origin,map.Origin,
+                    upstream:true,ignoreDoorAccess:frozen))
                 { if (c.To.Allows(shape)) { Visit(c.To, current); } }
                 yield return true;
             }
@@ -252,8 +266,7 @@ internal sealed partial class NavigationWorld
                 int current = stamp.ToHashCode();
                 if (current != portPositions) { portPositions = current; outsideGaps.Clear(); }
             }
-            if (BakedProfile(shape) is not AgentShape profile) { return null; }
-            shape = profile;
+            shape = Profile(shape);
         }
         if (!outsideGaps.TryGetValue(shape, out var byTile))
         {
@@ -261,7 +274,7 @@ internal sealed partial class NavigationWorld
             foreach (var gap in Gap.GapList)
             {
                 if (gap.IsRoomToRoom || gap.linkedTo.OfType<Hull>().FirstOrDefault() is not Hull hull) { continue; }
-                if (ExteriorObstacles.IsFixedScene(hull.Submarine)) { continue; }
+                if (!frozen && !preparing && ExteriorObstacles.IsFixedScene(hull.Submarine)) { continue; }
                 var key = OpenWaterKey(OutsidePoint(gap,hull,shape),shape,hull.Submarine);
                 if (!byTile.TryGetValue(key, out var list)) { byTile[key] = list = []; }
                 list.Add((gap, hull));

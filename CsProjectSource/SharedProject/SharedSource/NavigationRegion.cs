@@ -111,10 +111,9 @@ internal sealed class Region
     internal readonly List<Ladder> Ladders = new();
     internal readonly Dictionary<Gap,PassageAnchor> Passages = new();
     private Dictionary<Gap,PassageAnchor>? crouchPassages;
+    internal bool PassagesPrepared, CrouchPassagesPrepared;
     internal Dictionary<Gap,PassageAnchor> PassagesFor(AgentShape shape) =>
         shape.Crouches ? crouchPassages ??= new() : Passages;
-    // Permanent room entrances are attached to the actual world tile face.
-    internal Dictionary<Face,List<(Gap Gap,Hull Hull)>>? FixedEntrances;
     internal readonly List<(Structure Stair, Portal Segment)> StairRuns = new();
     internal readonly Dictionary<Face, List<(Face To, Vector2 Start, Vector2 End, Structure Platform)>> Drops = new();
     private readonly List<(Vector2 Top, Structure Platform)> platformTops = new();

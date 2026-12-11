@@ -8,10 +8,8 @@ namespace PathFindingRework;
 
 internal sealed partial class NavigationWorld
 {
-    private readonly HashSet<AgentShape> preparedProfiles = new();
-    private readonly Dictionary<AgentShape,AgentShape?> profileMatches = new();
     private readonly Dictionary<AgentShape,ReachMap> bakedReach = new();
-    private readonly ReachMap emptyReach = new() { Complete = true };
+    private readonly Dictionary<Hull, Gap[]> bakedPassages = new();
     private readonly Dictionary<DockingPort,(Hull Hull,Gap Gap)> dockingAnchors = new();
     private readonly Dictionary<Hull,List<DockingPort>> dockingRooms = new();
     private static (Hull Room, Gap Gap)? DockingEntrance(DockingPort port) =>
@@ -63,28 +61,7 @@ internal sealed partial class NavigationWorld
     internal double PreparationMilliseconds { get; private set; }
 
     private static AgentShape Profile(AgentShape shape) => shape with { Actor = null };
-    private AgentShape? BakedProfile(AgentShape requested)
-    {
-        requested = Profile(requested);
-        if (preparedProfiles.Contains(requested)) { return requested; }
-        if (profileMatches.TryGetValue(requested,out var match)) { return match; }
-        long best = long.MaxValue;
-        foreach (var candidate in preparedProfiles)
-        {
-            if (candidate.Character != requested.Character || candidate.Walk && !requested.Walk ||
-                candidate.Climb && !requested.Climb || candidate.Carried && !requested.Carried ||
-                candidate.Crouches != requested.Crouches ||
-                candidate.Crouch != requested.Crouch && (requested.Crouches || candidate.Crouch != default) ||
-                candidate.Species != requested.Species && !candidate.Species.IsEmpty ||
-                candidate.Left > requested.Left || candidate.Right < requested.Right ||
-                candidate.Bottom > requested.Bottom || candidate.Top < requested.Top) { continue; }
-            long area = (long)(candidate.Right-candidate.Left+1)*(candidate.Top-candidate.Bottom+1);
-            if (candidate.Walk != requested.Walk || candidate.Climb != requested.Climb) { area += 1L << 40; }
-            if (candidate.Crouch != requested.Crouch) { area += 1L << 41; }
-            if (area < best) { best = area; match = candidate; }
-        }
-        return profileMatches[requested] = match;
-    }
+    private static readonly AgentShape MinimumCharacterShape = AgentShape.Swimmer(0,0);
 
     internal void PrepareRound()
     {
@@ -139,55 +116,21 @@ internal sealed partial class NavigationWorld
             if (!dockingRooms.TryGetValue(room,out var ports)) { dockingRooms[room] = ports = []; }
             ports.Add(port);
         }
-        var profiles = new HashSet<AgentShape>
+        foreach (var hull in Hull.HullList)
         {
-            CrewShape, AgentShape.Swimmer(0,0), AgentShape.Swimmer(32,64), new(0,0,0,0,false,null)
-        };
-        foreach (var actor in Character.CharacterList)
-        {
-            if (!actor.Removed && actor.AIController is AIController ai)
-            {
-                var shape = AgentShape.ForCharacter(ai);
-                profiles.Add(Profile(shape));
-                var gapShape = AgentShape.ForCharacter(ai,ai.MinGapSize);
-                profiles.Add(Profile(gapShape));
-                if (shape.Crouching() is AgentShape crouch) { profiles.Add(Profile(crouch)); }
-                if (gapShape.Crouching() is AgentShape gapCrouch) { profiles.Add(Profile(gapCrouch)); }
-            }
+            bakedPassages.Add(hull,hull.ConnectedGaps.Where(gap => !gap.Removed && !gap.IsHidden &&
+                (RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
         }
-        // A crew member can spawn after the mesh is frozen.
-        if (CrewCrouchShape is AgentShape crewCrouch) { profiles.Add(crewCrouch); }
+        var timer = Stopwatch.StartNew();
+        // The point mesh records the most permissive character envelope. Sized
+        // regions and their connections are cached when a query requests them.
+        PrepareProfile(bounds,MinimumCharacterShape);
         foreach (var sub in Submarine.Loaded)
         {
             if (sub.Info.Type != SubmarineType.Player &&
                 !Item.ItemList.Any(i => i.Submarine == sub && i.GetComponent<Steering>()?.AutoPilot == true)) { continue; }
             var vesselBounds = sub.GetDockedBorders();
-            profiles.Add(new(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub));
-        }
-        // Late spawns and mod callers select a precomputed envelope that contains
-        // their collider. They cannot allocate a new mesh during gameplay.
-        for (int size = 16; size <= RegionKey.TileSize * 2; size *= 2)
-        {
-            var swimmer = AgentShape.Swimmer(size,size) with { Walk = false, Climb = false };
-            profiles.Add(swimmer);
-            if (size <= 256)
-            {
-                profiles.Add(swimmer with { Walk = true, Climb = true });
-                profiles.Add(swimmer with { Walk = true });
-            }
-            profiles.Add(swimmer with { Character = false });
-        }
-        var timer = Stopwatch.StartNew();
-        foreach (var shape in profiles.Where(p => p.Character && !p.Crouches).ToArray())
-        {
-            profiles.Add(shape with { Walk=false, Climb=false });
-            profiles.Add(shape with { Walk=true, Climb=false });
-            profiles.Add(shape with { Walk=false, Climb=true });
-            profiles.Add(shape with { Walk=true, Climb=true });
-        }
-        foreach (var profile in profiles)
-        {
-            if (preparedProfiles.Add(profile)) { PrepareProfile(bounds,profile); }
+            PrepareProfile(bounds,new(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub));
         }
         PreparationMilliseconds += timer.Elapsed.TotalMilliseconds;
         foreach (var wall in Structure.WallList)
@@ -206,46 +149,15 @@ internal sealed partial class NavigationWorld
             for (int x = bounds.Left; x <= bounds.Right; x++)
             { regions.Add(Geometry(new(null,x,y),shape)); }
         }
-        PrepareShells(shape,regions);
+        regions.AddRange(GetShellIndex(shape).Shells.Keys);
         if (shape.Character)
         {
-            foreach (var hull in Hull.HullList)
-            {
-                var room = Geometry(RegionKey.Room(hull),shape);
-                regions.Add(room);
-                var passages = room.PassagesFor(shape);
-                foreach (var gap in hull.ConnectedGaps)
-                {
-                    if (gap.Removed || gap.IsHidden || !room.RequiresDockingAccess && HiddenPassage(gap) ||
-                        passages.ContainsKey(gap)) { continue; }
-                    var portal = GapEntry(gap,hull);
-                    var projected = room.Project(portal,Math.Max(48,shape.Top+20),(f,_) => f.Allows(shape),raw:true);
-                    if (projected.Face == null) { continue; }
-                    var anchor = new PassageAnchor(projected.Face,projected.Point-room.Offset,portal-room.Offset);
-                    passages.Add(gap,anchor);
-                    if (gap.IsRoomToRoom) { continue; }
-                    RefreshExterior(anchor,OutsidePoint(gap,hull,shape),shape);
-                    if (room.FixedRoom && anchor.ExteriorFace is Face sea)
-                    {
-                        var entrances = sea.Region.FixedEntrances ??= new();
-                        if (!entrances.TryGetValue(sea,out var doors)) { entrances[sea] = doors = []; }
-                        if (!doors.Contains((gap,hull))) { doors.Add((gap,hull)); }
-                    }
-                }
-            }
+            foreach (var hull in bakedPassages.Keys) { regions.Add(Geometry(RegionKey.Room(hull),shape)); }
         }
         var origin = level?.StartPosition ?? editorTestSub!.WorldPosition;
         foreach (var region in regions)
         {
-            foreach (var face in region.RawFaces)
-            {
-                ref var exits = ref face.ExitsFor(shape);
-                if (exits != null) { continue; }
-                exits = ComputeCrossings(face,shape,shape.Right-shape.Left,origin,origin,false,structuralDoors:true)
-                    .Where(c => (c.To.Region.Key.Hull == null) == (region.Key.Hull == null) &&
-                        c.To.Region.Key.Frame == region.Key.Frame && c.To.Region.Key.Surface == region.Key.Surface)
-                    .Select(c => c with { Edge = new(region.ToLocal(c.Edge.A),region.ToLocal(c.Edge.B)), Landing = c.To.Region.ToLocal(c.Landing) }).ToArray();
-            }
+            foreach (var face in region.RawFaces) { StaticExits(face,shape,origin,origin); }
         }
         HashSet<FaceIsland> dockingIslands = new();
         if (shape.Character)
@@ -289,7 +201,7 @@ internal sealed partial class NavigationWorld
             if (DockingEntrance(port) is not (Hull room, Gap gap) || !DockingOpening(gap,width,shape)) { continue; }
             var region = Geometry(RegionKey.Room(room),shape);
             if (!region.RequiresDockingAccess) { continue; }
-            var face = region.PassagesFor(shape).TryGetValue(gap,out var anchor)
+            var face = PassageAnchors(region,shape).TryGetValue(gap,out var anchor)
                 ? anchor.Face
                 : region.Project(GapEntry(gap,room),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape),raw:true).Face;
             if (face != null && face.Allows(shape) && reached.Add(face.Island)) { frontier.Enqueue(face.Island); }
@@ -300,7 +212,7 @@ internal sealed partial class NavigationWorld
             {
                 var frame = face.Region.Key.Frame;
                 var center = face.Region.ToWorld(face.Center);
-                var exits = preparing && face.ExitsFor(shape) is { } baked ? baked :
+                var exits = frozen || preparing ? StaticExits(face,shape,center,center) :
                     ComputeCrossings(face,shape,width,center,center,false,structuralDoors:true);
                 foreach (var exit in exits)
                 {
