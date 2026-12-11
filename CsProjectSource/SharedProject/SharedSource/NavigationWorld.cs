@@ -739,12 +739,93 @@ internal sealed partial class NavigationWorld
         foreach (var gap in bakedPassages.GetValueOrDefault(hull) ?? [])
         {
             if (gap.Removed) { continue; }
+            if (gap.IsRoomToRoom && gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) is Hull other &&
+                TraversalAnchor(gap,room,Geometry(RegionKey.Room(other),shape),shape) is { } traversal)
+            {
+                passages.Add(gap,traversal.Inner);
+                continue;
+            }
             var portal = GapEntry(gap,hull);
             var point = room.Project(portal,Math.Max(48,shape.Top+20),(f,_) => f.Allows(shape),raw:true);
             if (point.Face != null) { passages.Add(gap,new(point.Face,room.ToLocal(point.Point),room.ToLocal(portal))); }
         }
         prepared = true;
         return passages;
+    }
+
+    private static (PassageAnchor Inner, PassageAnchor Outer)? TraversalAnchor(Gap gap, Region room, Region peer, AgentShape shape)
+    {
+        if (room.Key.Hull is not Hull inside || peer.Key.Hull is not Hull other || inside.Submarine != other.Submarine)
+        { return null; }
+        // Use the same samples when either hull requests its side of the opening.
+        var first = inside.ID < other.ID ? room : peer;
+        var second = first == room ? peer : room;
+        var a = inside.WorldRect;
+        var b = other.WorldRect;
+        var opening = gap.WorldRect;
+        var center = gap.WorldPosition;
+        bool horizontal = gap.IsHorizontal;
+        if (horizontal ? a.Center.X > b.Center.X : a.Y > b.Y) { (a,b) = (b,a); }
+        // A door may sit away from the boundary between its hulls. Its action
+        // node has to stay on the actual opening plane for the door steering.
+        float plane = horizontal
+            ? Math.Clamp((a.Right + b.Left) * 0.5f,opening.Left,opening.Right)
+            : Math.Clamp((a.Y + b.Y - b.Height) * 0.5f,opening.Y - opening.Height,opening.Y);
+        float landingTolerance = 12;
+        if (gap.ConnectedDoor != null)
+        {
+            float doorPlane = horizontal ? center.X : center.Y;
+            landingTolerance += Math.Abs(doorPlane-plane);
+            plane = doorPlane;
+        }
+        float min = horizontal ? opening.Y - opening.Height - shape.Low.Y : opening.Left - shape.Low.X;
+        float max = horizontal ? opening.Y - shape.High.Y : opening.Right - shape.High.X;
+        float best = float.PositiveInfinity;
+        Vector2 portal = default;
+        (Face? Face, Vector2 Point) inner = default, outer = default;
+        if (!horizontal && shape.Climb)
+        {
+            foreach (var ladder in first.Ladders)
+            {
+                if (!second.Ladders.Contains(ladder) || ladder.Item.Removed || ladder.Item.IsHidden ||
+                    ladder.Item.NonInteractable) { continue; }
+                var bounds = ladder.Item.WorldRect;
+                float x = ladder.Item.WorldPosition.X;
+                Sample(new(x,bounds.Y-bounds.Height),new(x,bounds.Y));
+            }
+        }
+        if (shape.Walk)
+        {
+            foreach (var (stairs,segment) in first.StairRuns)
+            {
+                if (stairs.Removed || stairs.IsDisabled || !second.StairRuns.Any(run => run.Stair == stairs)) { continue; }
+                Sample(first.ToWorld(segment.A),first.ToWorld(segment.B));
+            }
+        }
+        if (inner.Face == null || outer.Face == null) { return null; }
+        return (new(inner.Face,room.ToLocal(inner.Point),room.ToLocal(portal)),
+                new(outer.Face,peer.ToLocal(outer.Point),peer.ToLocal(portal)));
+
+        void Sample(Vector2 start, Vector2 end)
+        {
+            float low = horizontal ? start.X : start.Y;
+            float high = horizontal ? end.X : end.Y;
+            // The ladder or ramp must continue through the opening.
+            if (plane <= Math.Min(low,high) || plane >= Math.Max(low,high)) { return; }
+            var at = Vector2.Lerp(start,end,(plane-low)/(high-low));
+            float across = horizontal ? at.Y : at.X;
+            float distance = Vector2.DistanceSquared(at,center);
+            if (across < min || across > max || distance >= best) { return; }
+            // Only bridge the small gap between the traversable surface and
+            // its clipped faces. A distant floor is not a ladder landing.
+            var from = first.Project(at,landingTolerance,(f,_) => f.Allows(shape),raw:true);
+            if (from.Face == null) { return; }
+            var to = second.Project(at,landingTolerance,(f,_) => f.Allows(shape),raw:true);
+            if (to.Face == null) { return; }
+            best = distance;
+            portal = at;
+            (inner,outer) = room == first ? (from,to) : (to,from);
+        }
     }
 
     private Crossing? ThroughGap(Face from, Gap gap, Hull inside, AgentShape shape)
@@ -783,6 +864,18 @@ internal sealed partial class NavigationWorld
         }
         Vector2 at = GapEntry(gap, inside);
         var inner = Geometry(RegionKey.Room(inside), shape);
+        if (other != null)
+        {
+            var neighbor = Geometry(RegionKey.Room(other),shape);
+            if (TraversalAnchor(gap,inner,neighbor,shape) is { } traversal)
+            {
+                var (anchor,peer) = traversal;
+                at = inner.ToWorld(anchor.Portal);
+                if (from == anchor.Face) { return new(peer.Face,new(at,at),neighbor.ToWorld(peer.Point),gap); }
+                if (from == peer.Face) { return new(anchor.Face,new(at,at),inner.ToWorld(anchor.Point),gap); }
+                return null;
+            }
+        }
         var first = inner.Project(at, Math.Max(48, shape.Top + 20), (f,_) => f.Allows(shape), raw: true);
         Vector2 outPoint = other == null ? OutsidePoint(gap, inside, shape) : at;
         var outer = Geometry(other == null ? RegionKey.Ocean(outPoint) : RegionKey.Room(other), shape);
