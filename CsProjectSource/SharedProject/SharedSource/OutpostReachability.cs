@@ -114,7 +114,10 @@ internal sealed partial class NavigationWorld
         return reachMaps[shape] = map;
     }
 
-    internal ReachMap BuildOrigins(AgentShape shape)
+    internal ReachMap BuildOrigins(AgentShape shape) => BuildOriginsForProfile(shape,
+        frozen ? Reachability(shape).Known.ContainsKey : null);
+
+    private ReachMap BuildOriginsForProfile(AgentShape shape, Func<FaceIsland,bool>? vesselReachable)
     {
         var map = new ReachMap { Revision = ++nextReachRevision };
         var station = editorTestSub ?? level?.StartOutpost;
@@ -122,7 +125,9 @@ internal sealed partial class NavigationWorld
         void SeedRoom(Hull hull, Vector2 point)
         {
             var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape), raw: true);
-            if (face != null) { map.Known[face.Island] = true; map.Seeds.Add((face,face.Region.ToLocal(at))); }
+            if (face == null || face.Region.RequiresDockingAccess && vesselReachable?.Invoke(face.Island) == false) { return; }
+            map.Known[face.Island] = true;
+            map.Seeds.Add((face,face.Region.ToLocal(at)));
         }
         if (station != null && shape.Character && shape.Walk)
         {

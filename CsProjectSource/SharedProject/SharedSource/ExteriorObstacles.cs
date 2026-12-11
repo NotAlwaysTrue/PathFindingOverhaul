@@ -94,6 +94,9 @@ internal sealed class ExteriorObstacles
     internal static bool Blocked(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore = null)
         => OceanBlocked(a,b,shape,ignore,null);
 
+    internal static bool BreachClear(Submarine sub,Vector2 a,Vector2 b,AgentShape shape) =>
+        !QueryWalls(a-sub.Position,b-sub.Position,shape,null,WallKind.Structure,sub);
+
     internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
         Submarine? ignore = null, List<(float Start, float End)>? spans = null)
     {

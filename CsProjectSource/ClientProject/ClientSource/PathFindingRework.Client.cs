@@ -42,6 +42,7 @@ public sealed partial class PathFindingRework
 
     static partial void DisposePlatform()
     {
+        MeshPreview.DisposeRenderer();
         helms.Clear();
         RemoveEditorMeshButtons();
         if (selection.Target != 0) { Select(0); }
@@ -96,26 +97,24 @@ public sealed partial class PathFindingRework
                 if (show) { helms.UnionWith(Powered.PoweredList.OfType<Steering>().Where(s => s.AutoPilot)); }
             }
             if (selection.Target != 0 && (!HumanAIController.DebugAI || Entity.FindEntityByID(selection.Target) == null)) { Select(0); }
-            bool showMesh = Screen.Selected is SubEditorScreen || NavigationWorld.Instance.IsEditorTest
-                ? showEditorMesh : HumanAIController.DebugAI;
-            if (showMesh && Screen.Selected is GameScreen or SubEditorScreen && Screen.Selected.Cam is Camera cam)
-            {
-                if (selection.Target == 0) { MeshPreview.UpdateDefault(cam); }
-                else { MeshPreview.Update(cam, DebugShape()); }
-            }
+            if (ShowNavigationMesh && Screen.Selected is GameScreen or SubEditorScreen &&
+                Screen.Selected.Cam is Camera cam) { MeshPreview.Update(cam); }
             else { MeshPreview.Clear(); }
         }
     }
+
+    private static bool ShowNavigationMesh => HumanAIController.DebugAI ||
+        showEditorMesh && (Screen.Selected is SubEditorScreen || NavigationWorld.Instance.IsEditorTest);
 
     [HarmonyPatch(typeof(GameScreen), nameof(GameScreen.DrawMap))]
     private static class GameDebugOverlay
     {
         static void Postfix(GameScreen __instance, SpriteBatch spriteBatch)
         {
-            bool showMesh = NavigationWorld.Instance.IsEditorTest ? showEditorMesh : HumanAIController.DebugAI;
-            if (Screen.Selected != __instance || (!showMesh && !HumanAIController.DebugAI)) { return; }
+            if (Screen.Selected != __instance || !ShowNavigationMesh) { return; }
+            MeshPreview.DrawFill(spriteBatch.GraphicsDevice,__instance.Cam);
             spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.NonPremultiplied, transformMatrix: __instance.Cam.Transform);
-            if (showMesh) { DrawNavigationLayer(spriteBatch,__instance.Cam); }
+            DrawNavigationLayer(spriteBatch,__instance.Cam);
             if (HumanAIController.DebugAI) { DrawRoutes(spriteBatch,__instance.Cam); }
             spriteBatch.End();
         }
@@ -126,38 +125,42 @@ public sealed partial class PathFindingRework
     {
         static void Postfix(SpriteBatch spriteBatch, bool editing)
         {
-            if (showEditorMesh && editing && Screen.Selected is SubEditorScreen editor) { DrawNavigationLayer(spriteBatch,editor.Cam); }
+            if (!editing || Screen.Selected is not SubEditorScreen editor || !ShowNavigationMesh) { return; }
+            spriteBatch.End();
+            MeshPreview.DrawFill(spriteBatch.GraphicsDevice,editor.Cam);
+            spriteBatch.Begin(SpriteSortMode.BackToFront, BlendState.NonPremultiplied, transformMatrix: editor.Cam.Transform);
+            DrawNavigationLayer(spriteBatch,editor.Cam);
         }
     }
 
-    private static AgentShape DebugShape()
+    [HarmonyPatch]
+    private static class MeshLegendOverlay
     {
-        var agent = NavigationWorld.Instance.CrewShape;
-        if (Entity.FindEntityByID(selection.Target) is Character c && c.AIController is AIController ai)
-        { agent = AgentShape.ForCharacter(ai); }
-        var vessel = Entity.FindEntityByID(selection.Target) switch
-        { Submarine sub => sub, Item item => item.GetComponent<Steering>()?.ControlledSub, _ => null };
-        if (vessel != null) { var b = vessel.GetDockedBorders(); agent = new(b.Left, b.Y - b.Height, b.Right, b.Y, false, vessel); }
-        return agent;
+        static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+        {
+            yield return AccessTools.DeclaredMethod(typeof(GameScreen), nameof(GameScreen.Draw));
+            yield return AccessTools.DeclaredMethod(typeof(SubEditorScreen), nameof(SubEditorScreen.Draw));
+        }
+
+        static void Postfix(Screen __instance, SpriteBatch spriteBatch)
+        {
+            if (Screen.Selected == __instance && ShowNavigationMesh) { MeshPreview.DrawLegend(spriteBatch); }
+        }
     }
 
     private static void DrawNavigationLayer(SpriteBatch spriteBatch, Camera cam)
     {
+        MeshPreview.DrawConnections(spriteBatch, cam);
+        if (cam.Zoom <= 0.6f) { return; }
         var view = cam.WorldView;
-        var agent = DebugShape();
-        float width = Math.Max(1, 1 / cam.Zoom);
-        static Vector2 DrawPos(Vector2 v) => new(v.X, -v.Y);
-        void Line(Vector2 a, Vector2 b, Color color, float w) => GUI.DrawLine(spriteBatch, DrawPos(a), DrawPos(b), color, width: w);
+        var agent = NavigationWorld.Instance.CrewShape;
         bool InView(Rectangle r) => r.Right >= view.Left && r.Left <= view.Right && r.Y >= view.Y - view.Height && r.Y - r.Height <= view.Y;
-        MeshPreview.Draw(spriteBatch, cam);
         foreach (var gap in Gap.GapList)
         {
             if (!InView(gap.WorldRect) || NavigationWorld.HiddenPassage(gap)) { continue; }
             var pos = gap.WorldPosition;
             var (label, color) = GapStyle(gap,agent);
-            var dir = (gap.IsHorizontal ? Vector2.UnitY : Vector2.UnitX) * gap.Size / 2;
-            Line(pos - dir, pos + dir, color, width * 2);
-            if (cam.Zoom > 0.6f) { GUI.DrawString(spriteBatch, DrawPos(pos), label, Color.White); }
+            GUI.DrawString(spriteBatch, new(pos.X,-pos.Y), label, color, Color.Black);
         }
     }
 
@@ -230,7 +233,7 @@ public sealed partial class PathFindingRework
         float clearance = Math.Max(agent.Right - agent.Left, agent.RequiredOpening(gap));
         if (!gap.CanFitThrough(clearance)) { return ("Narrow", Color.OrangeRed); }
         if (!NavigationWorld.Usable(gap, clearance, agent)) { return ("Blocked", Color.OrangeRed); }
-        if (gap.ConnectedDoor is not { CanBeTraversed: false }) { return ("Open", Color.Lime); }
+        if (gap.ConnectedDoor is not { CanBeTraversed: false }) { return ("Open", Color.White); }
         return agent.Actor == null ? ("Conditional", Color.Gray) : ("Door", Color.Gold);
     }
 

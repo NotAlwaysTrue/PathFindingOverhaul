@@ -4,9 +4,10 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
-internal readonly record struct Crossing(Face To, Portal Edge, Vector2 Landing, Gap? Gap = null, bool Action = false,Gap? ArrivalGap = null)
+internal readonly record struct Crossing(Face To, Portal Edge, Vector2 Landing, Gap? Gap = null, bool Action = false,
+    Gap? ArrivalGap = null, Vector2? Entry = null, Structure? DropPlatform = null)
 {
-    internal Vector2 Via => Edge.Middle;
+    internal Vector2 Via => Entry ?? Edge.Middle;
 }
 
 internal sealed class PassageAnchor(Face face,Vector2 point,Vector2 portal)
@@ -66,6 +67,9 @@ internal sealed partial class NavigationWorld
         profileMatches.Clear();
         bakedReach.Clear();
         shellIndexes.Clear();
+        breachedWalls.Clear();
+        breachIndexes.Clear();
+        BreachRevision++;
         if (observedWorld != null) { observedWorld.BodyRemoved -= OnBodyRemoved; observedWorld = null; }
         movingSurfaces.Clear();
         mobileTerrain.Clear();
@@ -87,7 +91,8 @@ internal sealed partial class NavigationWorld
 
     // Search room/tile connectivity first. An optimistic connection here only admits a
     // region to the detailed search; the triangle and action checks still decide passage.
-    internal HashSet<RegionKey>? Corridor(RegionKey first, RegionKey last, AgentShape shape, float width, Vector2 a, Vector2 b)
+    internal HashSet<RegionKey>? Corridor(RegionKey first, RegionKey last, AgentShape shape, float width, Vector2 a, Vector2 b,
+        bool ignoreDoorAccess = false)
     {
         if (first == last) { return [first]; }
         Vector2 Center(RegionKey k) => k.Hull?.WorldPosition ?? k.Exterior?.WorldPosition ?? k.Surface?.Center ?? new Vector2((k.X + 0.5f) * RegionKey.TileSize, (k.Y + 0.5f) * RegionKey.TileSize);
@@ -118,11 +123,15 @@ internal sealed partial class NavigationWorld
 
         IEnumerable<RegionKey> CoarseEdges(RegionKey k)
         {
+            if (frozen && breachedWalls.Count != 0)
+            {
+                foreach (var neighbor in BreachNeighbors(k,shape,width)) { yield return neighbor; }
+            }
             if (k.Hull is Hull h)
             {
                 foreach (var g in h.ConnectedGaps)
                 {
-                    if (!Usable(g, width, shape)) { continue; }
+                    if (!Usable(g, width, shape, ignoreDoorAccess)) { continue; }
                     if (g.linkedTo.OfType<Hull>().FirstOrDefault(o => o != h) is Hull other) { yield return RegionKey.Room(other); }
                     else if (!g.IsRoomToRoom) { yield return OpenWaterKey(OutsidePoint(g,h,shape),shape,h.Submarine); }
                 }
@@ -152,12 +161,12 @@ internal sealed partial class NavigationWorld
             {
                 foreach (var entrances in mesh.FixedEntrances.Values)
                     foreach (var (gap,hull) in entrances)
-                    { if (!hull.Removed && Usable(gap,width,shape)) { yield return RegionKey.Room(hull); } }
+                    { if (!hull.Removed && Usable(gap,width,shape,ignoreDoorAccess)) { yield return RegionKey.Room(hull); } }
             }
             if (OutsideGaps(k, shape) is not { } gaps) { yield break; }
             foreach (var (g, inside) in gaps)
             {
-                if (Usable(g, width, shape)) { yield return RegionKey.Room(inside); }
+                if (Usable(g, width, shape, ignoreDoorAccess)) { yield return RegionKey.Room(inside); }
             }
         }
     }
@@ -181,9 +190,14 @@ internal sealed partial class NavigationWorld
         if (!face.Allows(shape)) { return false; }
         if (level == null && !IsEditorTest) { return true; }
         var origins = Reachability(shape);
+        if (frozen && face.Region.RequiresDockingAccess && !origins.Known.GetValueOrDefault(face.Island) &&
+            ReconnectedVesselRooms(shape)?.Contains(face.Island) == true) { return true; }
         return frozen && face.Region.Key.IsShell ? ShellReachable(face.Island,shape,origins) :
             ReachedFromStart(face.Island,shape,origins);
     }
+
+    internal IReadOnlyDictionary<FaceIsland,bool>? VesselReachability(AgentShape shape) =>
+        frozen && shape.Character ? Reachability(shape).Known : null;
 
     internal IEnumerable<Face> AvailableFaces(Region region,AgentShape shape)
     {
@@ -192,6 +206,48 @@ internal sealed partial class NavigationWorld
             var world = region.ToWorld(face.Center);
             if (Reachable(face,shape) && !ExteriorObstacles.SegmentBlocked(region.Key,world,world,shape))
             { yield return face; }
+        }
+    }
+
+    internal IEnumerable<(Face Face, Vector2 Point)> ClosestOceanPoints(Vector2 goal, Level level, AgentShape shape)
+    {
+        var bounds = SeaBounds ?? LevelSeaBounds(level);
+        var origin = RegionKey.Ocean(goal);
+        var tiles = new PriorityQueue<RegionKey, float>();
+        var seen = new HashSet<RegionKey>();
+        var points = new PriorityQueue<(Face Face, Vector2 Point), float>();
+        EnqueueTile(Math.Clamp(origin.X, bounds.Left, bounds.Right), Math.Clamp(origin.Y, bounds.Bottom, bounds.Top));
+        while (tiles.TryPeek(out _, out float tileDistance) || points.Count > 0)
+        {
+            // A tile's distance is a lower bound for all projections in it.
+            if (points.TryPeek(out _, out float pointDistance) && (tiles.Count == 0 || pointDistance <= tileDistance))
+            {
+                var candidate = points.Dequeue();
+                if (!ExteriorObstacles.SegmentBlocked(candidate.Face.Region.Key, candidate.Point, candidate.Point, shape))
+                { yield return candidate; }
+                continue;
+            }
+
+            var tile = tiles.Dequeue();
+            var region = Geometry(tile, shape);
+            var local = region.ToLocal(goal);
+            foreach (var face in region.RawFaces)
+            {
+                if (!Reachable(face, shape)) { continue; }
+                var point = region.ToWorld(face.Closest(local));
+                points.Enqueue((face, point), Vector2.DistanceSquared(goal, point));
+            }
+            foreach (var (dx, dy) in Directions) { EnqueueTile(tile.X + dx, tile.Y + dy); }
+        }
+
+        void EnqueueTile(int x, int y)
+        {
+            if (!bounds.Contains(x, y)) { return; }
+            var key = new RegionKey(null, x, y);
+            if (!seen.Add(key)) { return; }
+            var low = new Vector2(x, y) * RegionKey.TileSize;
+            var high = low + new Vector2(RegionKey.TileSize);
+            tiles.Enqueue(key, Vector2.DistanceSquared(goal, Vector2.Clamp(goal, low, high)));
         }
     }
 
@@ -205,7 +261,7 @@ internal sealed partial class NavigationWorld
             shape = profile;
         }
         if (key.Hull != null && shape.Character)
-        { shape = shape with { Walk = true, Climb = true, Actor = null }; }
+        { shape = shape with { Walk = true, Climb = true, Actor = null, Crouches = false }; }
         if (key.Hull == null)
         {
             // Open-water collision geometry depends only on the envelope and
@@ -216,7 +272,11 @@ internal sealed partial class NavigationWorld
         regions.TryGetValue(id, out var entry);
         if (frozen) { return entry?.Mesh ?? EmptyRegion; }
         if (entry != null && entry.Checked == Timing.TotalTime && !entry.Mesh.Obsolete) { return entry.Mesh; }
-        int stamp = Signature(key, shape);
+        bool includeWater = true;
+#if CLIENT
+        includeWater = preparing || Screen.Selected is not SubEditorScreen;
+#endif
+        int stamp = Signature(key, shape, includeWater);
         if (entry == null || entry.Stamp != stamp || entry.Mesh.Obsolete || entry.Mesh.SwitchesChanged)
         {
             long began = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -226,7 +286,7 @@ internal sealed partial class NavigationWorld
                 if (!ownedMeshes.TryGetValue(owner,out var keys)) { ownedMeshes[owner] = keys = []; }
                 keys.Add(id);
             }
-            regions[id] = entry = new(new(key, shape), stamp);
+            regions[id] = entry = new(new(key, shape, includeWater: includeWater), stamp);
             foreach (var s in entry.Mesh.Switches) { observedSwitches.Add(s.Component); }
             Builds++;
             double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds;
@@ -237,16 +297,24 @@ internal sealed partial class NavigationWorld
         return entry.Mesh;
     }
 
-    private static int Signature(RegionKey key, AgentShape shape)
+    private static int Signature(RegionKey key, AgentShape shape, bool includeWater)
     {
         var hash = new HashCode();
         if (key.Hull is Hull h)
         {
             hash.Add(h.Rect);
-            hash.Add((int)Math.Floor((h.Surface - h.Rect.Y) / 12));
-            hash.Add(h.WaterVolume > 0);
-            hash.Add(h.WaterPercentage > 99);
-            foreach (var g in h.ConnectedGaps) { hash.Add(g.ID); hash.Add(g.Rect); hash.Add(Usable(g,0,shape)); }
+            if (includeWater)
+            {
+                hash.Add((int)Math.Floor((h.Surface - h.Rect.Y) / 12));
+                hash.Add(h.WaterVolume > 0);
+                hash.Add(h.WaterPercentage > 99);
+            }
+            foreach (var g in h.ConnectedGaps)
+            {
+                hash.Add(g.ID);
+                hash.Add(g.Rect);
+                hash.Add(key.RequiresDockingAccess && g.ConnectedDoor != null ? DockingOpening(g,0,shape) : Usable(g,0,shape));
+            }
             foreach (var ladder in Ladder.List)
             {
                 if (ladder.Item.Submarine == h.Submarine) { hash.Add(ladder.Item.ID); hash.Add(ladder.Item.IsHidden); }
@@ -309,7 +377,8 @@ internal sealed partial class NavigationWorld
         }
     }
 
-    internal IEnumerable<Crossing> Crossings(Face face, AgentShape shape, float gapWidth, Vector2 start, Vector2 end, bool upstream = false)
+    internal IEnumerable<Crossing> Crossings(Face face, AgentShape shape, float gapWidth, Vector2 start, Vector2 end,
+        bool upstream = false, bool ignoreDoorAccess = false)
     {
         // Docking links cross coordinate frames. Include them in the origin flood
         // before filtering either vessel, then evaluate the same ports at query time.
@@ -319,10 +388,10 @@ internal sealed partial class NavigationWorld
             foreach (var port in ports)
             {
                 var from = dockingAnchors[port];
-                if (!face.Region.Passages.TryGetValue(from.Gap,out var anchor) || anchor.Face != face ||
+                if (!face.Region.PassagesFor(shape).TryGetValue(from.Gap,out var anchor) || anchor.Face != face ||
                     DockPeer(port,shape,gapWidth) is not { } target) { continue; }
                 var room = Geometry(RegionKey.Room(target.Hull),shape);
-                if (!room.Passages.TryGetValue(target.Gap,out var peer)) { continue; }
+                if (!room.PassagesFor(shape).TryGetValue(target.Gap,out var peer)) { continue; }
                 var at = face.Region.ToWorld(anchor.Portal);
                 yield return new(peer.Face,new(at,at),room.ToWorld(peer.Portal),from.Gap,true,target.Gap);
             }
@@ -331,20 +400,24 @@ internal sealed partial class NavigationWorld
         {
             foreach (var (gap,inside) in entrances)
             {
-                if (!inside.Removed && Usable(gap,gapWidth,shape) && ThroughGap(face,gap,inside,shape) is Crossing exit)
+                if (!inside.Removed && Usable(gap,gapWidth,shape,ignoreDoorAccess) && ThroughGap(face,gap,inside,shape) is Crossing exit)
                 { yield return exit; }
             }
         }
         if (!frozen)
         {
-            foreach (var c in ComputeCrossings(face,shape,gapWidth,start,end,upstream)) { yield return c; }
+            foreach (var c in ComputeCrossings(face,shape,gapWidth,start,end,upstream,ignoreDoorAccess)) { yield return c; }
             yield break;
         }
-        if (face.StaticExits == null) { yield break; }
-        foreach (var c in face.StaticExits)
+        if (face.ExitsFor(shape) is not { } staticExits) { yield break; }
+        if (shape.Character && breachedWalls.Count != 0)
         {
-            if (c.Gap != null && !Usable(c.Gap,gapWidth,shape)) { continue; }
-            if (c.To.Region.Obsolete) { continue; }
+            foreach (var crossing in BreachCrossings(face,shape,gapWidth)) { yield return crossing; }
+        }
+        foreach (var c in staticExits)
+        {
+            if (c.Gap != null && !Usable(c.Gap,gapWidth,shape,ignoreDoorAccess)) { continue; }
+            if (c.To.Region.Obsolete || c.DropPlatform is { Removed: true }) { continue; }
             yield return c with { Edge = new(face.Region.ToWorld(c.Edge.A),face.Region.ToWorld(c.Edge.B)), Landing = c.To.Region.ToWorld(c.Landing) };
         }
         if (face.Region.Key.Hull==null)
@@ -352,9 +425,9 @@ internal sealed partial class NavigationWorld
         if (!shape.Character) { yield break; }
         if (face.Region.Key.Hull is Hull hull)
         {
-            foreach (var (gap,anchor) in face.Region.Passages)
+            foreach (var (gap,anchor) in face.Region.PassagesFor(shape))
             {
-                if (anchor.Face != face || gap.IsRoomToRoom || !Usable(gap,gapWidth,shape)) { continue; }
+                if (anchor.Face != face || gap.IsRoomToRoom || !Usable(gap,gapWidth,shape,ignoreDoorAccess)) { continue; }
                 if (ThroughGap(face,gap,hull,shape) is Crossing crossing) { yield return crossing; }
             }
         }
@@ -362,13 +435,14 @@ internal sealed partial class NavigationWorld
         {
             foreach (var (gap,inside) in openings)
             {
-                if (Usable(gap,gapWidth,shape) && ThroughGap(face,gap,inside,shape) is Crossing crossing)
+                if (Usable(gap,gapWidth,shape,ignoreDoorAccess) && ThroughGap(face,gap,inside,shape) is Crossing crossing)
                 { yield return crossing; }
             }
         }
     }
 
-    private IEnumerable<Crossing> ComputeCrossings(Face face, AgentShape shape, float gapWidth, Vector2 start, Vector2 end, bool upstream)
+    private IEnumerable<Crossing> ComputeCrossings(Face face, AgentShape shape, float gapWidth, Vector2 start, Vector2 end,
+        bool upstream, bool ignoreDoorAccess = false, bool structuralDoors = false)
     {
         var region = face.Region;
         // A forward search starts on a proven island. Following a valid edge
@@ -379,7 +453,7 @@ internal sealed partial class NavigationWorld
             foreach (var drop in drops)
             {
                 var at = drop.Start + region.Offset;
-                yield return new(drop.To, new(at, at), drop.End + region.Offset, Action: true);
+                yield return new(drop.To, new(at, at), drop.End + region.Offset, Action: true, DropPlatform: drop.Platform);
             }
         }
         if (!upstream) foreach (var n in face.Neighbors)
@@ -391,7 +465,9 @@ internal sealed partial class NavigationWorld
         {
             foreach (var gap in hull.ConnectedGaps)
             {
-                if (!Usable(gap, gapWidth, shape)) { continue; }
+                bool usable = structuralDoors && region.RequiresDockingAccess && gap.ConnectedDoor != null
+                    ? DockingOpening(gap,gapWidth,shape) : Usable(gap,gapWidth,shape,ignoreDoorAccess);
+                if (!usable) { continue; }
                 Hull from = upstream ? gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) ?? hull : hull;
                 var crossing = ThroughGap(face, gap, from, shape);
                 if (crossing.HasValue) { yield return crossing.Value; }
@@ -432,7 +508,7 @@ internal sealed partial class NavigationWorld
             {
                 foreach (var (gap, inside) in gaps)
                 {
-                    if (!Usable(gap, gapWidth, shape)) { continue; }
+                    if (!Usable(gap, gapWidth, shape, ignoreDoorAccess)) { continue; }
                     var c = ThroughGap(face, gap, inside, shape);
                     if (c.HasValue) { yield return c.Value; }
                 }
@@ -485,11 +561,9 @@ internal sealed partial class NavigationWorld
     }
     private bool InBounds(RegionKey k, Vector2 start, Vector2 end)
     {
-        if (SeaBounds is { } bounds)
-        { return k.X>=bounds.Left && k.X<=bounds.Right && k.Y>=bounds.Bottom && k.Y<=bounds.Top; }
+        if (SeaBounds is { } bounds) { return bounds.Contains(k.X, k.Y); }
         int size = RegionKey.TileSize;
-        if (Level.Loaded is Level l)
-        { return k.X >= -1 && k.X * size <= l.Size.X && k.Y * size <= l.Size.Y && (k.Y + 1) * size >= l.BottomPos; }
+        if (Level.Loaded is Level l) { return InLevelSeaBounds(k, l); }
         return k.X >= Math.Floor(Math.Min(start.X, end.X) / size) - 2 && k.X <= Math.Floor(Math.Max(start.X, end.X) / size) + 2 &&
                k.Y >= Math.Floor(Math.Min(start.Y, end.Y) / size) - 2 && k.Y <= Math.Floor(Math.Max(start.Y, end.Y) / size) + 2;
     }
@@ -542,20 +616,53 @@ internal sealed partial class NavigationWorld
 
     internal static bool HiddenPassage(Gap gap) => gap.IsHidden || gap.ConnectedDoor?.Item.IsHidden == true;
 
-    internal static bool Usable(Gap gap, float size, AgentShape shape = default)
+    internal static bool DockingOpening(Gap gap, float size, AgentShape shape) =>
+        !gap.Removed && !gap.IsDisabled && !gap.IsHidden &&
+        gap.CanFitThrough(Math.Max(size,shape.RequiredOpening(gap))) &&
+        (gap.ConnectedDoor != null || OpenBreach(gap));
+
+    internal bool IsSealedByDoors(Region region, AgentShape shape, float width)
     {
-        if (gap.Removed || HiddenPassage(gap) || !gap.CanFitThrough(Math.Max(size,shape.RequiredOpening(gap)))) { return false; }
+        if (!frozen || region.Key.Hull is not Hull room || dockingRooms.ContainsKey(room)) { return false; }
+        bool deniedDoor = false;
+        foreach (var gap in room.ConnectedGaps)
+        {
+            if (Usable(gap,width,shape)) { return false; }
+            deniedDoor |= gap.ConnectedDoor != null && Usable(gap,width,shape,ignoreDoorAccess:true);
+        }
+        if (!deniedDoor) { return false; }
+        // Adjacent hulls may share an open seam without a corresponding gap entity.
+        foreach (var face in region.RawFaces)
+        {
+            if (face.ExitsFor(shape) is not { } exits) { return false; }
+            foreach (var edge in exits)
+            {
+                if (edge.Gap == null && edge.To.Region != region) { return false; }
+            }
+        }
+        return true;
+    }
+
+    internal static bool Usable(Gap gap, float size, AgentShape shape = default, bool ignoreDoorAccess = false)
+    {
+        if (gap.Removed || gap.IsDisabled || HiddenPassage(gap) || !gap.CanFitThrough(Math.Max(size,shape.RequiredOpening(gap)))) { return false; }
         if (Instance.preparing) { return true; }
         if (gap.ConnectedDoor is Door door)
         {
             if (door.Impassable) { return false; }
-            if (door.CanBeTraversed || shape.Actor == null) { return true; }
+            if (door.CanBeTraversed || ignoreDoorAccess || shape.Actor == null) { return true; }
             return Instance.DoorAllowed(door,shape.Actor);
         }
+        return OpenBreach(gap);
+    }
+
+    internal static bool OpenBreach(Gap gap)
+    {
         if (gap.Open <= 0.05f) { return false; }
         if (gap.ConnectedWall is not Structure wall) { return true; }
         int section = wall.FindSectionIndex(gap.Position);
-        return section >= 0 && wall.SectionBodyDisabled(section);
+        if (section >= 0 && wall.Sections[section].gap == gap) { return wall.SectionBodyDisabled(section); }
+        return wall.Sections.Any(s => s.gap == gap && s.damage >= wall.MaxHealth);
     }
 
     private sealed class DoorPermissions
@@ -630,14 +737,14 @@ internal sealed partial class NavigationWorld
         if (frozen || preparing)
         {
             var room = Geometry(RegionKey.Room(inside),shape);
-            if (!room.Passages.TryGetValue(gap,out var anchor)) { return null; }
+            if (!room.PassagesFor(shape).TryGetValue(gap,out var anchor)) { return null; }
             Vector2 portal = anchor.Portal + room.Offset;
             Face? to;
             Vector2 landing;
             if (other != null)
             {
                 var neighbor = Geometry(RegionKey.Room(other),shape);
-                if (!neighbor.Passages.TryGetValue(gap,out var peer)) { return null; }
+                if (!neighbor.PassagesFor(shape).TryGetValue(gap,out var peer)) { return null; }
                 to = peer.Face; landing = peer.Point + neighbor.Offset;
             }
             else
@@ -658,10 +765,10 @@ internal sealed partial class NavigationWorld
         }
         Vector2 at = GapEntry(gap, inside);
         var inner = Geometry(RegionKey.Room(inside), shape);
-        var first = inner.Project(at, Math.Max(48, shape.Top + 20), raw: true);
+        var first = inner.Project(at, Math.Max(48, shape.Top + 20), (f,_) => f.Allows(shape), raw: true);
         Vector2 outPoint = other == null ? OutsidePoint(gap, inside, shape) : at;
         var outer = Geometry(other == null ? RegionKey.Ocean(outPoint) : RegionKey.Room(other), shape);
-        var second = outer.Project(outPoint, Math.Max(48, shape.Top + 20), raw: true);
+        var second = outer.Project(outPoint, Math.Max(48, shape.Top + 20), (f,_) => f.Allows(shape), raw: true);
         if (first.Face == null || second.Face == null) { return null; }
         if (from == first.Face) { return new(second.Face, new(at, at), second.Point, gap); }
         if (from == second.Face) { return new(first.Face, new(at, at), first.Point, gap); }

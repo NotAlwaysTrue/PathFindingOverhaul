@@ -9,6 +9,42 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
+[HarmonyPatch(typeof(AIObjectiveManager), "GetCurrentObjective")]
+internal static class CommandObjectivePriority
+{
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var order = AccessTools.PropertyGetter(typeof(AIObjectiveManager),nameof(AIObjectiveManager.CurrentOrder));
+        var priority = AccessTools.PropertyGetter(typeof(AIObjective),nameof(AIObjective.Priority));
+        var rank = AccessTools.DeclaredMethod(typeof(CommandObjectivePriority),nameof(SelectionPriority));
+        bool readingOrder = false, patched = false;
+        foreach (var instruction in instructions)
+        {
+            if (!patched && readingOrder && instruction.Calls(priority))
+            {
+                // Change only the order-versus-autonomy comparison. Keep
+                // manual order sorting, selection events and priority values.
+                instruction.opcode = OpCodes.Call;
+                instruction.operand = rank;
+                patched = true;
+            }
+            readingOrder = instruction.Calls(order);
+            yield return instruction;
+        }
+        if (!patched) { PathFindingRework.Console.NewMessage("PathFindingRework could not locate the AI order priority comparison."); }
+    }
+
+    private static float SelectionPriority(AIObjective order)
+    {
+        if (!(order.Priority > 0) || order.Abandon || !order.IsAllowed ||
+            order is AIObjectiveGoTo { Target: null or Entity { Removed: true } } or
+                AIObjectiveGoTo { IgnoreIfTargetDead: true, Target: Character { IsDead: true } } ||
+            order.IsCompleted || order.Abandon || !order.CanBeCompleted)
+        { return float.NegativeInfinity; }
+        return float.PositiveInfinity;
+    }
+}
+
 [HarmonyPatch(typeof(PathFinder), MethodType.Constructor, typeof(List<WayPoint>), typeof(bool))]
 internal static class FinderConstructor
 {
@@ -138,6 +174,156 @@ internal static class RouteInvalidation
         {
             if (previous == null || previous.Finished || previous.Unreachable) { __result = Vector2.Zero; return false; }
             __instance.findPathTimer = (float)Timing.Step;
+        }
+        return true;
+    }
+}
+
+[HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
+internal static class CrouchRouteSteering
+{
+    static void Postfix(HumanAIController __instance)
+    {
+        if (__instance.SteeringManager is not IndoorsSteeringManager steering ||
+            __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } ||
+            steering.CurrentPath is not { Unreachable: false } path ||
+            !Navigator.Routes.TryGetValue(path, out var route) || !route.NeedsCrouch(path) ||
+            path.Finished && Math.Abs(anim.TargetMovement.X) < 0.01f) { return; }
+        anim.Crouching = true;
+    }
+}
+
+[HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
+internal static class DropSteering
+{
+    [HarmonyPriority(Priority.High)]
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    {
+        if (__instance.character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } actor ||
+            __instance.CurrentPath is not { Unreachable: false, CurrentNode: WayPoint current } path ||
+            !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
+
+        int index = path.CurrentIndex;
+        if (!CanDrop(route,index,actor,anim,out var diff))
+        {
+            if (current.ConnectedGap != null || current.Ladders != null ||
+                Math.Abs(current.WorldPosition.X - actor.WorldPosition.X) > ExitReach(route) ||
+                Math.Abs(current.WorldPosition.Y - actor.WorldPosition.Y) > route.Shape.Top - route.Shape.Bottom ||
+                !CanDrop(route,index + 1,actor,anim,out diff) ||
+                route.Steps[index + 1].DropSurface is { IsPlatform: false } stairs && current.Stairs != stairs) { return true; }
+            path.SkipToNextNode();
+        }
+        __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X,-32,32),Math.Min(diff.Y,-24)));
+        return false;
+    }
+
+    internal static bool CanDrop(RouteRecord route, int index, Character actor, HumanoidAnimController anim, out Vector2 diff)
+    {
+        diff = default;
+        if ((uint)index >= (uint)route.Steps.Length || route.Steps[index] is not { DropSurface: Structure surface } step ||
+            !OnDropSurface(anim,surface)) { return false; }
+        diff = step.Target.WorldPosition - actor.WorldPosition;
+        // Route waypoints are rounded to display units.
+        return diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 &&
+            (!surface.IsPlatform || Math.Abs(diff.X) <= ExitReach(route));
+    }
+
+    internal static bool OnDropSurface(HumanoidAnimController anim, Structure surface) => !surface.Removed &&
+        (surface.IsPlatform ? anim.floorFixture?.Body.UserData == surface : anim.Stairs == surface);
+
+    private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);
+}
+
+[HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
+internal static class DropPlatformCollision
+{
+    static void Postfix(HumanAIController __instance)
+    {
+        if (__instance.SteeringManager is not IndoorsSteeringManager { CurrentPath: { Unreachable: false, Finished: false } path } ||
+            __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } actor ||
+            !Navigator.Routes.TryGetValue(path,out var route) || (uint)path.CurrentIndex >= (uint)route.Steps.Length ||
+            route.Steps[path.CurrentIndex].DropSurface is not { } surface || !DropSteering.OnDropSurface(anim,surface)) { return; }
+
+        if (DropSteering.CanDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
+        else if (surface.IsPlatform) { anim.IgnorePlatforms = false; }
+    }
+}
+
+[HarmonyPatch(typeof(IndoorsSteeringManager), "CheckDoorsInPath")]
+internal static class DoorRejection
+{
+    static void Prefix(IndoorsSteeringManager __instance, out bool __state)
+        => __state = __instance.CurrentPath is { Unreachable: false };
+
+    static void Postfix(IndoorsSteeringManager __instance, bool __state)
+    {
+        if (!__state || __instance.CurrentPath is not { Unreachable: true } path ||
+            __instance.character is not { AIController: HumanAIController } actor ||
+            !Navigator.Routes.TryGetValue(path,out var route)) { return; }
+        var node = path.NextNode?.ConnectedDoor != null ? path.NextNode : path.CurrentNode;
+        if (node?.ConnectedDoor is Door door && !route.IsNearDoor(actor,door,node.WorldPosition))
+        {
+            path.Unreachable = false;
+        }
+    }
+}
+
+[HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
+internal static class DoorApproachSteering
+{
+    [HarmonyPriority(Priority.First)]
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    {
+        if (__instance.CurrentPath is not { Unreachable: false } path ||
+            !Navigator.Routes.TryGetValue(path,out var route) || route.BlockedDoor is not Door door ||
+            __instance.character is not Character actor) { return true; }
+        var approach = path.Nodes[^1];
+        if (actor.CurrentHull == approach.CurrentHull && route.IsNearDoor(actor,door,approach.WorldPosition))
+        {
+            __result = Vector2.Zero;
+            var gap = door.LinkedGap;
+            if (NavigationWorld.Usable(gap,0,route.Shape))
+            {
+                var waypoint = PathViews.Location(approach.WorldPosition,approach.Submarine,approach.CurrentHull);
+                waypoint.ConnectedGap = gap;
+                if (__instance.PathFinder.GetSingleNodePenalty(new PathNode(waypoint)).HasValue)
+                {
+                    Navigator.Invalidated(__instance.PathFinder);
+                    __instance.ResetPath();
+                    __instance.findPathTimer = -1;
+                    return false;
+                }
+            }
+            path.Unreachable = true;
+            Navigator.Failures.AddOrUpdate(path,$"[Abandoned] Door {door.Item.ID} cannot be crossed");
+            return false;
+        }
+        if (!path.Finished) { return true; }
+        __result = ConvertUnits.ToSimUnits(approach.WorldPosition - actor.WorldPosition);
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
+internal static class DirectAscentSteering
+{
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    {
+        if (__instance.character is not { AnimController: HumanoidAnimController { InWater: false, CanWalk: true }, IsClimbing: false } actor ||
+            __instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
+            !Navigator.Routes.TryGetValue(path, out var route)) { return true; }
+        while (path.CurrentIndex < route.Steps.Length && route.Steps[path.CurrentIndex].Action == NavAction.Ascend &&
+            path.CurrentNode is WayPoint node)
+        {
+            Vector2 diff = node.WorldPosition - actor.WorldPosition;
+            bool atHeight = diff.Y <= 8;
+            if (atHeight && Math.Abs(diff.X) <= 12)
+            {
+                path.SkipToNextNode();
+                continue;
+            }
+            __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X, -24, 24), atHeight ? 0 : 32));
+            return false;
         }
         return true;
     }

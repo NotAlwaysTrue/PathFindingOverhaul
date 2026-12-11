@@ -89,7 +89,9 @@ internal sealed class PreviewConnectivity(AgentShape shape)
     {
         if (parts.TryGetValue(face,out var found)) { return found; }
         var result = parts[face] = [];
-        if (face.Region.Obsolete || !face.Allows(shape)) { return result; }
+        var world = NavigationWorld.Instance;
+        if (face.Region.Obsolete || !face.Allows(shape) ||
+            world.Frozen && face.Region.RequiresDockingAccess && !world.Reachable(face,shape)) { return result; }
         var solids = ExteriorObstacles.PreviewObstacles(face,shape);
         if (solids.Count == 0) { result.Add(new(face,null)); return result; }
         var tree = new PolyTree64();
@@ -182,21 +184,23 @@ internal sealed class PreviewConnectivity(AgentShape shape)
 
     internal bool Accessible(Face face,Vector2 local) => parts.TryGetValue(face,out var list) && list.Any(p => p.Reached && p.Contains(local));
 
-    internal bool AllPartsReached(Face face) => parts.TryGetValue(face,out var list) && list.Count>0 && list.TrueForAll(static p => p.Reached);
-
-    internal void OpenSpans(Face face,Portal edge,List<(float Start,float End)> open)
+    internal IEnumerable<Vector2> ReachableTriangles(Face face)
     {
-        if (!parts.TryGetValue(face,out var list)) { return; }
+        if (!parts.TryGetValue(face,out var list)) { yield break; }
         foreach (var part in list)
         {
             if (!part.Reached) { continue; }
-            if (part.Polygon == null) { open.Add((0,1)); return; }
-            cuts.Clear(); cuts.Add(0); cuts.Add(1);
-            part.Intersections(edge.A,edge.B,cuts); cuts.Sort();
-            for (int i=1; i<cuts.Count; i++)
+            if (part.Polygon is not { Polygon: { } outer } polygon)
             {
-                double a=cuts[i-1], b=cuts[i];
-                if (b>a && part.Contains(edge.A,edge.B,(a+b)*0.5)) { open.Add(((float)a,(float)b)); }
+                foreach (var point in face.Vertices) { yield return point; }
+                continue;
+            }
+            var paths = new Paths64 { outer };
+            for (int i=0; i<polygon.Count; i++) { paths.Add(polygon[i].Polygon!); }
+            Clipper.Triangulate(paths, out var triangles);
+            foreach (var triangle in triangles)
+            {
+                foreach (var point in triangle) { yield return MeshMath.Vec(point) / ClipScale; }
             }
         }
     }

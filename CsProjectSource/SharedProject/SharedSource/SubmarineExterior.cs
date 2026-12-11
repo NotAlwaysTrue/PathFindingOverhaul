@@ -145,7 +145,7 @@ internal sealed partial class NavigationWorld
         foreach (var (gap,hull) in openings)
         {
             var room = Geometry(RegionKey.Room(hull),shape);
-            if (room.Passages.TryGetValue(gap,out var anchor) && origins.Known.GetValueOrDefault(anchor.Face.Island) &&
+            if (room.PassagesFor(shape).TryGetValue(gap,out var anchor) && origins.Known.GetValueOrDefault(anchor.Face.Island) &&
                 Usable(gap,0,shape) && ThroughGap(anchor.Face,gap,hull,shape) is Crossing exit &&
                 exit.To.Island == island) { return true; }
         }

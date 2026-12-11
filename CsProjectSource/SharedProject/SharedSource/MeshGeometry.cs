@@ -7,14 +7,34 @@ internal readonly record struct Portal(Vector2 A, Vector2 B)
 {
     internal Vector2 Middle => (A + B) * 0.5f;
     internal Portal Offset(Vector2 v) => new(A + v, B + v);
+
+    internal bool TryIntersect(Vector2 start, Vector2 end, out Vector2 point)
+    {
+        point = default;
+        Vector2 edge = B - A, direction = end - start, offset = start - A;
+        float denominator = MeshMath.Cross(edge, direction);
+        if (Math.Abs(denominator) < 0.001f) { return false; }
+        float alongEdge = MeshMath.Cross(offset, direction) / denominator;
+        float alongRoute = MeshMath.Cross(offset, edge) / denominator;
+        if (alongEdge <= 0 || alongEdge >= 1 || alongRoute <= 0 || alongRoute >= 1) { return false; }
+        point = A + edge * alongEdge;
+        return true;
+    }
 }
 
 internal sealed class Face
 {
     internal NavAction Mode;
     internal Crossing[]? StaticExits;
-    internal bool Allows(AgentShape shape) => Mode == NavAction.Swim ||
-        (Mode == NavAction.Climb ? shape.Climb : shape.Walk);
+    private Crossing[]? crouchExits;
+    internal ref Crossing[]? ExitsFor(AgentShape shape) => ref (shape.Crouches && Region.Key.Hull != null ? ref crouchExits : ref StaticExits);
+    internal bool Allows(AgentShape shape) => Mode switch
+    {
+        NavAction.Swim => true,
+        NavAction.Climb => shape.Climb,
+        NavAction.Crouch => shape.Walk && shape.Crouches,
+        _ => shape.Walk
+    };
     internal FaceIsland Island = null!;
     internal readonly Region Region;
     internal readonly Vector2[] Vertices;
