@@ -77,6 +77,7 @@ internal sealed partial class NavigationWorld
         ownedMeshes.Clear();
         dockingAnchors.Clear();
         dockingRooms.Clear();
+        dockingPassages.Clear();
         frozen = preparing = false;
         PreparationMilliseconds = 0;
         dirty.Clear();

@@ -87,6 +87,13 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         byKey.TryGetValue(RegionKey.Room(from.CurrentHull), out var region) &&
         Region.IsDirectAscent(new(region, from.WorldPosition, from.ConnectedGap), new(region, to.WorldPosition, to.ConnectedGap));
     private readonly Dictionary<Gap, (int State, Vector2 Location)> gates = gaps.ToDictionary(g => g, g => (DoorState(g), g.Position));
+    private Hull? dockingOrigin;
+    internal void AddDockingExit(Hull origin, NavigationWorld.DockingExit exit, bool blocked)
+    {
+        dockingOrigin = origin;
+        if (exit.Middle is Gap middle) { gates.TryAdd(middle, (DoorState(middle), middle.Position)); }
+        if (!blocked) { gates.TryAdd(exit.Hatch, (DoorState(exit.Hatch), exit.Hatch.Position)); }
+    }
     private int cursor;
     private int lastHelmIndex = -1;
     private float lastHelmDistance;
@@ -106,6 +113,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal bool Valid(SteeringPath path)
     {
         using var timing = new SimulationTime.Section();
+        if (dockingOrigin is { } origin && !NavigationWorld.Instance.IsDockingPassage(origin)) { return false; }
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
         if (shape.Vessel is Submarine sub)
         {
@@ -353,10 +361,14 @@ internal static class Navigator
 
     private static SteeringPath Search(Vector2 start, Vector2 end, AgentShape shape, Hull? startHull, QueryPolicy policy, bool visibility, string reason,
         Structure? currentStairs, SteeringPath? currentPath, bool directSwim, Hull? workRoom = null,
-        float reach = float.PositiveInfinity)
+        float reach = float.PositiveInfinity, (Face Face, Vector2 Point)? dockingSource = null)
     {
         var home = shape.Actor?.CurrentHull?.Submarine ?? shape.Actor?.Submarine;
-        var source = Endpoint(start, shape, startHull ?? shape.Actor?.CurrentHull, policy, true, visibility, currentStairs, currentPath,home);
+        var hint = startHull ?? shape.Actor?.CurrentHull;
+        if (dockingSource == null && shape.Character && Hull.FindHull(start, hint) is Hull origin &&
+            NavigationWorld.Instance.IsDockingPassage(origin))
+        { return SearchDockingExit(origin); }
+        var source = dockingSource ?? Endpoint(start, shape, hint, policy, true, visibility, currentStairs, currentPath,home);
         var target = Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
         if (source.Face == null) { return NoPath("No visible traversable start for this agent or start filter"); }
         if (target.Face != null && target.Face.Region != source.Face.Region && policy.CanApproachBlockedDoors &&
@@ -379,6 +391,62 @@ internal static class Navigator
         var doorPath = SearchCorridor(start, end, shape, policy, reason, home,
             (source.Face, source.Point), (target.Face, target.Point), approachBlockedDoors:true);
         return Routes.TryGetValue(doorPath,out var route) && route.BlockedDoor != null ? doorPath : path;
+
+        SteeringPath SearchDockingExit(Hull origin)
+        {
+            SteeringPath? best = null, approach = null;
+            foreach (var exit in NavigationWorld.Instance.DockingExits(origin, shape, policy.GapWidth))
+            {
+                var anchor = exit.Anchor;
+                var region = anchor.Face.Region;
+                var portal = region.ToWorld(anchor.Portal);
+                var landing = region.ToWorld(anchor.Point);
+                if (!policy.Endpoint(anchor.Face, landing, first: true)) { continue; }
+                var approachPoint = exit.Middle?.WorldPosition ?? start;
+                float extra = policy.MinimumTravelCost(start, approachPoint) + policy.MinimumTravelCost(approachPoint, portal);
+                bool blocked = !NavigationWorld.Usable(exit.Hatch, policy.GapWidth, shape) ||
+                    !float.IsFinite(policy.Step(new(region, approachPoint), new(region, portal, exit.Hatch),
+                        new RoutePoint(region, exit.Approach.WorldPosition)));
+                if (blocked && (!policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false })) { continue; }
+                var path = blocked ? new SteeringPath() :
+                    Search(landing, end, shape, region.Key.Hull, policy, visibility, reason, null, null,
+                        directSwim, workRoom, reach, (anchor.Face, landing));
+                if (path.Unreachable) { continue; }
+                path.Cost += extra;
+                Routes.TryGetValue(path, out var route);
+                bool stopsAtDoor = blocked || route?.BlockedDoor != null;
+                var previous = stopsAtDoor ? approach : best;
+                if (previous != null && path.Cost >= previous.Cost) { continue; }
+
+                var hatch = PathViews.Location(portal, exit.Approach.Submarine, exit.Approach);
+                hatch.ConnectedGap = blocked ? null : exit.Hatch;
+                hatch.Ladders = region.LadderAt(anchor.Point) ?? path.Nodes.FirstOrDefault()?.Ladders;
+                if (path.Nodes.FirstOrDefault() is WayPoint next) { Link(hatch, next); }
+                path.Nodes.Insert(0, hatch);
+                if (exit.Middle is Gap middle)
+                {
+                    var transition = PathViews.Location(approachPoint, exit.Approach.Submarine, exit.Approach);
+                    transition.ConnectedGap = middle;
+                    Link(transition, hatch);
+                    path.Nodes.Insert(0, transition);
+                }
+                if (route == null)
+                {
+                    route = new(shape, [region], [], $"[Docking] {reason}", exit.Hatch.ConnectedDoor);
+                    Routes.Add(path, route);
+                }
+                route.AddDockingExit(origin, exit, blocked);
+                if (stopsAtDoor) { approach = path; }
+                else { best = path; }
+            }
+            return best ?? approach ?? NoPath("No reachable hatch from the docking passage");
+
+            static void Link(WayPoint from, WayPoint to)
+            {
+                from.linkedTo.Add(to);
+                to.linkedTo.Add(from);
+            }
+        }
     }
 
     private static SteeringPath SearchRoute(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy, string reason,
