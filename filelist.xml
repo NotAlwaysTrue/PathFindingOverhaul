@@ -1,4 +1,4 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="PathFinding Overhaul" modversion="1.0.4" corepackage="False" steamworkshopid="3853853786" gameversion="1.15.38.1" AccentColor="{R:255 G:255 B:255 A:255}">
+<contentpackage name="PathFinding Overhaul" modversion="1.0.5" corepackage="False" steamworkshopid="3853853786" gameversion="1.15.38.1" AccentColor="{R:255 G:255 B:255 A:255}">
   <PluginInfo file="%ModDir%/PluginInfo.xml" />
 </contentpackage>
