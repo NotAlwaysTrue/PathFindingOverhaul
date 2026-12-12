@@ -43,7 +43,7 @@ internal sealed partial class NavigationWorld
         BreachRevision++;
 #endif
         breachIndexes.Clear();
-        outsideGaps.Clear();
+        InvalidateOutsideGaps();
     }
 
     private BreachIndex? GetBreachIndex(AgentShape shape)

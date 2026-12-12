@@ -57,6 +57,11 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
         NavigationWorld.Instance.Clear();
         Navigator.Reset();
         Swimming.Clear();
+        EnvironmentCostWorld.Clear();
+        AvoidanceWorld.Clear();
+        EnvironmentReview.Clear();
+        VesselNavigation.Reset();
+        NavigationMetrics.Clear();
 #if DEBUG
         LegacySearch.Calls = 0;
 #endif

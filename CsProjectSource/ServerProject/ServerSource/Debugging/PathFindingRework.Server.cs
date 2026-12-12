@@ -34,6 +34,8 @@ public sealed partial class PathFindingRework
                 if (!GameMain.Server.ConnectedClients.Contains(client) || !Authorized(client))
                 { subscriptions.Remove(client); continue; }
                 Network.SendToClient(client, DebugHeader.Route, DebugRoutes.Snapshot(selection));
+                if (Entity.FindEntityByID(selection.Target) is Character c && !c.IsDead)
+                { Network.SendToClient(client,DebugHeader.Local,LocalDiagnostics.Capture(selection,c)); }
                 if (Entity.FindEntityByID(selection.Target) == null) { subscriptions.Remove(client); }
             }
         }

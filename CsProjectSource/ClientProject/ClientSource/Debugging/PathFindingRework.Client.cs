@@ -17,6 +17,11 @@ public sealed partial class PathFindingRework
 
     static partial void InitPlatform()
     {
+        Network.RegisterHandler<DebugHeader, LocalPacket>(DebugHeader.Local, data =>
+        {
+            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation)
+            { NavigationDisplay.Local = data; }
+        });
         Network.RegisterHandler<DebugHeader, RoutePacket>(DebugHeader.Route, data =>
         {
             if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; }
@@ -29,6 +34,7 @@ public sealed partial class PathFindingRework
     [HarmonyPatch(typeof(SubEditorScreen),"TestSubmarine")]
     private static class SubEditorTestStarted
     {
+        static void Prefix() => NavigationCompilation.Start();
         static void Postfix() => PrepareSubEditorTest();
     }
 
@@ -48,7 +54,7 @@ public sealed partial class PathFindingRework
         if (selection.Target != 0) { Select(0); }
     }
 
-    static partial void ResetPlatform() { selection = new(0, selection.Generation + 1); remoteRoute = null; showingHelms = false; helms.Clear(); MeshPreview.Clear(); RemoveTestMeshButton(); }
+    static partial void ResetPlatform() { selection = new(0, selection.Generation + 1); remoteRoute = null; NavigationDisplay.Local = null; showingHelms = false; helms.Clear(); MeshPreview.Clear(); RemoveTestMeshButton(); }
 
     [HarmonyPatch(typeof(Steering), "UpdateAutoPilot")]
     private static class TrackActiveHelm
@@ -62,6 +68,14 @@ public sealed partial class PathFindingRework
     private static void SelectDebugRoute(string[] args)
     {
         string? mode = args.FirstOrDefault()?.ToLowerInvariant();
+        if (mode == "cost")
+        {
+            string[] names = ["flood","combat","fire","pressure","total","off"];
+            int index = Array.IndexOf(names,args.ElementAtOrDefault(1)?.ToLowerInvariant());
+            if (index < 0) { Console.NewMessage("navmesh cost flood | combat | fire | pressure | total | off"); }
+            else { NavigationDisplay.Layer = index; }
+            return;
+        }
         if (mode == "clear") { Select(0); return; }
         if (!HumanAIController.DebugAI) { Console.NewMessage("Enable debugai to see the NavMesh and select a route."); return; }
         ushort id;
@@ -80,6 +94,7 @@ public sealed partial class PathFindingRework
     private static void Select(ushort id)
     {
         selection = new(id, selection.Generation + 1);
+        NavigationDisplay.Local = null;
         remoteRoute = null;
         if (GameMain.Client != null) { Network.Send(DebugHeader.Subscribe, selection); }
     }

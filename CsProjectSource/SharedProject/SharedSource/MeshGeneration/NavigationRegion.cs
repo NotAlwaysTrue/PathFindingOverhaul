@@ -105,6 +105,7 @@ internal sealed partial class Region
 {
     internal readonly RegionKey Key;
     internal readonly bool RequiresDockingAccess;
+    internal bool HasOpenSeam;
     internal readonly List<Face> RawFaces = new();
     internal readonly List<FaceIsland> Islands = new();
 #if DEBUG
@@ -291,9 +292,14 @@ internal sealed partial class Region
     internal Ladder? LadderAt(Vector2 local)
     {
         var p = local - bakeOffset;
-        return Ladders.Find(l => !l.Item.Removed && !l.Item.IsHidden && !l.Item.NonInteractable &&
-            Math.Abs(p.X - l.Item.Position.X) <= Math.Max(12, l.Item.Rect.Width / 2) &&
-            p.Y >= l.Item.Rect.Y - l.Item.Rect.Height - 10 && p.Y <= l.Item.Rect.Y + 30);
+        foreach (var ladder in Ladders)
+        {
+            var item = ladder.Item;
+            if (!item.Removed && !item.IsHidden && !item.NonInteractable &&
+                Math.Abs(p.X - item.Position.X) <= Math.Max(12, item.Rect.Width / 2) &&
+                p.Y >= item.Rect.Y - item.Rect.Height - 10 && p.Y <= item.Rect.Y + 30) { return ladder; }
+        }
+        return null;
     }
 
     internal const float WalkBandHalfHeight = 12;
@@ -318,8 +324,15 @@ internal sealed partial class Region
         return floor;
     }
 
-    internal Structure? StairsAt(Vector2 local) => StairRuns.Find(s =>
-        Vector2.DistanceSquared(local, MeshMath.Closest(s.Segment.A, s.Segment.B, local)) < 24 * 24).Stair;
+    internal Structure? StairsAt(Vector2 local)
+    {
+        foreach (var (stair, segment) in StairRuns)
+        {
+            if (Vector2.DistanceSquared(local, MeshMath.Closest(segment.A, segment.B, local)) < 24 * 24)
+            { return stair; }
+        }
+        return null;
+    }
 
     internal static bool IsSteepAscent(RoutePoint from, RoutePoint to)
     {

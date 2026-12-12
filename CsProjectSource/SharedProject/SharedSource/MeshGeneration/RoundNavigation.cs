@@ -61,6 +61,9 @@ internal sealed partial class NavigationWorld
     }
     private static readonly Region EmptyRegion = new(default,default,empty:true);
     internal double PreparationMilliseconds { get; private set; }
+    internal double IndexMilliseconds { get; private set; }
+    internal double CompileWaitMilliseconds { get; private set; }
+    internal int PreparedProfiles { get; private set; }
 
     private static AgentShape Profile(AgentShape shape) => shape with { Actor = null };
     private static readonly AgentShape MinimumCharacterShape = AgentShape.Swimmer(0,0);
@@ -110,6 +113,7 @@ internal sealed partial class NavigationWorld
 
     private void PrepareMeshes(Level? loaded,Submarine? testSub,TileBounds bounds)
     {
+        NavigationCompilation.Start();
         Clear();
         level = loaded;
         editorTestSub = testSub;
@@ -147,6 +151,43 @@ internal sealed partial class NavigationWorld
         }
         preparing = false;
         frozen = true;
+        // Reachability must see the frozen point mesh. No new geometry is built
+        // for a larger, crouching or species-specific collider.
+        long began = Stopwatch.GetTimestamp();
+        PrepareRoundIndexes();
+        IndexMilliseconds = Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        began = Stopwatch.GetTimestamp();
+        NavigationCompilation.Finish();
+        CompileWaitMilliseconds = Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        PreparationMilliseconds += IndexMilliseconds + CompileWaitMilliseconds;
+    }
+
+    private void PrepareRoundIndexes()
+    {
+        InvalidateOutsideGaps();
+        Navigator.PrepareSearch();
+        foreach (var room in bakedPassages.Keys) { EnvironmentCostWorld.Get(room); }
+        var profiles = new HashSet<AgentShape>();
+        void Include(AgentShape shape)
+        {
+            var profile = Profile(shape);
+            profiles.Add(profile);
+            if (profile.Crouching() is { } low) { profiles.Add(low); }
+        }
+        Include(CrewShape);
+        foreach (var actor in Character.CharacterList)
+        {
+            if (actor.Removed || actor.AIController is not { } ai ||
+                actor.AnimController?.Collider?.FarseerBody == null) { continue; }
+            Include(AgentShape.ForCharacter(ai));
+        }
+        foreach (var profile in profiles)
+        {
+            _ = DockingAccess(profile);
+            _ = OutsideGaps(default,profile);
+        }
+        PreparedProfiles = profiles.Count;
+        AvoidanceWorld.Prepare();
     }
 
     private void PrepareProfile(TileBounds bounds, AgentShape shape)
@@ -165,13 +206,22 @@ internal sealed partial class NavigationWorld
             {
                 if (room.Key.Hull == null) { continue; }
                 PreparePlatformDrops(room);
+                PrepareSwimAnchors(room);
                 GetPassageAnchors(room);
             }
         }
         var origin = level?.StartPosition ?? editorTestSub!.WorldPosition;
         foreach (var region in regions)
         {
-            foreach (var face in region.RawFaces) { StaticExits(face,shape,origin,origin); }
+            foreach (var face in region.RawFaces)
+            {
+                var exits = StaticExits(face,shape,origin,origin);
+                if (region.Key.Hull == null || region.HasOpenSeam) { continue; }
+                foreach (var edge in exits)
+                {
+                    if (edge.Gap == null && edge.To.Region != region) { region.HasOpenSeam = true; break; }
+                }
+            }
         }
         HashSet<FaceIsland> dockingIslands = new();
         if (shape.Character)
@@ -246,5 +296,6 @@ internal sealed partial class NavigationWorld
 [HarmonyPatch(typeof(GameSession),nameof(GameSession.StartRound),typeof(LevelData),typeof(bool))]
 internal static class RoundNavigation
 {
+    static void Prefix() => NavigationCompilation.Start();
     static void Postfix() => NavigationWorld.Instance.PrepareRound();
 }

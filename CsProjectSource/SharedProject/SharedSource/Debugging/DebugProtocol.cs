@@ -4,7 +4,7 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
-internal enum DebugHeader : byte { Subscribe, Route }
+internal enum DebugHeader : byte { Subscribe, Route, Local }
 [NetworkSerialize]
 internal readonly record struct Selection(ushort Target, uint Generation) : INetSerializableStruct;
 [NetworkSerialize]
@@ -72,6 +72,7 @@ internal static class DebugRoutes
         {
             if (!string.IsNullOrWhiteSpace(route.Reason)) { state += $" | {route.Reason}"; }
             if (route.BlockedDoor is { } door) { state += $" | Blocked by door #{door.Item.ID}"; }
+            if (selection.Generation != 0 && EnvironmentReview.Describe(actor,path) is { } cost) { state += "\n" + cost.Describe(); }
         }
         return Packet(actor.WorldPosition, path, $"{Activity(actor)}\n{state}");
 

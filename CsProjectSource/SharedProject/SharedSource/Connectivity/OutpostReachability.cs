@@ -32,6 +32,14 @@ internal sealed partial class NavigationWorld
 #endif
     private double lastPortCheck = -1;
     private int portPositions;
+    private int portLayout;
+    private readonly HashSet<AgentShape> positionDependentPorts = new();
+
+    private void InvalidateOutsideGaps()
+    {
+        outsideGaps.Clear();
+        positionDependentPorts.Clear();
+    }
     private int topologyStamp;
     private double topologyChecked = -1;
 
@@ -42,7 +50,7 @@ internal sealed partial class NavigationWorld
 #if CLIENT
         previewMap = previewSource = null;
 #endif
-        outsideGaps.Clear();
+        InvalidateOutsideGaps();
     }
 
     private void ResetReachability()
@@ -288,10 +296,19 @@ internal sealed partial class NavigationWorld
             if (lastPortCheck != Timing.TotalTime)
             {
                 lastPortCheck = Timing.TotalTime;
+                var layout = new HashCode();
                 var stamp = new HashCode();
-                foreach (var sub in Submarine.Loaded) { stamp.Add(sub.ID); stamp.Add(sub.Position); }
+                layout.Add(Gap.GapList.Count);
+                foreach (var sub in Submarine.Loaded) { layout.Add(sub); stamp.Add(sub.Position); }
+                int identity = layout.ToHashCode();
                 int current = stamp.ToHashCode();
-                if (current != portPositions) { portPositions = current; outsideGaps.Clear(); }
+                if (identity != portLayout) { InvalidateOutsideGaps(); portLayout = identity; }
+                else if (current != portPositions)
+                {
+                    foreach (var profile in positionDependentPorts) { outsideGaps.Remove(profile); }
+                    positionDependentPorts.Clear();
+                }
+                portPositions = current;
             }
             shape = Profile(shape);
         }
@@ -303,6 +320,11 @@ internal sealed partial class NavigationWorld
                 if (gap.IsRoomToRoom || gap.linkedTo.OfType<Hull>().FirstOrDefault() is not Hull hull) { continue; }
                 if (!frozen && !preparing && ExteriorObstacles.IsFixedScene(hull.Submarine)) { continue; }
                 var key = OpenWaterKey(OutsidePoint(gap,hull,shape),shape,hull.Submarine);
+                // A port projected onto its own shell stays in that local frame as
+                // the boat translates. Ocean tiles for moving ports can change.
+                if (frozen && (gap.Submarine != hull.Submarine || hull.Submarine == null ||
+                    key.Exterior != hull.Submarine && !ExteriorObstacles.IsFixedScene(hull.Submarine)))
+                { positionDependentPorts.Add(shape); }
                 if (!byTile.TryGetValue(key, out var list)) { byTile[key] = list = []; }
                 list.Add((gap, hull));
             }

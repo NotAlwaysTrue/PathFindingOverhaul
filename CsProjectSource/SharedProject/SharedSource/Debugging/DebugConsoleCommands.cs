@@ -61,13 +61,16 @@ public sealed partial class PathFindingRework
     private static void ShowPerformance(string[] args)
     {
         var world = NavigationWorld.Instance;
-        Console.NewMessage($"Path query P95 {Navigator.P95:F2} ms. " +
+        Console.NewMessage($"Path query P95 {Navigator.P95:F2} ms ({Navigator.Queries} queries). " +
             $"Round navigation preparation {world.PreparationMilliseconds:F1} ms. " +
+            $"Includes {world.PreparedProfiles} character profiles and indexes {world.IndexMilliseconds:F1} ms, " +
+            $"warmup wait {world.CompileWaitMilliseconds:F1} ms. " +
+            NavigationCompilation.Stats + NavigationMetrics.QueryStats +
             $"Mesh builds {world.Builds}, frozen {world.Frozen}. " +
             $"Mesh build time {world.BuildMilliseconds:F1} ms total, {world.PeakBuildMilliseconds:F2} ms peak. " +
             $"Simulation update P95 {SimulationTime.P95:F2} ms, peak {SimulationTime.Peak:F2} ms; " +
             $"{SimulationTime.OverBudget}/{SimulationTime.Ticks} ticks over 16 ms. Timed navigation peak {SimulationTime.NavigationPeak:F2} ms, " +
             $"{SimulationTime.NavigationOverBudget} ticks over 16 ms. " +
-            $"Managed heap {GC.GetTotalMemory(false) / 1048576.0:F1} MiB.");
+            $"Managed heap {GC.GetTotalMemory(false) / 1048576.0:F1} MiB. " + NavigationMetrics.Stats);
     }
 }

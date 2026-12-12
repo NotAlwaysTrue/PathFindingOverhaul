@@ -16,6 +16,7 @@ internal sealed partial class NavigationWorld
 
     internal void ConnectDockingPassage(DockingPort port)
     {
+        if (frozen) { InvalidateOutsideGaps(); }
         if (!frozen || !port.Docked || port.DockingTarget is not { Docked: true } peer || peer.DockingTarget != port ||
             !dockingAnchors.TryGetValue(port, out var first) || !dockingAnchors.TryGetValue(peer, out var second)) { return; }
         if (first.Gap.linkedTo.OfType<Hull>().FirstOrDefault(h => !h.ShouldBeSaved && !h.Removed) is not Hull a ||
@@ -29,7 +30,11 @@ internal sealed partial class NavigationWorld
 
     internal void RemoveDockingPassage(Hull hull)
     {
-        if (dockingPassages.Remove(hull, out var passage)) { dockingPassages.Remove(passage.Other); }
+        if (dockingPassages.Remove(hull, out var passage))
+        {
+            dockingPassages.Remove(passage.Other);
+            InvalidateOutsideGaps();
+        }
     }
 
     internal bool IsDockingPassage(Hull? hull) => hull != null && dockingPassages.ContainsKey(hull);

@@ -11,7 +11,7 @@ internal enum VerticalDirection : byte
 }
 
 internal readonly record struct Crossing(Face To, Portal Edge, Vector2 Landing, Gap? Gap = null, bool Action = false,
-    Gap? ArrivalGap = null, Vector2? Entry = null, Structure? DropPlatform = null)
+    Gap? ArrivalGap = null, Vector2? Entry = null, Structure? DropPlatform = null, bool RequiresWater = false)
 {
     internal Vector2 Via => Entry ?? Edge.Middle;
 }
@@ -84,11 +84,14 @@ internal sealed partial class NavigationWorld
         mobileTerrain.Clear();
         fixedIce.Clear();
         ownedMeshes.Clear();
+        swimAnchors.Clear();
         dockingAnchors.Clear();
         dockingRooms.Clear();
         dockingPassages.Clear();
         frozen = preparing = false;
         PreparationMilliseconds = 0;
+        IndexMilliseconds = CompileWaitMilliseconds = 0;
+        PreparedProfiles = 0;
         dirty.Clear();
         pending.Clear();
         ExteriorObstacles.Clear();
@@ -195,7 +198,7 @@ internal sealed partial class NavigationWorld
 
     internal bool Reachable(Face face, AgentShape shape)
     {
-        if (!face.Allows(shape)) { return false; }
+        if (face.Region.Obsolete || !face.Allows(shape)) { return false; }
         if (level == null && !IsEditorTest) { return true; }
         var origins = Reachability(shape);
         if (frozen && face.Region.RequiresDockingAccess && !origins.Known.GetValueOrDefault(face.Island) &&
@@ -389,6 +392,7 @@ internal sealed partial class NavigationWorld
     internal IEnumerable<Crossing> Crossings(Face face, AgentShape shape, float gapWidth, Vector2 start, Vector2 end,
         bool upstream = false, bool ignoreDoorAccess = false)
     {
+        if (face.Region.Obsolete) { yield break; }
         if (!upstream && face.Region.Platforms != null)
         {
             foreach (var drop in PlatformExits(face, shape)) { yield return drop; }
@@ -669,18 +673,8 @@ internal sealed partial class NavigationWorld
             if (Usable(gap,width,shape)) { return false; }
             deniedDoor |= gap.ConnectedDoor != null && Usable(gap,width,shape,ignoreDoorAccess:true);
         }
-        if (!deniedDoor) { return false; }
         // Adjacent hulls may share an open seam without a corresponding gap entity.
-        foreach (var face in region.RawFaces)
-        {
-            var center = region.ToWorld(face.Center);
-            var exits = StaticExits(face,shape,center,center);
-            foreach (var edge in exits)
-            {
-                if (edge.Gap == null && edge.To.Region != region) { return false; }
-            }
-        }
-        return true;
+        return deniedDoor && !region.HasOpenSeam;
     }
 
     internal static bool Usable(Gap gap, float size, AgentShape shape = default, bool ignoreDoorAccess = false)

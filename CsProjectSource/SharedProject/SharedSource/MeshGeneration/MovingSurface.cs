@@ -132,12 +132,15 @@ internal sealed partial class NavigationWorld
     internal void RemoveSubmarine(Submarine sub)
     {
         RemoveOwnedMeshes(sub);
+        breachedWalls.RemoveWhere(w => w.Submarine == sub);
+        breachIndexes.Clear();
+        foreach (var hull in dockingPassages.Keys.Where(h => h.Submarine == sub).ToArray()) { RemoveDockingPassage(hull); }
         ExteriorObstacles.Remove(sub);
         stairs.Remove(sub);
         adjacentRooms.Clear();
         foreach (var port in dockingAnchors.Keys.Where(p => p.Item.Submarine == sub).ToArray()) { dockingAnchors.Remove(port); }
         foreach (var hull in dockingRooms.Keys.Where(h => h.Submarine == sub).ToArray()) { dockingRooms.Remove(hull); }
-        outsideGaps.Clear();
+        InvalidateOutsideGaps();
     }
 
     private void RemoveOwnedMeshes(object owner)
@@ -147,7 +150,13 @@ internal sealed partial class NavigationWorld
         {
             if (!regions.Remove(id,out var entry)) { continue; }
             var region = entry.Mesh;
+            // Owner removal is the sole in-round exception to the frozen mesh.
             region.Obsolete = true;
+            if (region.Key.Hull is Hull hull)
+            {
+                bakedPassages.Remove(hull);
+                foreach (var face in region.RawFaces) { swimAnchors.Remove(face); }
+            }
             foreach (var index in shellIndexes.Values)
             {
                 if (!index.Shells.Remove(region,out var contacts)) { continue; }

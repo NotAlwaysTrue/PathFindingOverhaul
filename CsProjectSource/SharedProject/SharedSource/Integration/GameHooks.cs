@@ -89,15 +89,23 @@ internal static class LegacyOutdoorGraph
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CalculateSteeringSeek")]
 internal static class RouteInvalidation
 {
-    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result, Vector2 target, float minGapSize,
+        Func<PathNode,bool>? startNodeFilter, Func<PathNode,bool>? endNodeFilter, Func<PathNode,bool>? nodeFilter,
+        bool checkVisibility, float outsideNodePenalty)
     {
         var previous = __instance.CurrentPath;
-        if (previous != null && Navigator.Routes.TryGetValue(previous, out var route) && !route.Valid(previous))
+        RouteRecord? route = null;
+        if (previous != null && Navigator.Routes.TryGetValue(previous, out route) && !route.Valid(previous))
         {
             Navigator.Invalidated(__instance.PathFinder);
             __instance.ResetPath();
             __instance.findPathTimer = -1;
             previous = null;
+        }
+        else if (previous != null && route != null && route.BlockedDoor == null)
+        {
+            EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
+                checkVisibility,outsideNodePenalty);
         }
         if (!FrameBudget.Available && __instance.findPathTimer <= 0)
         {
@@ -398,7 +406,12 @@ internal static class SimulationTime
     internal static double P95 => samples.P95;
     internal static void Clear() { samples.Clear(); Peak = NavigationPeak = 0; Ticks = OverBudget = NavigationOverBudget = 0; }
     [HarmonyPriority(Priority.First)]
-    static void Prefix(out long __state) { tickStart = __state = Stopwatch.GetTimestamp(); navigationTicks = 0; }
+    static void Prefix(out long __state)
+    {
+        VesselNavigation.BindThread();
+        tickStart = __state = Stopwatch.GetTimestamp();
+        navigationTicks = 0;
+    }
     [HarmonyPriority(Priority.Last)]
     static void Postfix(long __state)
     {
@@ -410,6 +423,7 @@ internal static class SimulationTime
         double navMs = navigationTicks * 1000.0 / Stopwatch.Frequency;
         NavigationPeak = Math.Max(NavigationPeak, navMs);
         if (navMs > 16) { NavigationOverBudget++; }
+        NavigationMetrics.EndTick();
         tickStart = 0;
     }
 }
@@ -484,13 +498,21 @@ internal static class UnloadHook
 [HarmonyPatch(typeof(Character), nameof(Character.Remove))]
 internal static class RemovedCharacter
 {
-    static void Postfix(Character __instance) => NavigationWorld.Instance.Forget(__instance);
+    static void Postfix(Character __instance)
+    {
+        NavigationWorld.Instance.Forget(__instance);
+        AvoidanceWorld.Forget(__instance);
+    }
 }
 
 [HarmonyPatch(typeof(Submarine), nameof(Submarine.Remove))]
 internal static class RemovedSubmarine
 {
-    static void Prefix(Submarine __instance) => NavigationWorld.Instance.RemoveSubmarine(__instance);
+    static void Prefix(Submarine __instance)
+    {
+        NavigationWorld.Instance.RemoveSubmarine(__instance);
+        AvoidanceWorld.Clear();
+    }
 }
 
 [HarmonyPatch]

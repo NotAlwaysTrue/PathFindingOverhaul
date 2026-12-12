@@ -4,7 +4,7 @@ using Microsoft.Xna.Framework.Graphics;
 
 namespace PathFindingRework;
 
-internal static class NavigationDisplay
+internal static partial class NavigationDisplay
 {
     private static readonly List<Rectangle> occupied = [];
     private static readonly List<(Vector2 At, string Text, Color Color)> labels = [];
@@ -24,6 +24,7 @@ internal static class NavigationDisplay
         {
             if (selection.Target != 0)
             {
+                DrawLocal(batch,cam,selection);
                 var route = GameMain.Client == null ? DebugRoutes.Snapshot(selection) : remoteRoute;
                 if (route.HasValue) { DrawPlan(batch, cam, route.Value, focused: true); }
                 else { Panel(batch, $"#{selection.Target}  Waiting for route"); }

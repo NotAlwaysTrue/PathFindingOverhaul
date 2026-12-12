@@ -12,7 +12,7 @@ internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Ent
     Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None);
 
 internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps, string reason, Door? blockedDoor = null,
-    Dictionary<WayPoint, Structure>? platformDrops = null)
+    Dictionary<WayPoint, Structure>? platformDrops = null, Dictionary<WayPoint,Portal>? swimPassages = null)
 {
     internal string Reason { get; } = reason;
     internal AgentShape Shape => shape;
@@ -165,6 +165,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             if (byKey.TryGetValue(key, out var r))
             {
                 if (!Current(r)) { return false; }
+                if (swimPassages != null && swimPassages.TryGetValue(n,out var span) &&
+                    !NavigationWorld.CanSwimAcross(r,span,shape)) { return false; }
                 if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current &&
                     !NavigationWorld.Instance.Reachable(current, shape)) { return false; }
             }
@@ -184,6 +186,19 @@ internal static class Navigator
     internal static long Queries;
     private static readonly TimingSamples durations = new();
     internal static double P95 => durations.P95;
+    internal static void PrepareSearch()
+    {
+        RuntimeHelpers.RunClassConstructor(typeof(QueryPolicy).TypeHandle);
+        using var buffers = SearchBuffers.Rent();
+        buffers.Open.EnsureCapacity(128);
+        buffers.Alternatives.EnsureCapacity(64);
+        buffers.Best.EnsureCapacity(512);
+        buffers.Ranges.EnsureCapacity(128);
+        buffers.Exits.EnsureCapacity(512);
+        buffers.Clipped.EnsureCapacity(16);
+        buffers.Parts.EnsureCapacity(8);
+        buffers.Lines.EnsureCapacity(32);
+    }
     internal static void Reset() { Routes.Clear(); Failures.Clear(); history.Clear(); Queries = 0; durations.Clear(); }
 
     internal static SteeringPath Find(PathFinder finder, Vector2 start, Vector2 end, Submarine? host, float gapWidth,
@@ -193,6 +208,7 @@ internal static class Navigator
     {
         using var timing = new SimulationTime.Section();
         long time = Stopwatch.GetTimestamp();
+        bool meshReady = NavigationWorld.Instance.Frozen;
         var offset = host?.Position ?? Vector2.Zero;
         var a = ConvertUnits.ToDisplayUnits(start) + offset;
         var b = ConvertUnits.ToDisplayUnits(end) + offset;
@@ -251,12 +267,18 @@ internal static class Navigator
                 // Keep a standing approach if the standing search already found one.
                 if (!crouchPath.Unreachable && Routes.TryGetValue(crouchPath, out var route) &&
                     (route.BlockedDoor == null || path.Unreachable))
-                { path = crouchPath; }
+                { path = crouchPath; policy = crouchPolicy; }
             }
         }
-        if (Routes.TryGetValue(path, out var record)) { record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager); }
+        if (Routes.TryGetValue(path, out var record))
+        {
+            record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager);
+            EnvironmentReview.Register(path,policy.Environment);
+        }
         Queries++;
-        durations.Add(Stopwatch.GetElapsedTime(time).TotalMilliseconds);
+        double elapsed = Stopwatch.GetElapsedTime(time).TotalMilliseconds;
+        durations.Add(elapsed);
+        NavigationMetrics.RecordQuery(meshReady, shape.Actor?.AIController is HumanAIController, elapsed);
         return path;
     }
 
@@ -353,6 +375,41 @@ internal static class Navigator
     }
 
     private sealed record Visit(Face Face, RoutePoint Node, float G, Visit? Parent, Crossing Via, Door? BlockedDoor = null);
+
+    // The queues, labels and exit slices live only until the path is materialized.
+    // A nested search from a callback must never see its caller's buffers.
+    private sealed class SearchBuffers : IDisposable
+    {
+        // Loading and simulation can run on different threads. Only the idle,
+        // cleared buffer may transfer between them.
+        private static SearchBuffers? idle;
+        internal readonly PriorityQueue<Visit, float> Open = new(), Alternatives = new();
+        internal readonly Dictionary<(Face, RoutePoint), float> Best = new();
+        internal readonly Dictionary<Face, (int Start, int End)> Ranges = new();
+        internal readonly List<Crossing> Exits = [], Clipped = [];
+        internal readonly List<Portal> Parts = [];
+        internal readonly Dictionary<Region, Portal[]> Lines = new();
+
+        internal static SearchBuffers Rent()
+        {
+            return Interlocked.Exchange(ref idle, null) ?? new();
+        }
+
+        public void Dispose()
+        {
+            // Avoid retaining the high-water mark of unusually large ocean searches.
+            if (idle != null || Best.Count > 4096 || Exits.Count > 8192) { return; }
+            Open.Clear();
+            Alternatives.Clear();
+            Best.Clear();
+            Ranges.Clear();
+            Exits.Clear();
+            Clipped.Clear();
+            Parts.Clear();
+            Lines.Clear();
+            Interlocked.CompareExchange(ref idle, this, null);
+        }
+    }
 
     private static SteeringPath NoPath(string reason)
     {
@@ -505,21 +562,25 @@ internal static class Navigator
         var corridor = preferVessel ? null : NavigationWorld.Instance.Corridor(src.Region.Key,dst.Region.Key,shape,policy.GapWidth,start,end,
             ignoreDoorAccess:approachBlockedDoors);
         if (!preferVessel && corridor == null) { return direct ?? NoPath("Disconnected rooms or sea tiles"); }
-        var open = new PriorityQueue<Visit, float>();
-        var alternatives = new PriorityQueue<Visit, float>();
-        var best = new Dictionary<(Face, RoutePoint), float> { [(root.Face, src)] = 0 };
-        var crossings = new Dictionary<Face, Crossing[]>();
+        using var buffers = SearchBuffers.Rent();
+        var open = buffers.Open;
+        var alternatives = buffers.Alternatives;
+        var best = buffers.Best;
+        best.Add((root.Face, src), 0);
+        var crossings = buffers.Ranges;
         // Exits are fully materialized for one face before the next expansion.
-        var parts = new List<Portal>();
-        var equipment = new Dictionary<Region, Portal[]>();
+        var parts = buffers.Parts;
+        var equipment = buffers.Lines;
         var access = NavigationWorld.Instance.DockingAccess(shape);
         open.Enqueue(root,policy.MinimumTravelCost(source.Point,target.Point));
         Explore(open, true);
         // Resume at the exits from the proposed corridor while they can improve the route.
         Explore(alternatives, false);
 
-        IEnumerable<Crossing> ClearCrossings(Face face)
+        void ClearCrossings(Face face)
         {
+            buffers.Clipped.Clear();
+            if (face.Region.Platforms != null) { NavigationWorld.Instance.AddSwimCrossings(face,shape,buffers.Clipped); }
             int overhang = shape.GroundedHalfSize.X - shape.GroundedHalfSize.Y;
             foreach (var crossing in NavigationWorld.Instance.Crossings(face, shape, policy.GapWidth, start, end,
                 ignoreDoorAccess:approachBlockedDoors))
@@ -527,12 +588,12 @@ internal static class Navigator
                 if (!crossing.To.Allows(shape)) { continue; }
                 if (crossing.Action || crossing.Edge.A == crossing.Edge.B)
                 {
-                    yield return crossing;
+                    buffers.Clipped.Add(crossing);
                     continue;
                 }
                 face.Region.ClearParts(crossing.Edge,shape,face.Mode,parts,crossing.To);
                 foreach (var part in parts)
-                { yield return crossing with { Edge = part, Landing = part.Middle }; }
+                { buffers.Clipped.Add(crossing with { Edge = part, Landing = part.Middle }); }
 
                 // Either end of a long grounded collider can rest on a tread.
                 // Offset the center, not the baked triangles. Check the entire
@@ -547,14 +608,16 @@ internal static class Navigator
                     foreach (var part in parts)
                     {
                         var at = part.Middle;
-                        yield return crossing with { Edge = new(at,at), Landing = at, Action = true };
+                        buffers.Clipped.Add(crossing with { Edge = new(at,at), Landing = at, Action = true });
                     }
                 }
             }
         }
 
-        IEnumerable<Crossing> Exits(Face face)
+        (int Start, int End) Exits(Face face)
         {
+            var output = buffers.Exits;
+            int offset = output.Count;
             var lines = Array.Empty<Portal>();
             var region = face.Region;
             if (shape.Actor != null && region.Key.Hull != null)
@@ -568,11 +631,12 @@ internal static class Navigator
                     foreach (float t in EquipmentSamples(line,lo,hi))
                     {
                         var point = Vector2.Lerp(line.A,line.B,t);
-                        yield return new(face,new(point,point),point);
+                        output.Add(new(face,new(point,point),point));
                     }
                 }
             }
-            foreach (var crossing in ClearCrossings(face))
+            ClearCrossings(face);
+            foreach (var crossing in buffers.Clipped)
             {
                 // Give open portals a crossing on the direct course as well as their midpoint.
                 if (shape.Character && !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
@@ -580,7 +644,7 @@ internal static class Navigator
                     crossing.Edge.TryIntersect(src.World, dst.World, out var point) &&
                     Vector2.DistanceSquared(point, crossing.Via) > 1)
                 {
-                    yield return crossing with { Entry = point, Landing = point };
+                    output.Add(crossing with { Entry = point, Landing = point });
                 }
                 if (!crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null && crossing.Via == crossing.Landing)
                 {
@@ -588,11 +652,12 @@ internal static class Navigator
                     {
                         if (crossing.Edge.TryIntersect(line.A,line.B,out var entry) &&
                             Vector2.DistanceSquared(entry,crossing.Via) > 1)
-                        { yield return crossing with { Entry = entry, Landing = entry }; }
+                        { output.Add(crossing with { Entry = entry, Landing = entry }); }
                     }
                 }
-                yield return crossing;
+                output.Add(crossing);
             }
+            return (offset, output.Count);
         }
 
         IEnumerable<float> EquipmentSamples(Portal line, float lo, float hi)
@@ -622,9 +687,10 @@ internal static class Navigator
                     if (v.G >= finalCost) { continue; }
                 }
                 if (!crossings.TryGetValue(v.Face, out var exits))
-                { crossings[v.Face] = exits = Exits(v.Face).ToArray(); }
-                foreach (var c in exits)
+                { crossings[v.Face] = exits = Exits(v.Face); }
+                for (int index = exits.Start; index < exits.End; index++)
                 {
+                    var c = buffers.Exits[index];
                     if (!c.To.Allows(shape) || !access.Allows(c.To)) { continue; }
                     RoutePoint via = new(v.Face.Region, c.Via, c.Gap);
                     RoutePoint landing = new(c.To.Region, c.Landing, c.ArrivalGap ?? c.Gap);
@@ -688,9 +754,10 @@ internal static class Navigator
         // its scale for path-switch hysteresis; geometric length is a separate property.
         var result = new SteeringPath { Cost = finalCost + visits.Sum(v => v.G + policy.MinimumTravelCost(v.Via.Landing,dst.World)) };
         Dictionary<WayPoint, Structure>? platformDrops = null;
+        Dictionary<WayPoint, Portal>? swimPassages = null;
         if (terminalDoor != null)
         {
-            platformDrops = AddVerifiedCrossings(result, src, dst, visits, shape);
+            platformDrops = AddVerifiedCrossings(result, src, dst, visits, shape, out swimPassages);
             Register(result, "Alternative");
             return result;
         }
@@ -736,7 +803,7 @@ internal static class Navigator
                 old.Ladders ??= v.Face.Region.LadderAt(v.Via.Landing - v.Face.Region.Offset);
             }
             region = v.Face.Region; anchor = v.Via.Landing;
-            AddLanding(result, v, ref platformDrops);
+            AddLanding(result, v, ref platformDrops, ref swimPassages);
             if (v.Via.ArrivalGap!=null) { result.Nodes[^1].ConnectedGap=v.Via.ArrivalGap; }
         }
         if (policy.EnvironmentAction(finish.Node,dst).HasValue) { Flush(finish.Node.World); }
@@ -770,36 +837,47 @@ internal static class Navigator
             {
                 // Smoothing must keep the feasible, faster movement found by the search.
                 result = new SteeringPath { Cost = result.Cost };
-                platformDrops = AddVerifiedCrossings(result, src, dst, visits, shape);
+                platformDrops = AddVerifiedCrossings(result, src, dst, visits, shape, out swimPassages);
             }
         }
         if (shape.Vessel != null && policy.DistanceOnly) { result = ShortenHelmRoute(result,shape); }
         Register(result,policy.EstimatesTravelTime ? "Mixed" : "Alternative");
         return result;
 
-        void Register(SteeringPath path, string strategy) => Routes.Add(path, new(shape,
-            visits.Select(v => v.Face.Region).Append(src.Region).Distinct().ToArray(),
-            path.Nodes.Select(n => n.ConnectedGap).OfType<Gap>().Distinct().ToArray(),
-            terminalDoor == null ? $"[{strategy}] {reason}" : $"[{strategy}] Approach door {terminalDoor.Item.ID} ({reason})",
-            terminalDoor, platformDrops));
+        void Register(SteeringPath path, string strategy)
+        {
+            var record = new RouteRecord(shape,
+                visits.Select(v => v.Face.Region).Append(src.Region).Distinct().ToArray(),
+                path.Nodes.Select(n => n.ConnectedGap).OfType<Gap>().Distinct().ToArray(),
+                terminalDoor == null ? $"[{strategy}] {reason}" : $"[{strategy}] Approach door {terminalDoor.Item.ID} ({reason})",
+                terminalDoor, platformDrops, swimPassages);
+            Routes.Add(path,record);
+        }
     }
 
-    private static void AddLanding(SteeringPath path, Visit visit, ref Dictionary<WayPoint, Structure>? drops)
+    private static void AddLanding(SteeringPath path, Visit visit, ref Dictionary<WayPoint, Structure>? drops,
+        ref Dictionary<WayPoint,Portal>? swimPassages)
     {
         Add(path, visit.Face.Region, visit.Via.Landing);
+        if (visit.Via.RequiresWater)
+        {
+            var room = visit.Face.Region;
+            (swimPassages ??= [])[path.Nodes[^1]] = new(room.ToLocal(visit.Via.Via),room.ToLocal(visit.Via.Landing));
+        }
         if (visit.Via.DropPlatform is Structure platform) { (drops ??= [])[path.Nodes[^1]] = platform; }
     }
 
     private static Dictionary<WayPoint, Structure>? AddVerifiedCrossings(SteeringPath path, RoutePoint src,
-        RoutePoint dst, List<Visit> visits, AgentShape shape)
+        RoutePoint dst, List<Visit> visits, AgentShape shape, out Dictionary<WayPoint,Portal>? swimPassages)
     {
+        swimPassages = null;
         Dictionary<WayPoint, Structure>? drops = null;
         Add(path, src.Region, src.World);
         foreach (var v in visits)
         {
             AddDescent(path, v.Parent!.Face.Region, v.Via.Via, shape);
             if (v.Via.Gap != null) { path.Nodes[^1].ConnectedGap = v.Via.Gap; }
-            AddLanding(path, v, ref drops);
+            AddLanding(path, v, ref drops, ref swimPassages);
             if ((v.Via.ArrivalGap ?? v.Via.Gap) is Gap arrivalGap) { path.Nodes[^1].ConnectedGap = arrivalGap; }
         }
         AddDescent(path, dst.Region, dst.World, shape);
