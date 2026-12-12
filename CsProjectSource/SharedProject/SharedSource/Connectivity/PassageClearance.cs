@@ -111,7 +111,7 @@ internal sealed partial class NavigationWorld
     // External doors and temporary docking passages have only one baked side.
     private IEnumerable<PassageAnchor> SideAnchors(Region room, Gap gap, AgentShape shape, Face? required = null)
     {
-        if (PassageAnchors(room,shape).TryGetValue(gap,out var primary) &&
+        if (GetPassageAnchors(room).TryGetValue(gap,out var primary) &&
             (required == null || primary.Face == required) && primary.Face.Allows(shape))
         {
             var at = room.ToWorld(primary.Portal);

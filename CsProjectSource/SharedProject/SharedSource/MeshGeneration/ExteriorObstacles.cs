@@ -14,13 +14,11 @@ namespace PathFindingRework;
 internal sealed class ExteriorObstacles
 {
     private static readonly Dictionary<Submarine, ExteriorObstacles> cache = new();
-    private static long revisions;
     private static ExteriorObstacles[] mobile = [];
     private static readonly HashSet<Submarine> fixedScenes = new();
     private readonly Dictionary<(int, int), List<Vector2[]>> buckets = new();
     private Vector2 min = new(float.PositiveInfinity), max = new(float.NegativeInfinity);
     private readonly Submarine sub;
-    private readonly long revision = ++revisions;
 
     private ExteriorObstacles(Submarine vessel)
     {
@@ -92,14 +90,28 @@ internal sealed class ExteriorObstacles
         return Clipper.Difference(domain,solid,FillRule.NonZero);
     }
 
+#if DEBUG
     internal static bool Blocked(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore = null)
         => OceanBlocked(a,b,shape,ignore,null);
+#else
+    internal static bool Blocked(Vector2 a,Vector2 b,AgentShape shape) => OceanBlocked(a,b,shape,null,null);
+#endif
 
     internal static bool BreachClear(Submarine sub,Vector2 a,Vector2 b,AgentShape shape) =>
         !QueryWalls(a-sub.Position,b-sub.Position,shape,null,WallKind.Structure,sub);
 
+#if DEBUG
+    // The diagnostic probe requests every collision interval along the segment.
     internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
         Submarine? ignore = null, List<(float Start, float End)>? spans = null)
+        => TestSegment(key, a, b, shape, ignore, spans);
+#else
+    internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape, Submarine? ignore = null)
+        => TestSegment(key, a, b, shape, ignore, null);
+#endif
+
+    private static bool TestSegment(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
+        Submarine? ignore, List<(float Start, float End)>? spans)
     {
         if (key.Hull != null) { return false; }
         if (!key.IsShell) { return OceanBlocked(a,b,shape,ignore,spans); }
@@ -113,8 +125,7 @@ internal sealed class ExteriorObstacles
             var offset = sub.Position;
             if (cache.TryGetValue(sub,out var outline))
             {
-                if (hi.X < outline.min.X+offset.X || lo.X > outline.max.X+offset.X ||
-                    hi.Y < outline.min.Y+offset.Y || lo.Y > outline.max.Y+offset.Y) { continue; }
+                if (!outline.Overlaps(lo,hi)) { continue; }
             }
             else
             {
@@ -354,15 +365,6 @@ internal sealed class ExteriorObstacles
                 b.Y + pos.Y - shape.Bottom < y || b.Y - b.Height + pos.Y - shape.Top > y + size) { continue; }
             if (!cache.TryGetValue(vessel, out var outlines)) { cache[vessel] = outlines = new(vessel); }
             yield return outlines;
-        }
-    }
-
-    internal static void Stamp(RegionKey key, AgentShape shape, ref System.HashCode stamp)
-    {
-        foreach (var outline in Nearby(key, shape))
-        {
-            stamp.Add(outline.revision);
-            stamp.Add(outline.sub.Position.ToPoint());
         }
     }
 

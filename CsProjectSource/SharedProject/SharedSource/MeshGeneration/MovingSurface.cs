@@ -18,7 +18,15 @@ internal sealed class MovingSurface
     internal Vector2 Position => ConvertUnits.ToDisplayUnits(Body.Position);
     internal Vector2 Center => ToWorld((min+max)*0.5f);
     private readonly float radius;
-    internal float Radius => radius;
+    internal (RegionKey Min, RegionKey Max) TileRange
+    {
+        get
+        {
+            var center = Center;
+            var extent = new Vector2(radius);
+            return (RegionKey.Ocean(center - extent), RegionKey.Ocean(center + extent));
+        }
+    }
     internal bool Overlaps(Vector2 lo,Vector2 hi)
     {
         var p = Center;
@@ -97,8 +105,7 @@ internal sealed partial class NavigationWorld
             var surface = new MovingSurface(body);
             movingSurfaces.Add(body,surface);
             if (body.BodyType != BodyType.Static) { mobileTerrain.Add(surface); continue; }
-            var min = RegionKey.Ocean(surface.Center-new Vector2(surface.Radius));
-            var max = RegionKey.Ocean(surface.Center+new Vector2(surface.Radius));
+            var (min, max) = surface.TileRange;
             for (int x=min.X; x<=max.X; x++)
                 for (int y=min.Y; y<=max.Y; y++)
                 {
@@ -113,8 +120,7 @@ internal sealed partial class NavigationWorld
         if (!movingSurfaces.Remove(body,out var surface)) { return; }
         if (!mobileTerrain.Remove(surface))
         {
-            var min = RegionKey.Ocean(surface.Center-new Vector2(surface.Radius));
-            var max = RegionKey.Ocean(surface.Center+new Vector2(surface.Radius));
+            var (min, max) = surface.TileRange;
             for (int x=min.X; x<=max.X; x++)
                 for (int y=min.Y; y<=max.Y; y++)
                     if (fixedIce.TryGetValue((x,y),out var list))

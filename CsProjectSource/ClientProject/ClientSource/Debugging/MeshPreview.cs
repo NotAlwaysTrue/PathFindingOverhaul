@@ -31,8 +31,10 @@ internal sealed partial class MeshPreview(bool ocean)
     private double refreshAt;
     private double nextWindowChange;
     internal static AgentShape Profile => primary.agent;
+#if DEBUG
     internal static string Coverage => $"{primary.snapshots.Count + sea.snapshots.Count}/{primary.requested + sea.requested} regions, {primary.TriangleCount + sea.TriangleCount} triangles";
     private int TriangleCount => snapshots.Values.Sum(s => s.Vertices.Length / 3);
+#endif
 
     internal static void Clear()
     {
@@ -159,7 +161,6 @@ internal sealed partial class MeshPreview(bool ocean)
                 { keys.Add(RegionKey.Room(h)); }
             }
         }
-        int tile = RegionKey.TileSize;
         if (ocean && NavigationWorld.Instance.SeaBounds is { } seaBounds)
         {
             for (int y = Math.Max(bounds.Bottom, seaBounds.Bottom); y <= Math.Min(bounds.Top, seaBounds.Top); y++)
@@ -174,8 +175,7 @@ internal sealed partial class MeshPreview(bool ocean)
         }
         requested = keys.Count;
         var center = new Vector2(view.Center.X, view.Y - view.Height / 2);
-        float Distance(RegionKey key) => Vector2.DistanceSquared(center,
-            key.Hull?.WorldPosition ?? key.Exterior?.WorldPosition ?? key.Surface?.Center ?? new Vector2((key.X + 0.5f) * tile, (key.Y + 0.5f) * tile));
+        float Distance(RegionKey key) => Vector2.DistanceSquared(center, key.WorldCenter);
         int Priority(RegionKey k) => !snapshots.TryGetValue(k, out var old) ? 0 : old.Region.Obsolete ? 1 : 2;
         var ordered = keys.OrderBy(Priority).ThenBy(Distance).ToArray();
         yield return true;

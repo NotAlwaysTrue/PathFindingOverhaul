@@ -67,12 +67,14 @@ internal static class FinderHook
     }
 }
 
+#if DEBUG
 [HarmonyPatch(typeof(PathFinder), "FindPath", typeof(PathNode), typeof(PathNode), typeof(Func<PathNode, bool>), typeof(string), typeof(float), typeof(float))]
 internal static class LegacySearch
 {
     internal static long Calls;
     static void Prefix() => Calls++;
 }
+#endif
 
 [HarmonyPatch(typeof(Submarine), nameof(Submarine.GenerateOutdoorNodes))]
 internal static class LegacyOutdoorGraph
@@ -380,8 +382,7 @@ internal static class GeometryQueue
 [HarmonyPatch(typeof(GameScreen), nameof(GameScreen.Update))]
 internal static class SimulationTime
 {
-    private static readonly double[] samples = new double[512];
-    private static int count, index;
+    private static readonly TimingSamples samples = new();
     internal static long Ticks, OverBudget, NavigationOverBudget;
     internal static double Peak, NavigationPeak;
     private static long tickStart, navigationTicks, sectionStart;
@@ -394,15 +395,15 @@ internal static class SimulationTime
     internal static bool HasTime => tickStart == 0 ||
         (Stopwatch.GetElapsedTime(tickStart).TotalMilliseconds < 13 &&
         (navigationTicks + (depth == 0 ? 0 : Stopwatch.GetTimestamp() - sectionStart)) < Stopwatch.Frequency * 0.002);
-    internal static double P95 => count == 0 ? 0 : samples.Take(count).Order().ElementAt((int)Math.Ceiling(count * 0.95) - 1);
-    internal static void Clear() { count = index = 0; Peak = NavigationPeak = 0; Ticks = OverBudget = NavigationOverBudget = 0; }
+    internal static double P95 => samples.P95;
+    internal static void Clear() { samples.Clear(); Peak = NavigationPeak = 0; Ticks = OverBudget = NavigationOverBudget = 0; }
     [HarmonyPriority(Priority.First)]
     static void Prefix(out long __state) { tickStart = __state = Stopwatch.GetTimestamp(); navigationTicks = 0; }
     [HarmonyPriority(Priority.Last)]
     static void Postfix(long __state)
     {
         double ms = Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
-        samples[index] = ms;
+        samples.Add(ms);
         Ticks++;
         if (ms > 16) { OverBudget++; }
         Peak = Math.Max(Peak, ms);
@@ -410,8 +411,6 @@ internal static class SimulationTime
         NavigationPeak = Math.Max(NavigationPeak, navMs);
         if (navMs > 16) { NavigationOverBudget++; }
         tickStart = 0;
-        count = Math.Min(count + 1, samples.Length);
-        index = (index + 1) % samples.Length;
     }
 }
 
@@ -523,19 +522,10 @@ internal static class GeometryChanged
 [HarmonyPatch(typeof(AIObjectiveExploreOutside), "StartExploration")]
 internal static class ExploreCandidates
 {
-    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        var list = AccessTools.Field(typeof(WayPoint), nameof(WayPoint.WayPointList));
-        foreach (var instruction in instructions)
-        {
-            if (instruction.LoadsField(list))
-            {
-                yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(instruction);
-                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(ExploreCandidates), nameof(Candidates)));
-            }
-            else { yield return instruction; }
-        }
-    }
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+        EventNavigationLocations.ReplaceWayPointList(instructions,
+            AccessTools.Method(typeof(ExploreCandidates), nameof(Candidates)));
+
     private static List<WayPoint> Candidates(AIObjectiveExploreOutside objective)
     {
         var c = objective.character;

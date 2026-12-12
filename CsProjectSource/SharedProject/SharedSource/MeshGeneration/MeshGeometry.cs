@@ -81,11 +81,27 @@ internal sealed class Face
 internal sealed class FaceIsland
 {
     internal readonly List<Face> Faces = new();
+#if DEBUG
     internal bool Reachable;
+#endif
 }
 
 internal static class MeshMath
 {
+    // Only endpoints may need extra tolerance for rounded waypoints.
+    internal static bool CoversSegment(List<(float Start, float End)> intervals, float endpointTolerance = 0.00001f)
+    {
+        intervals.Sort();
+        float covered = 0;
+        foreach (var (start, end) in intervals)
+        {
+            if (start > covered + (covered == 0 ? endpointTolerance : 0.00001f)) { return false; }
+            covered = Math.Max(covered, end);
+            if (covered >= 1 - endpointTolerance) { return true; }
+        }
+        return false;
+    }
+
     internal static float Cross(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
     internal static Vector2 Closest(Vector2 a, Vector2 b, Vector2 p)
     {

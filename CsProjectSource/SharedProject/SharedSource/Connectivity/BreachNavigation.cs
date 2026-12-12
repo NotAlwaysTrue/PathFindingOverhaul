@@ -26,7 +26,9 @@ internal sealed partial class NavigationWorld
 
     private readonly HashSet<Structure> breachedWalls = new();
     private readonly Dictionary<AgentShape,BreachIndex> breachIndexes = new();
+#if CLIENT
     internal long BreachRevision { get; private set; }
+#endif
 
     private static bool HasBreach(Structure wall) => !wall.Removed && wall.Sections != null &&
         wall.Sections.Any(section => section.gap is { Removed: false, Open: > 0.05f } && section.damage >= wall.MaxHealth);
@@ -37,7 +39,9 @@ internal sealed partial class NavigationWorld
         if (HasBreach(wall)) { breachedWalls.Add(wall); }
         else { breachedWalls.Remove(wall); }
         // A damaged or repaired adjacent wall can also change clearance at an existing opening.
+#if CLIENT
         BreachRevision++;
+#endif
         breachIndexes.Clear();
         outsideGaps.Clear();
     }
@@ -111,7 +115,7 @@ internal sealed partial class NavigationWorld
         }
     }
 
-    internal IReadOnlySet<FaceIsland>? ReconnectedVesselRooms(AgentShape shape) => GetBreachIndex(shape)?.ReconnectedRooms;
+    private IReadOnlySet<FaceIsland>? ReconnectedVesselRooms(AgentShape shape) => GetBreachIndex(shape)?.ReconnectedRooms;
 
     private void ExtendDockReachability(AgentShape profile, BreachIndex index)
     {

@@ -9,19 +9,27 @@ internal sealed partial class NavigationWorld
     internal sealed class ReachMap
     {
         internal readonly Dictionary<FaceIsland, bool> Known = new();
+#if CLIENT
         internal readonly List<(Face Face,Vector2 Local)> Seeds = new();
+#endif
         internal Vector2 Origin;
+#if DEBUG
         internal long Revision;
+#endif
         internal long DoorRevision;
         internal bool Complete;
     }
 
     private readonly Dictionary<AgentShape, ReachMap> reachMaps = new();
     private readonly Dictionary<AgentShape,(double Checked,int Stamp,ReachMap Map)> vesselReach = new();
+#if DEBUG
     private long nextReachRevision;
+#endif
     private readonly Dictionary<AgentShape, Dictionary<RegionKey,List<(Gap Gap, Hull Hull)>>> outsideGaps = new();
     private readonly HashSet<SelectiveColliderComponent> observedSwitches = new();
+#if CLIENT
     private ReachMap? previewMap, previewSource;
+#endif
     private double lastPortCheck = -1;
     private int portPositions;
     private int topologyStamp;
@@ -31,7 +39,9 @@ internal sealed partial class NavigationWorld
     {
         reachMaps.Clear();
         if (exterior) { vesselReach.Clear(); }
+#if CLIENT
         previewMap = previewSource = null;
+#endif
         outsideGaps.Clear();
     }
 
@@ -132,15 +142,20 @@ internal sealed partial class NavigationWorld
 
     private ReachMap BuildOriginsForProfile(AgentShape shape, Func<FaceIsland,bool>? vesselReachable)
     {
-        var map = new ReachMap { Revision = ++nextReachRevision };
+        var map = new ReachMap();
+#if DEBUG
+        map.Revision = ++nextReachRevision;
+#endif
         var station = editorTestSub ?? level?.StartOutpost;
         var origin = level?.StartPosition ?? station!.WorldPosition;
         void SeedRoom(Hull hull, Vector2 point)
         {
-            var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape), raw: true);
+            var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape));
             if (face == null || face.Region.RequiresDockingAccess && vesselReachable?.Invoke(face.Island) == false) { return; }
             map.Known[face.Island] = true;
+#if CLIENT
             map.Seeds.Add((face,face.Region.ToLocal(at)));
+#endif
         }
         if (station != null && shape.Character && shape.Walk)
         {
@@ -166,10 +181,12 @@ internal sealed partial class NavigationWorld
         }
         map.Origin = origin;
         var key = RegionKey.Ocean(origin);
-        if (Geometry(key, shape).Project(origin, 0.05f, raw: true).Face is Face exact)
+        if (Geometry(key, shape).Project(origin, 0.05f).Face is Face exact)
         {
             map.Known[exact.Island] = true;
+#if CLIENT
             map.Seeds.Add((exact,exact.Closest(exact.Region.ToLocal(origin))));
+#endif
             return map;
         }
         Face? nearest = null;
@@ -179,13 +196,19 @@ internal sealed partial class NavigationWorld
             {
                 var tile = new RegionKey(null, x, y);
                 if (!InBounds(tile, origin, origin)) { continue; }
-                var candidate = Geometry(tile, shape).Project(origin, distance, raw: true);
+                var candidate = Geometry(tile, shape).Project(origin, distance);
                 if (candidate.Face == null) { continue; }
                 var d = Vector2.Distance(origin, candidate.Point);
                 if (d >= distance) { continue; }
                 nearest = candidate.Face; distance = d;
             }
-        if (nearest != null) { map.Known[nearest.Island] = true; map.Seeds.Add((nearest,nearest.Closest(nearest.Region.ToLocal(origin)))); }
+        if (nearest != null)
+        {
+            map.Known[nearest.Island] = true;
+#if CLIENT
+            map.Seeds.Add((nearest,nearest.Closest(nearest.Region.ToLocal(origin))));
+#endif
+        }
         return map;
     }
 
@@ -238,6 +261,7 @@ internal sealed partial class NavigationWorld
         foreach (var seen in parents.Keys) { map.Known[seen] = false; }
     }
 
+#if CLIENT
     internal ReachMap? PreviewOrigin(AgentShape shape)
     {
         if (frozen && Level.Loaded != level) { return null; }
@@ -255,6 +279,7 @@ internal sealed partial class NavigationWorld
     }
 
     internal bool PreviewCurrent(ReachMap? map) => frozen || ReferenceEquals(map, previewMap);
+#endif
 
     private List<(Gap Gap, Hull Hull)>? OutsideGaps(RegionKey tile, AgentShape shape)
     {

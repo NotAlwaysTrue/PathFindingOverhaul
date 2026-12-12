@@ -194,7 +194,9 @@ internal sealed class PreviewConnectivity(AgentShape shape)
         }
     }
 
+#if DEBUG
     internal bool Accessible(Face face,Vector2 local) => parts.TryGetValue(face,out var list) && list.Any(p => p.Reached && p.Contains(local));
+#endif
 
     internal IEnumerable<(Vector2 A, Vector2 B, Vector2 C)> ReachableTriangles(Face face)
     {

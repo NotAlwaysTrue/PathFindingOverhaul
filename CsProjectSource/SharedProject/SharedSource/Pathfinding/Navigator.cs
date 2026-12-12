@@ -104,7 +104,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         bool HasStandingPoint(Region region, WayPoint point) =>
             !region.Blocked(point.WorldPosition,point.WorldPosition,shape with { Crouches = false }) &&
             region.Project(point.WorldPosition,1,
-            (face,_) => face.Mode == NavAction.Walk || point.Ladders != null && face.Mode == NavAction.Climb, raw:true).Face != null;
+            (face,_) => face.Mode == NavAction.Walk || point.Ladders != null && face.Mode == NavAction.Climb).Face != null;
     }
 
     private bool IsDirectAscent(WayPoint from, WayPoint to) =>
@@ -142,8 +142,9 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
         if (shape.Vessel is Submarine sub)
         {
-            var b = sub.GetDockedBorders();
-            if (b.Left != shape.Left || b.Right != shape.Right || b.Y != shape.Top || b.Y - b.Height != shape.Bottom) { return false; }
+            var current = AgentShape.ForVessel(sub);
+            if (current.Left != shape.Left || current.Right != shape.Right ||
+                current.Top != shape.Top || current.Bottom != shape.Bottom) { return false; }
         }
         if (path.CurrentNode is WayPoint at && at.CurrentHull == null)
         {
@@ -164,7 +165,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             if (byKey.TryGetValue(key, out var r))
             {
                 if (!Current(r)) { return false; }
-                if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2, raw: true).Face is Face current &&
+                if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current &&
                     !NavigationWorld.Instance.Reachable(current, shape)) { return false; }
             }
         }
@@ -180,11 +181,10 @@ internal static class Navigator
     private sealed class RequestHistory { internal Vector2? Goal; internal string? Invalidation; }
     private static readonly ConditionalWeakTable<PathFinder, RequestHistory> history = new();
     internal static void Invalidated(PathFinder finder) => history.GetOrCreateValue(finder).Invalidation = "Passage or geometry changed";
-    internal static long Queries, Failed;
-    private static readonly double[] durations = new double[512];
-    private static int nextSample;
-    internal static double P95 => durations.Where(v => v > 0).Order().Skip(Math.Max(0, (int)Math.Ceiling(Math.Min(Queries, durations.Length) * 0.95) - 1)).FirstOrDefault();
-    internal static void Reset() { Routes.Clear(); Failures.Clear(); history.Clear(); Queries = Failed = nextSample = 0; Array.Clear(durations); }
+    internal static long Queries;
+    private static readonly TimingSamples durations = new();
+    internal static double P95 => durations.P95;
+    internal static void Reset() { Routes.Clear(); Failures.Clear(); history.Clear(); Queries = 0; durations.Clear(); }
 
     internal static SteeringPath Find(PathFinder finder, Vector2 start, Vector2 end, Submarine? host, float gapWidth,
         Func<PathNode, bool>? startFilter, Func<PathNode, bool>? endFilter, Func<PathNode, bool>? nodeFilter,
@@ -256,9 +256,7 @@ internal static class Navigator
         }
         if (Routes.TryGetValue(path, out var record)) { record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager); }
         Queries++;
-        if (path.Unreachable) { Failed++; }
-        durations[nextSample] = Stopwatch.GetElapsedTime(time).TotalMilliseconds;
-        nextSample = (nextSample + 1) % durations.Length;
+        durations.Add(Stopwatch.GetElapsedTime(time).TotalMilliseconds);
         return path;
     }
 
@@ -266,9 +264,7 @@ internal static class Navigator
     {
         if (finder.GetNodePenalty?.Target is Steering steering && steering.controlledSub is Submarine sub)
         {
-            var r = sub.GetDockedBorders();
-            // GetDockedBorders is relative to the controlled vessel's origin.
-            return new(r.X, r.Y - r.Height, r.Right, r.Y, false, sub);
+            return AgentShape.ForVessel(sub);
         }
         if (finder.GetSingleNodePenalty?.Target is IndoorsSteeringManager manager && manager.character?.AIController is AIController ai)
         { return AgentShape.ForCharacter(ai, width); }
@@ -291,8 +287,7 @@ internal static class Navigator
     {
         var h = workRoom ?? (shape.Character ? Hull.FindHull(p, hint) : null);
         var world = NavigationWorld.Instance;
-        var vesselReachable = h == null ? null : world.VesselReachability(shape);
-        var reconnectedRooms = vesselReachable == null ? null : world.ReconnectedVesselRooms(shape);
+        var access = h == null ? default : world.DockingAccess(shape);
         if (workRoom == null && h != null && preferred != null && h.Submarine != preferred && preferred.entityGrid?.GetEntities(p-preferred.Position) is { } nearby)
         {
             foreach (var entity in nearby)
@@ -332,14 +327,12 @@ internal static class Navigator
                 return penalty;
             }
             float range = h == null ? Math.Max(140, (shape.High - shape.Low).Length()) : Math.Max(180, h.Rect.Height);
-            bool DockReachable(Face face) => !region.RequiresDockingAccess || vesselReachable == null ||
-                vesselReachable.GetValueOrDefault(face.Island) || reconnectedRooms?.Contains(face.Island) == true;
-            bool Allowed(Face face,Vector2 point) => face.Allows(shape) && DockReachable(face) &&
+            bool Allowed(Face face,Vector2 point) => face.Allows(shape) && access.Allows(face) &&
                 !ExteriorObstacles.SegmentBlocked(key,point,point,shape) &&
                 policy.Endpoint(face, point, first) && (!visibility || Visible(p, point, region));
             // Points inside an excluded island must never snap through its wall.
-            var occupied = region.Project(p,0.04f,raw:true).Face;
-            if (occupied?.Allows(shape) == true && (!DockReachable(occupied) ||
+            var occupied = region.Project(p,0.04f).Face;
+            if (occupied?.Allows(shape) == true && (!access.Allows(occupied) ||
                 requireReachability && workRoom == null && !world.Reachable(occupied,shape))) { return (null,default); }
             range = Math.Min(range, reach);
             var best = region.ProjectFor(shape,p,range,Allowed,stairs != null || current != null ? Preference : null);
@@ -467,12 +460,6 @@ internal static class Navigator
                 else { best = path; }
             }
             return best ?? approach ?? NoPath("No reachable hatch from the docking passage");
-
-            static void Link(WayPoint from, WayPoint to)
-            {
-                from.linkedTo.Add(to);
-                to.linkedTo.Add(from);
-            }
         }
     }
 
@@ -525,8 +512,7 @@ internal static class Navigator
         // Exits are fully materialized for one face before the next expansion.
         var parts = new List<Portal>();
         var equipment = new Dictionary<Region, Portal[]>();
-        var vesselReachable = NavigationWorld.Instance.VesselReachability(shape);
-        var reconnectedRooms = vesselReachable == null ? null : NavigationWorld.Instance.ReconnectedVesselRooms(shape);
+        var access = NavigationWorld.Instance.DockingAccess(shape);
         open.Enqueue(root,policy.MinimumTravelCost(source.Point,target.Point));
         Explore(open, true);
         // Resume at the exits from the proposed corridor while they can improve the route.
@@ -639,8 +625,7 @@ internal static class Navigator
                 { crossings[v.Face] = exits = Exits(v.Face).ToArray(); }
                 foreach (var c in exits)
                 {
-                    if (!c.To.Allows(shape) || c.To.Region.RequiresDockingAccess && vesselReachable != null &&
-                        !vesselReachable.GetValueOrDefault(c.To.Island) && reconnectedRooms?.Contains(c.To.Island) != true) { continue; }
+                    if (!c.To.Allows(shape) || !access.Allows(c.To)) { continue; }
                     RoutePoint via = new(v.Face.Region, c.Via, c.Gap);
                     RoutePoint landing = new(c.To.Region, c.Landing, c.ArrivalGap ?? c.Gap);
                     if (shape.Crouches)
@@ -831,11 +816,7 @@ internal static class Navigator
         {
             var at = nodes[i];
             at.linkedTo.Clear();
-            if (result.Nodes.Count > 0)
-            {
-                var previous=result.Nodes[^1];
-                previous.linkedTo.Add(at); at.linkedTo.Add(previous);
-            }
+            if (result.Nodes.Count > 0) { Link(result.Nodes[^1], at); }
             result.AddNode(at);
             if (i == nodes.Count-1) { return result; }
             int next = i+1;
@@ -887,16 +868,17 @@ internal static class Navigator
         Add(path,region,end);
     }
 
+    private static void Link(WayPoint from, WayPoint to)
+    {
+        from.linkedTo.Add(to);
+        to.linkedTo.Add(from);
+    }
+
     private static void Add(SteeringPath path, Region region, Vector2 p)
     {
         if (path.Nodes.Count > 0 && PathViews.RegionOf(path.Nodes[^1]) == region.Key && Vector2.DistanceSquared(path.Nodes[^1].WorldPosition,p) < 1) { return; }
         var view = PathViews.Create(region, p);
-        if (path.Nodes.Count > 0)
-        {
-            var prev = path.Nodes[^1];
-            prev.linkedTo.Add(view);
-            view.linkedTo.Add(prev);
-        }
+        if (path.Nodes.Count > 0) { Link(path.Nodes[^1], view); }
         path.AddNode(view);
     }
 }

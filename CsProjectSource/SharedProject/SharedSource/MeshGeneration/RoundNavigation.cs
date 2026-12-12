@@ -38,7 +38,9 @@ internal sealed partial class NavigationWorld
     internal TileBounds? SeaBounds { get; private set; }
     private AgentShape? crewShape;
     internal AgentShape CrewShape => crewShape ??= LoadCrewShape();
+#if DEBUG
     internal AgentShape? CrewCrouchShape => CrewShape.Crouching();
+#endif
 
     private static HumanRagdollParams? LoadCrewRagdoll()
     {
@@ -134,8 +136,7 @@ internal sealed partial class NavigationWorld
         {
             if (sub.Info.Type != SubmarineType.Player &&
                 !Item.ItemList.Any(i => i.Submarine == sub && i.GetComponent<Steering>()?.AutoPilot == true)) { continue; }
-            var vesselBounds = sub.GetDockedBorders();
-            var helm = new AgentShape(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub);
+            var helm = AgentShape.ForVessel(sub);
             bakedHelms.Add(helm);
             PrepareProfile(bounds,helm);
         }
@@ -164,7 +165,7 @@ internal sealed partial class NavigationWorld
             {
                 if (room.Key.Hull == null) { continue; }
                 PreparePlatformDrops(room);
-                PassageAnchors(room,shape);
+                GetPassageAnchors(room);
             }
         }
         var origin = level?.StartPosition ?? editorTestSub!.WorldPosition;
@@ -193,14 +194,16 @@ internal sealed partial class NavigationWorld
             }
         }
         foreach (var island in dockingIslands) { map.Known.TryAdd(island,true); }
+#if DEBUG
         foreach (var region in regions)
         {
-            // Walking, climbing and swimming profiles share geometry. Retain its
-            // union here; Reachable and DebugAI consult the requested profile's map.
-            bool previouslyClassified = region.ReachabilityVersion >= 0;
-            region.Filter(island => previouslyClassified && island.Reachable || map.Known.GetValueOrDefault(island));
+            foreach (var island in region.Islands)
+            {
+                island.Reachable |= map.Known.GetValueOrDefault(island);
+            }
             region.ReachabilityVersion = map.Revision;
         }
+#endif
         map.Complete = true;
         bakedReach[shape] = map;
     }
@@ -214,9 +217,9 @@ internal sealed partial class NavigationWorld
             if (DockingEntrance(port) is not (Hull room, Gap gap) || !DockingOpening(gap,width,shape)) { continue; }
             var region = Geometry(RegionKey.Room(room),shape);
             if (!region.RequiresDockingAccess) { continue; }
-            var face = PassageAnchors(region,shape).TryGetValue(gap,out var anchor)
+            var face = GetPassageAnchors(region).TryGetValue(gap,out var anchor)
                 ? anchor.Face
-                : region.Project(GapEntry(gap,room),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape),raw:true).Face;
+                : region.Project(GapEntry(gap,room),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape)).Face;
             if (face != null && face.Allows(shape) && reached.Add(face.Island)) { frontier.Enqueue(face.Island); }
         }
         while (frontier.TryDequeue(out var island))

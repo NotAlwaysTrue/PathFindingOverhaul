@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Reflection.Emit;
 using Barotrauma;
 using HarmonyLib;
@@ -9,6 +10,19 @@ internal static class EventNavigationLocations
 {
     private static readonly AgentShape PointShape = AgentShape.Swimmer(0, 0);
 
+    internal static IEnumerable<CodeInstruction> ReplaceWayPointList(IEnumerable<CodeInstruction> instructions,
+        MethodInfo candidates, bool loadSecondArgument = false)
+    {
+        var list = AccessTools.Field(typeof(WayPoint), nameof(WayPoint.WayPointList));
+        foreach (var op in instructions)
+        {
+            if (!op.LoadsField(list)) { yield return op; continue; }
+            yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(op);
+            if (loadSecondArgument) { yield return new CodeInstruction(OpCodes.Ldarg_1); }
+            yield return new CodeInstruction(OpCodes.Call, candidates);
+        }
+    }
+
     // Keep real entities and links intact for campaign saves, docking and mission IDs.
     // Only these event queries substitute mesh locations for ordinary path points.
     private static List<WayPoint> EventMarkers() => WayPoint.WayPointList.FindAll(w =>
@@ -18,7 +32,7 @@ internal static class EventNavigationLocations
     {
         var mesh = NavigationWorld.Instance.Get(RegionKey.Ocean(position), PointShape);
         var candidate = mesh.Project(position, RegionKey.TileSize / 2,
-            (face,p) => NavigationWorld.Instance.Reachable(face,PointShape) && !ExteriorObstacles.Blocked(p,p,PointShape),raw:true);
+            (face,p) => NavigationWorld.Instance.Reachable(face,PointShape) && !ExteriorObstacles.Blocked(p,p,PointShape));
         if (candidate.Face == null) { return null; }
         var point = PathViews.Create(mesh, candidate.Point);
         if (tunnel != null) { point.Tunnel = tunnel; }
@@ -40,17 +54,9 @@ internal static class EventNavigationLocations
         typeof(IEnumerable<Identifier>), typeof(bool), typeof(bool), typeof(bool), typeof(string), typeof(float))]
     private static class SpawnLocations
     {
-        static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-        {
-            var list = AccessTools.Field(typeof(WayPoint), nameof(WayPoint.WayPointList));
-            foreach (var op in instructions)
-            {
-                if (!op.LoadsField(list)) { yield return op; continue; }
-                yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(op);
-                yield return new CodeInstruction(OpCodes.Ldarg_1);
-                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(SpawnLocations), nameof(Candidates)));
-            }
-        }
+        static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            ReplaceWayPointList(instructions,
+                AccessTools.Method(typeof(SpawnLocations), nameof(Candidates)), loadSecondArgument: true);
 
         private static List<WayPoint> Candidates(SpawnAction.SpawnLocationType location, SpawnType? type)
         {
@@ -103,16 +109,10 @@ internal static class EventNavigationLocations
     [HarmonyPatch(typeof(MonsterEvent), "FindSpawnPosition")]
     private static class MonsterOffsets
     {
-        static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-        {
-            var list = AccessTools.Field(typeof(WayPoint), nameof(WayPoint.WayPointList));
-            foreach (var op in instructions)
-            {
-                if (!op.LoadsField(list)) { yield return op; continue; }
-                yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(op);
-                yield return new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(MonsterOffsets), nameof(Candidates)));
-            }
-        }
+        static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            ReplaceWayPointList(instructions,
+                AccessTools.Method(typeof(MonsterOffsets), nameof(Candidates)));
+
         private static List<WayPoint> Candidates(MonsterEvent ev)
         {
             if (ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return WayPoint.WayPointList; }

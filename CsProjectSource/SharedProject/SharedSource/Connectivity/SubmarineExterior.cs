@@ -40,7 +40,7 @@ internal sealed partial class NavigationWorld
                 contact.World = region.ToWorld(contact.Local);
                 contact.Tile = RegionKey.Ocean(contact.World);
                 contact.SeaFace = pose.Item3 && InBounds(contact.Tile,contact.World,contact.World)
-                    ? Geometry(contact.Tile,shape).Project(contact.World,0.1f,raw:true).Face : null;
+                    ? Geometry(contact.Tile,shape).Project(contact.World,0.1f).Face : null;
                 if (contact.SeaFace == null) { continue; }
                 if (!index.Tiles.TryGetValue(contact.Tile,out var list)) { index.Tiles[contact.Tile] = list = []; }
                 list.Add(contact);
@@ -78,23 +78,21 @@ internal sealed partial class NavigationWorld
     internal RegionKey OpenWaterKey(Vector2 point,AgentShape shape,Submarine? preferred=null)
     {
         if (ExteriorObstacles.IsFixedScene(preferred)) { return RegionKey.Ocean(point); }
-        if (GetShellIndex(shape) is ShellIndex index)
+        var index = GetShellIndex(shape);
+        foreach (var region in index.Shells.Keys)
         {
-            foreach (var region in index.Shells.Keys)
+            float margin=ExteriorObstacles.ShellMargin+Math.Max(shape.High.Length(),shape.Low.Length());
+            if (region.Key.Surface is MovingSurface surface)
             {
-                float margin=ExteriorObstacles.ShellMargin+Math.Max(shape.High.Length(),shape.Low.Length());
-                if (region.Key.Surface is MovingSurface surface)
-                {
-                    if (preferred != null || !surface.Active || !surface.Near(point,margin)) { continue; }
-                }
-                else if (region.Key.Exterior is Submarine sub)
-                {
-                    if (sub.Removed || preferred != null && sub != preferred || shape.Vessel?.IsConnectedTo(sub) == true) { continue; }
-                    var p=point-sub.WorldPosition; var r=sub.Borders;
-                    if (p.X<r.Left-margin || p.X>r.Right+margin || p.Y<r.Y-r.Height-margin || p.Y>r.Y+margin) { continue; }
-                }
-                if (region.Project(point,0.1f,raw:true).Face!=null) { return region.Key; }
+                if (preferred != null || !surface.Active || !surface.Near(point,margin)) { continue; }
             }
+            else if (region.Key.Exterior is Submarine sub)
+            {
+                if (sub.Removed || preferred != null && sub != preferred || shape.Vessel?.IsConnectedTo(sub) == true) { continue; }
+                var p=point-sub.WorldPosition; var r=sub.Borders;
+                if (p.X<r.Left-margin || p.X>r.Right+margin || p.Y<r.Y-r.Height-margin || p.Y>r.Y+margin) { continue; }
+            }
+            if (region.Project(point,0.1f).Face!=null) { return region.Key; }
         }
         return RegionKey.Ocean(point);
     }
@@ -102,7 +100,7 @@ internal sealed partial class NavigationWorld
     private IEnumerable<Crossing> ShellCrossings(Face face,AgentShape shape)
     {
         var key=face.Region.Key;
-        if (GetShellIndex(shape) is not ShellIndex index) { yield break; }
+        var index = GetShellIndex(shape);
         if (key.IsShell && index.Shells.TryGetValue(face.Region,out var contacts))
         {
             foreach (var c in contacts)
@@ -132,7 +130,7 @@ internal sealed partial class NavigationWorld
     private bool ShellReachable(FaceIsland island,AgentShape shape,ReachMap origins)
     {
         var region = island.Faces[0].Region;
-        if (GetShellIndex(shape) is ShellIndex index && index.Shells.TryGetValue(region,out var contacts))
+        if (GetShellIndex(shape).Shells.TryGetValue(region,out var contacts))
         {
             foreach (var contact in contacts)
             {

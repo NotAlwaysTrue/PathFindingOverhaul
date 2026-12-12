@@ -27,6 +27,13 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
     internal int RequiredOpening(Gap gap) => Crouches
         ? 2 * (gap.IsHorizontal ? Crouch.HalfHeight : Crouch.HalfWidth)
         : gap.IsHorizontal ? Top - Bottom : Right - Left;
+    internal static AgentShape ForVessel(Submarine sub)
+    {
+        // Docked borders are relative to the controlled vessel's origin.
+        var bounds = sub.GetDockedBorders();
+        return new(bounds.Left, bounds.Y - bounds.Height, bounds.Right, bounds.Y, false, sub);
+    }
+
     internal static AgentShape Swimmer(float width, float height)
     {
         int x = (int)Math.Ceiling(width / 2), y = (int)Math.Ceiling(height / 2);
@@ -83,6 +90,8 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
 internal readonly record struct RegionKey(Hull? Hull, int X, int Y,Submarine? Exterior = null, MovingSurface? Surface = null)
 {
     internal Submarine? Frame => Hull?.Submarine ?? Exterior;
+    internal Vector2 WorldCenter => Hull?.WorldPosition ?? Exterior?.WorldPosition ?? Surface?.Center ??
+        new Vector2((X + 0.5f) * TileSize, (Y + 0.5f) * TileSize);
     internal bool RequiresDockingAccess => Hull?.Submarine?.Info.Type is SubmarineType.Player or SubmarineType.AIControlled;
     internal bool IsShell => Exterior != null || Surface != null;
     internal bool IsOcean => Hull == null && !IsShell;
@@ -97,24 +106,13 @@ internal sealed partial class Region
     internal readonly RegionKey Key;
     internal readonly bool RequiresDockingAccess;
     internal readonly List<Face> RawFaces = new();
-    private List<Face>? reachableFaces;
-    internal IReadOnlyList<Face> Faces => reachableFaces ?? RawFaces;
-    internal long ReachabilityVersion = -1;
     internal readonly List<FaceIsland> Islands = new();
-    internal void Filter(Func<FaceIsland, bool> reachable)
-    {
-        bool changed = false;
-        foreach (var island in Islands)
-        {
-            bool allowed = reachable(island);
-            changed |= island.Reachable != allowed;
-            island.Reachable = allowed;
-        }
-        if (reachableFaces != null && !changed) { return; }
-        reachableFaces = new List<Face>(RawFaces.Count);
-        foreach (var island in Islands)
-        { if (island.Reachable) { reachableFaces.AddRange(island.Faces); } }
-    }
+#if DEBUG
+    // Only the diagnostic probes inspect the union of baked profiles.
+    internal long ReachabilityVersion = -1;
+    internal List<Face> Faces => ReachabilityVersion < 0 ? RawFaces :
+        Islands.Where(i => i.Reachable).SelectMany(i => i.Faces).ToList();
+#endif
     internal IReadOnlyList<(SelectiveColliderComponent Component, bool Enabled)> Switches => switches;
     internal readonly List<(Face Face, Portal Edge)> Boundary = new();
     internal readonly List<Ladder> Ladders = new();
@@ -253,22 +251,35 @@ internal sealed partial class Region
         }
     }
 
+#if DEBUG
+    // The reflection probes can also request the filtered mesh.
     internal (Face? Face, Vector2 Point) Project(Vector2 world, float maxDistance, Func<Face, Vector2, bool>? allowed = null,
-        Func<Vector2, float>? preference = null, bool raw = false)
+        Func<Vector2, float>? preference = null, bool raw = true)
+#else
+    internal (Face? Face, Vector2 Point) Project(Vector2 world, float maxDistance, Func<Face, Vector2, bool>? allowed = null)
+#endif
     {
         Vector2 p = ToLocal(world), result = default;
-        if (!raw && reachableFaces != null && reachableFaces.Count < RawFaces.Count &&
-            RawFaces.Any(f => !f.Island.Reachable && Vector2.DistanceSquared(p, f.Closest(p)) < 0.001f))
-        { return (null, default); }
+        var faces = RawFaces;
+#if DEBUG
+        if (!raw && ReachabilityVersion >= 0)
+        {
+            if (RawFaces.Any(f => !f.Island.Reachable && Vector2.DistanceSquared(p, f.Closest(p)) < 0.001f))
+            { return (null, default); }
+            faces = Faces;
+        }
+#endif
         Face? best = null;
         float distance = float.PositiveInfinity;
-        foreach (Face face in raw ? RawFaces : Faces)
+        foreach (Face face in faces)
         {
             Vector2 q = face.Closest(p);
-            float d = Vector2.DistanceSquared(p, q);
-            if (d > maxDistance * maxDistance) { continue; }
+            float score = Vector2.DistanceSquared(p, q);
+            if (score > maxDistance * maxDistance) { continue; }
             var projected = ToWorld(q);
-            float score = d + (preference?.Invoke(projected) ?? 0);
+#if DEBUG
+            score += preference?.Invoke(projected) ?? 0;
+#endif
             if (score > distance || score == distance && face.Mode == NavAction.Crouch &&
                 best is { Mode: NavAction.Walk or NavAction.Climb } || allowed?.Invoke(face, projected) == false) { continue; }
             distance = score; result = projected; best = face;
@@ -326,7 +337,7 @@ internal sealed partial class Region
         var b = ToLocal(to);
         bool Allows(Face face) => face.Mode == NavAction.Walk || useCrouch && face.Mode == NavAction.Crouch ||
             useLadder && face.Mode == NavAction.Climb;
-        if (a == b) { return Project(from, 1, (face, _) => Allows(face), raw: true).Face != null; }
+        if (a == b) { return Project(from, 1, (face, _) => Allows(face)).Face != null; }
         var intervals = walkIntervals ??= new();
         intervals.Clear();
         foreach (var face in RawFaces)
@@ -336,15 +347,7 @@ internal sealed partial class Region
         }
         // Path views round waypoint positions to integer coordinates.
         float endpointTolerance = Math.Min(1 / Vector2.Distance(a,b), 0.05f);
-        intervals.Sort();
-        float covered = 0;
-        foreach (var (start, end) in intervals)
-        {
-            if (start > covered + (covered == 0 ? endpointTolerance : 0.00001f)) { return false; }
-            covered = Math.Max(covered, end);
-            if (covered >= 1 - endpointTolerance) { return true; }
-        }
-        return false;
+        return MeshMath.CoversSegment(intervals, endpointTolerance);
     }
 
     private static IEnumerable<Portal> StairTreads(Structure stair)

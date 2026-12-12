@@ -7,6 +7,24 @@ using HarmonyLib;
 
 namespace PathFindingRework;
 
+internal sealed class TimingSamples
+{
+    private readonly double[] values = new double[512];
+    private int count, next;
+
+    internal void Add(double milliseconds)
+    {
+        values[next] = milliseconds;
+        next = (next + 1) % values.Length;
+        count = Math.Min(count + 1, values.Length);
+    }
+
+    internal void Clear() => next = count = 0;
+
+    internal double P95 => count == 0 ? 0 :
+        values.Take(count).Order().ElementAt((int)Math.Ceiling(count * 0.95) - 1);
+}
+
 public sealed partial class PathFindingRework
 {
 #if CLIENT
