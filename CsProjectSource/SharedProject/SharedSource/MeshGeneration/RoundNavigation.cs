@@ -28,6 +28,19 @@ internal sealed partial class NavigationWorld
     private bool frozen;
     private bool preparing;
     internal bool Frozen => frozen;
+
+    // Cross-room drops and seams are indexed with the baked passages. Exterior,
+    // docking and breach connections can acquire new entry points at runtime.
+    internal bool HasOnlyBakedEntrances(Region room)
+    {
+        if (!frozen || breachedWalls.Count != 0 || room.Key.Hull is not Hull hull ||
+            dockingRooms.ContainsKey(hull) || !bakedPassages.ContainsKey(hull)) { return false; }
+        foreach (var gap in room.Openings.Keys)
+        {
+            if (!gap.IsRoomToRoom) { return false; }
+        }
+        return true;
+    }
     private Submarine? editorTestSub;
     internal bool IsEditorTest => editorTestSub != null;
     private const int ExteriorPaddingInVesselLengths = 5;
@@ -206,6 +219,13 @@ internal sealed partial class NavigationWorld
             {
                 if (room.Key.Hull == null) { continue; }
                 PreparePlatformDrops(room);
+                foreach (var (from, drops) in room.Drops)
+                {
+                    foreach (var drop in drops)
+                    {
+                        if (drop.To.Region != room) { (drop.To.Region.IncomingFaces ??= []).Add(from); }
+                    }
+                }
                 PrepareSwimAnchors(room);
                 GetPassageAnchors(room);
             }
@@ -216,10 +236,12 @@ internal sealed partial class NavigationWorld
             foreach (var face in region.RawFaces)
             {
                 var exits = StaticExits(face,shape,origin,origin);
-                if (region.Key.Hull == null || region.HasOpenSeam) { continue; }
+                if (region.Key.Hull == null) { continue; }
                 foreach (var edge in exits)
                 {
-                    if (edge.Gap == null && edge.To.Region != region) { region.HasOpenSeam = true; break; }
+                    if (edge.To.Region == region) { continue; }
+                    (edge.To.Region.IncomingFaces ??= []).Add(face);
+                    if (edge.Gap == null) { region.HasOpenSeam = true; }
                 }
             }
         }

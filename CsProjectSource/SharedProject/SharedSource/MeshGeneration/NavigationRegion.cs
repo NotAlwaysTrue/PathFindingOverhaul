@@ -106,6 +106,7 @@ internal sealed partial class Region
     internal readonly RegionKey Key;
     internal readonly bool RequiresDockingAccess;
     internal bool HasOpenSeam;
+    internal HashSet<Face>? IncomingFaces;
     internal readonly List<Face> RawFaces = new();
     internal readonly List<FaceIsland> Islands = new();
 #if DEBUG

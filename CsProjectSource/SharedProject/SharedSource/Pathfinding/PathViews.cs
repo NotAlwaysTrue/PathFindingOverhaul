@@ -67,7 +67,7 @@ internal readonly record struct RoutePoint(Region Region, Vector2 World, Gap? Ga
 internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float width, float outside,
     Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool crouching = false)
 {
-    private readonly Dictionary<RoutePoint, PathNode> views = new();
+    private Dictionary<RoutePoint, PathNode>? views;
     private static readonly MethodInfo HelmPenalty = AccessTools.DeclaredMethod(typeof(Steering), "GetNodePenalty");
     private static readonly MethodInfo CharacterPenalty = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), "GetNodePenalty");
     private static readonly MethodInfo CharacterNodePenalty = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), "GetSingleNodePenalty");
@@ -113,6 +113,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     private PathNode View(RoutePoint key)
     {
+        views ??= new();
         if (views.TryGetValue(key, out var node)) { return node; }
         var view = PathViews.Create(key.Region, key.World, key.Gap);
         views[key] = node = new(view) { TempPosition = ConvertUnits.ToSimUnits(key.World - (frame?.Position ?? Vector2.Zero)) };
@@ -123,7 +124,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     {
         var point = new RoutePoint(f.Region, p);
         var endpointFilter = first ? start : end;
-        return FitsPosture(f,p) && (endpointFilter == null || endpointFilter(View(point))) && Allowed(point);
+        return FitsPosture(f,p) && (endpointFilter == null || endpointFilter(View(point))) &&
+            (f.Region.Key.Hull?.Submarine != null && PlainInterior || Allowed(point));
     }
 
     internal bool FitsPosture(Face face, Vector2 point) => !crouching || face.Mode != NavAction.Crouch ||
@@ -149,12 +151,12 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     // edge callback can additionally veto a climb. Use the full checks for
     // tall ascents, frame transitions, filters and patched predicates.
     // AIObjectiveGoTo's side check runs in Endpoint, never on interior edges.
-    private bool PlainInterior => plainInterior ??= end == null && CanUseShortcut && Environment != null &&
+    internal bool PlainInterior => plainInterior ??= end == null && CanUseShortcut && Environment != null &&
         (start == null || start.Target == finder.GetNodePenalty?.Target && UsesNativePenalty(start, StartSide)) &&
         Harmony.GetPatchInfo(BlockTest)?.Owners.Any() != true &&
         Harmony.GetPatchInfo(Traversable)?.Owners.Any() != true;
 
-    private float? SinglePenalty(RoutePoint point, PathNode node, Vector2? approach)
+    private float? SinglePenalty(RoutePoint point, Vector2? approach)
     {
         if (finder.GetSingleNodePenalty == null) { return 0; }
         // The native button predicate only tests which side of the door the
@@ -162,12 +164,12 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         if (point.Gap is not { ConnectedDoor: { } door } gap || !approach.HasValue ||
             point.Region.Key.Hull?.Submarine == null || !PlainInterior ||
             !(nativeDoors ??= Harmony.GetPatchInfo(DoorAccess)?.Owners.Any() != true))
-        { return finder.GetSingleNodePenalty(node); }
+        { return finder.GetSingleNodePenalty(View(point)); }
         var offset = approach.Value - door.Item.WorldPosition;
         var key = (gap, Math.Sign(door.IsHorizontal ? offset.Y : offset.X));
         doorCosts ??= new();
         if (!doorCosts.TryGetValue(key, out var penalty))
-        { doorCosts[key] = penalty = finder.GetSingleNodePenalty(node); }
+        { doorCosts[key] = penalty = finder.GetSingleNodePenalty(View(point)); }
         return penalty;
     }
 
@@ -205,6 +207,21 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
                 if (!stairs.IsDisabled) { yield return new(region.ToWorld(line.A), region.ToWorld(line.B)); }
             }
         }
+    }
+
+    internal float DirectCrouchCost(RoutePoint from, RoutePoint to)
+    {
+        // Reuse the standing endpoints only for native walking queries. The
+        // environment review must see hazards encountered in either posture.
+        var delta = to.World - from.World;
+        if (!PlainInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
+        { return float.PositiveInfinity; }
+        var low = new QueryPolicy(finder,frame,width,outside,start,end,filter,crouching:true) { evaluator = Environment };
+        float cost = low.DirectCost(from,to);
+        // A penalized segment may have a safer crouching detour. Leave that
+        // choice to the full posture search instead of accepting the shortcut.
+        return cost <= ConvertUnits.ToSimUnits(delta.Length()) / low.movement!.Value.Walk
+            ? cost : float.PositiveInfinity;
     }
 
     internal float DirectCost(RoutePoint from, RoutePoint to)
@@ -255,19 +272,29 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             else { approach = source.World; }
         }
         using var doorApproach = new DoorApproachPenalty.Scope(approach);
-        var single = finder.GetSingleNodePenalty;
         // A missing wall section can have a fluid opening below 0.9 even though the collider is gone.
         // Keep the real gap for caller filters and route invalidation.
         bool openWall = b.Gap is { ConnectedWall: not null } opening && NavigationWorld.OpenBreach(opening);
         var destination = openWall || ignoreDoorAccess && b.Gap?.ConnectedDoor is { CanBeTraversed: false }
             ? b with { Gap = null } : b;
-        var destinationView = HasCallbacks ? View(destination) : null;
-        float? singleCost = single == null ? 0f : SinglePenalty(destination,destinationView!,approach);
+        float? singleCost = nativeStep && destination.Gap == null ? 0f : SinglePenalty(destination,approach);
         if (singleCost == null || filter != null && !filter(View(b)))
         {
             BlockedReason = b.Gap?.ConnectedDoor is Door blockedDoor ? $"Door {blockedDoor.Item.ID} rejected by access or node filter" : "Node filter or single-node callback rejected passage";
             return float.PositiveInfinity;
         }
+        // A cached door check needs neither a source nor a destination PathNode.
+        // Use the same ladder and door data that PathViews.Create would copy.
+        if (nativeStep && float.IsFinite(singleCost.Value))
+        {
+            var cost = new RouteCost();
+            var rates = movement!.Value;
+            bool climb = EnvironmentAction(a,b) == NavAction.Climb;
+            IntegratePassage(origin, b.Region.Key.Hull, a.World,b.World,exposure,rates,climb,ref cost);
+            AddDoorTime(a.Gap?.ConnectedDoor,destination.Gap?.ConnectedDoor,ref cost);
+            return cost.Total + Math.Max(0,singleCost.Value) / rates.Fastest;
+        }
+        var destinationView = HasCallbacks ? View(destination) : null;
         var sourceView = !vanillaHelm && finder.GetNodePenalty != null ? View(a) : null;
         float? penalty = sourceView != null && !nativeStep ? finder.GetNodePenalty!(sourceView,destinationView!) : singleCost;
         if (!penalty.HasValue && CanWalkDirectlyUp && Region.IsDirectAscent(a,b))
@@ -292,6 +319,27 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         Environment!.Integrate(room,a,b,distance,dry,climb ? dry : rates.Swim,ref result);
     }
 
+    private void IntegratePassage(Hull? origin, Hull? endRoom, Vector2 a, Vector2 b, float distance,
+        MovementRates rates, bool climb, ref RouteCost result)
+    {
+        if (distance == 0) { return; }
+        if (origin == endRoom) { IntegrateRoom(origin!,a,b,distance,rates,climb,ref result); return; }
+        // Portal nodes straddle the two clearance planes.
+        float dry = climb ? b.Y < a.Y ? rates.Descend : rates.Climb : rates.Walk;
+        float wet = climb ? dry : rates.Swim;
+        Vector2 mid = (a+b)*0.5f;
+        if (origin != null) { Environment!.Integrate(origin,a,mid,distance/2,dry,wet,ref result); }
+        else { result.Travel += distance/(2*wet); }
+        if (endRoom != null) { Environment!.Integrate(endRoom,mid,b,distance/2,dry,wet,ref result); }
+        else { result.Travel += distance/(2*wet); }
+    }
+
+    private static void AddDoorTime(Door? from, Door? to, ref RouteCost result)
+    {
+        if (to is { IsBroken: false, IsFullyOpen: false } gate && from != gate)
+        { result.Interaction += (1-gate.OpenState)/Math.Max(0.1f,gate.OpeningSpeed); }
+    }
+
     private void Accumulate(WayPoint? from, WayPoint? to, Hull? origin, Hull? endRoom,
         Vector2 a, Vector2 b, float distance, ref RouteCost result)
     {
@@ -299,25 +347,16 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         {
             bool climb = Math.Abs(b.Y-a.Y)>0.01f && from?.Ladders is { } ladder && ladder == to?.Ladders &&
                 NativeActor is { CanClimb: true } actor && ladder.Item.IsInteractable(actor);
-            float dry = climb ? b.Y < a.Y ? rates.Descend : rates.Climb : rates.Walk;
-            var env = Environment;
-            if (env != null && distance > 0 && (origin != null || endRoom != null))
+            if (Environment != null && (origin != null || endRoom != null))
             {
-                float wet = climb ? dry : rates.Swim;
-                if (origin == endRoom) { IntegrateRoom(origin!,a,b,distance,rates,climb,ref result); }
-                else
-                {
-                    // Portal nodes straddle the two clearance planes.
-                    Vector2 mid = (a+b)*0.5f;
-                    if (origin != null) { env.Integrate(origin,a,mid,distance/2,dry,wet,ref result); }
-                    else { result.Travel += distance/(2*wet); }
-                    if (endRoom != null) { env.Integrate(endRoom,mid,b,distance/2,dry,wet,ref result); }
-                    else { result.Travel += distance/(2*wet); }
-                }
+                IntegratePassage(origin,endRoom,a,b,distance,rates,climb,ref result);
             }
-            else { result.Travel += distance/(from?.IsInWater == true && to?.IsInWater == true ? rates.Swim : dry); }
-            if (to?.ConnectedDoor is { IsBroken: false, IsFullyOpen: false } gate && from?.ConnectedDoor != gate)
-            { result.Interaction += (1-gate.OpenState)/Math.Max(0.1f,gate.OpeningSpeed); }
+            else
+            {
+                float dry = climb ? b.Y < a.Y ? rates.Descend : rates.Climb : rates.Walk;
+                result.Travel += distance/(from?.IsInWater == true && to?.IsInWater == true ? rates.Swim : dry);
+            }
+            AddDoorTime(from?.ConnectedDoor,to?.ConnectedDoor,ref result);
         }
         else { result.Travel += distance; }
         if (origin == null)
