@@ -1,9 +1,31 @@
+using System.Reflection;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
+
+// Let the native movement objective consider exterior waypoints and handle
+// the required diving gear itself, including when refreshing an existing path.
+[HarmonyPatch(typeof(AIObjectiveGoTo), "Act")]
+internal static class ExteriorTaskRoutes
+{
+    static void Prefix(AIObjectiveGoTo __instance) => __instance.AllowGoingOutside = true;
+}
+
+// Priority is checked before Act, including on the parent task while a bot
+// is swimming between compartments. Only relax the location check in transit.
+[HarmonyPatch(typeof(AIObjective), nameof(AIObjective.IsAllowed), MethodType.Getter)]
+internal static class ExteriorTaskPriority
+{
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+        instructions.MethodReplacer(AccessTools.PropertyGetter(typeof(AIObjective), nameof(AIObjective.AllowOutsideSubmarine)),
+            AccessTools.DeclaredMethod(typeof(ExteriorTaskPriority), nameof(CanContinue)));
+
+    private static bool CanContinue(AIObjective objective) =>
+        objective.AllowOutsideSubmarine || objective.GetActiveObjective() is AIObjectiveGoTo;
+}
 
 // A miniature, unwired copy can still match the reactor order and win the
 // autonomous random selection. Leave explicit orders and backup reactors alone.

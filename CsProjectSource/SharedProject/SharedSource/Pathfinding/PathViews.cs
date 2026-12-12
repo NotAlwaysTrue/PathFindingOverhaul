@@ -134,7 +134,25 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal static bool BelowWater(Region region, Vector2 point) =>
         region.Key.Hull is Hull { WaterVolume: > 0 } hull && point.Y < hull.WorldSurface;
 
-    private bool Allowed(RoutePoint n) => (filter == null || filter(View(n))) &&
+    // Several vanilla tasks check candidate routes before creating a GoTo.
+    // Relax their indoor-only predicates on exterior nodes, keeping checks
+    // on rooms, task-specific end filters and third-party callbacks intact.
+    private bool? exteriorTaskNodes;
+
+    private static bool IsCrewRouteFilter(Func<PathNode, bool> predicate)
+    {
+        if (predicate.GetInvocationList().Length != 1) { return false; }
+        var owner = predicate.Method.DeclaringType;
+        if (owner?.IsDefined(typeof(CompilerGeneratedAttribute), false) == true) { owner = owner.DeclaringType; }
+        return owner == typeof(AIObjectiveGetItem) || owner == typeof(HumanAIController) ||
+            owner == typeof(AIObjectiveFindSafety) || owner == typeof(AIObjectiveCombat) || owner == typeof(AIObjectiveIdle);
+    }
+
+    private bool PassesFilter(RoutePoint point) =>
+        filter == null || filter(View(point)) ||
+        point.Region.Key.Hull == null && (exteriorTaskNodes ??= IsCrewRouteFilter(filter));
+
+    private bool Allowed(RoutePoint n) => PassesFilter(n) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);
 
     private Character? NativeActor => vanillaCharacter ? (finder.GetNodePenalty?.Target as IndoorsSteeringManager)?.character : null;
@@ -278,7 +296,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         var destination = openWall || ignoreDoorAccess && b.Gap?.ConnectedDoor is { CanBeTraversed: false }
             ? b with { Gap = null } : b;
         float? singleCost = nativeStep && destination.Gap == null ? 0f : SinglePenalty(destination,approach);
-        if (singleCost == null || filter != null && !filter(View(b)))
+        if (singleCost == null || !PassesFilter(b))
         {
             BlockedReason = b.Gap?.ConnectedDoor is Door blockedDoor ? $"Door {blockedDoor.Item.ID} rejected by access or node filter" : "Node filter or single-node callback rejected passage";
             return float.PositiveInfinity;
