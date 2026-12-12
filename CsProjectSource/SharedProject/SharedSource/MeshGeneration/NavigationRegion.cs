@@ -469,6 +469,24 @@ internal sealed partial class Region
                 }
             }
         }
+        // A ladder can end over a steep hull bevel, just short of the flat
+        // deck. Allow the same short step as a deck seam at the foot only.
+        // The normal solid clipping and swept clearance still apply.
+        foreach (var ladder in Ladders)
+        {
+            var item = ladder.Item;
+            float x = item.Position.X;
+            float foot = item.Rect.Y - item.Rect.Height;
+            foreach (var floor in floors)
+            {
+                if (x >= floor.A.X && x <= floor.B.X) { continue; }
+                var edge = x < floor.A.X ? floor.A : floor.B;
+                if (Math.Abs(edge.X - x) > 32 || Math.Abs(edge.Y - foot) > 32 ||
+                    edge.Y + stand > item.Rect.Y) { continue; }
+                float y = edge.Y + stand;
+                Band(new(Math.Min(x,edge.X),y), new(Math.Max(x,edge.X),y), WalkBandHalfHeight);
+            }
+        }
         // Adjacent deck sections can have a small lip or a narrow break between
         // their fixtures. Join their standing bands over one step; clipping below
         // still removes the character footprint wherever a solid wall intervenes.

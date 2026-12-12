@@ -241,7 +241,7 @@ internal static class Navigator
             path = SearchHelmExit(a, b, level, shape, policy, visibility, description);
         }
         else if (endFilter != null && shape.Actor?.AIController is HumanAIController human &&
-            human.ObjectiveManager.GetFirstActiveObjective<AIObjectiveGoTo>() is { Target: Gap leak } approach &&
+            human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Gap leak } approach &&
             leak.ConnectedWall != null && Vector2.DistanceSquared(leak.WorldPosition, b) < 4)
         {
             // A breach is centered in the wall. Its position can be outside every Hull.
@@ -252,6 +252,20 @@ internal static class Navigator
             {
                 var candidate = Search(a, workPosition, shape, startHull, policy, visibility, description, currentStairs,
                     currentPath, false, out _, room, approach.CloseEnough);
+                if (candidate.Unreachable && room.WaterVolume > 0)
+                {
+                    // A swimmer's aim can face away from the wall, placing the
+                    // projected point beyond a corner. Try the room side of the
+                    // opening and keep the entire projection within tool reach.
+                    var inward = room.WorldPosition - b;
+                    float inset = Math.Min(inward.Length(), approach.CloseEnough * 0.6f);
+                    if (inset > 0)
+                    {
+                        var inside = b + Vector2.Normalize(inward) * inset;
+                        candidate = Search(a, inside, shape, startHull, policy, visibility, description, currentStairs,
+                            currentPath, false, out _, room, approach.CloseEnough - inset);
+                    }
+                }
                 if (candidate.Unreachable) { continue; }
                 if (Routes.TryGetValue(candidate,out var route) && route.BlockedDoor != null)
                 {
