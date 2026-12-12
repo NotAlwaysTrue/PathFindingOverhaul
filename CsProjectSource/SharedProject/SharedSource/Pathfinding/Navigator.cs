@@ -61,7 +61,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             var direction = step.Action switch
             {
                 NavAction.Ascend => VerticalDirection.Ascend,
-                NavAction.Drop when platform == null && previous != null && IsDirectAscent(n,previous) => VerticalDirection.Drop,
+                NavAction.Drop when platform == null && previous != null && IsWalkingDescent(previous,n) => VerticalDirection.Drop,
                 NavAction.Drop => VerticalDirection.Drop | VerticalDirection.OneWay,
                 NavAction.Climb or NavAction.Stairs => VerticalDirection.Both,
                 _ => VerticalDirection.None
@@ -111,6 +111,18 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         from.CurrentHull != null && from.CurrentHull == to.CurrentHull &&
         byKey.TryGetValue(RegionKey.Room(from.CurrentHull), out var region) &&
         Region.IsDirectAscent(new(region, from.WorldPosition, from.ConnectedGap), new(region, to.WorldPosition, to.ConnectedGap));
+
+    // The funnel can collapse a whole flight of platform steps into a single
+    // descending edge. Only treat it as reversible when supported throughout.
+    private bool IsWalkingDescent(WayPoint from, WayPoint to)
+    {
+        if (!shape.Walk || from.CurrentHull == null || from.CurrentHull != to.CurrentHull ||
+            from.ConnectedGap != null || from.Ladders != null || from.Stairs != null || from.IsInWater ||
+            !byKey.TryGetValue(RegionKey.Room(from.CurrentHull),out var region) ||
+            region.Platforms is not { Count: > 1 }) { return false; }
+        return region.CoversWalkingSegment(from.WorldPosition,to.WorldPosition);
+    }
+
     private readonly Dictionary<Gap, (int State, Vector2 Location)> gates = gaps.ToDictionary(g => g, g => (DoorState(g), g.Position));
     private Hull? dockingOrigin;
     internal void AddDockingExit(Hull origin, NavigationWorld.DockingExit exit, bool blocked)
@@ -640,11 +652,19 @@ internal static class Navigator
             {
                 // Give open portals a crossing on the direct course as well as their midpoint.
                 if (shape.Character && !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
-                    crossing.To.Mode == face.Mode && crossing.Via == crossing.Landing &&
-                    crossing.Edge.TryIntersect(src.World, dst.World, out var point) &&
-                    Vector2.DistanceSquared(point, crossing.Via) > 1)
+                    crossing.To.Mode == face.Mode && crossing.Via == crossing.Landing)
                 {
-                    output.Add(crossing with { Entry = point, Landing = point });
+                    // A refresh can start on a shared edge. TryIntersect excludes
+                    // endpoint hits, and the midpoint may be several decks away.
+                    if (face == source.Face && face.Mode == NavAction.Walk)
+                    {
+                        var at = MeshMath.Closest(crossing.Edge.A,crossing.Edge.B,src.World);
+                        if (Vector2.DistanceSquared(at,src.World) <= 0.0001f && Vector2.DistanceSquared(at,crossing.Via) > 1)
+                        { output.Add(crossing with { Entry = at, Landing = at }); }
+                    }
+                    if (crossing.Edge.TryIntersect(src.World, dst.World, out var point) &&
+                        Vector2.DistanceSquared(point, crossing.Via) > 1)
+                    { output.Add(crossing with { Entry = point, Landing = point }); }
                 }
                 if (!crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null && crossing.Via == crossing.Landing)
                 {

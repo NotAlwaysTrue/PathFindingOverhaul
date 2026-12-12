@@ -245,8 +245,33 @@ internal static class DropSteering
     {
         if (__instance.SteeringManager is not IndoorsSteeringManager { CurrentPath: { Unreachable: false, Finished: false } path } ||
             __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } actor ||
-            !Navigator.Routes.TryGetValue(path,out var route) || (uint)path.CurrentIndex >= (uint)route.Steps.Length ||
-            route.Steps[path.CurrentIndex].DropSurface is not { IsPlatform: true } platform) { return; }
+            !Navigator.Routes.TryGetValue(path,out var route) || (uint)path.CurrentIndex >= (uint)route.Steps.Length) { return; }
+        var step = route.Steps[path.CurrentIndex];
+        if (step is { Direction: VerticalDirection.Drop, DropSurface: null } && path.PrevNode is WayPoint previous)
+        {
+            // Walk down shallow treads. On overlapping vertical platforms,
+            // release only after reaching the stack and catch the next floor
+            // before accumulating the speed of an uninterrupted free fall.
+            var start = previous.WorldPosition;
+            var end = step.Target.WorldPosition;
+            float speedLimit = anim.GetCurrentSpeed(false);
+            anim.IgnorePlatforms = false;
+            if (start.Y - end.Y > Math.Abs(end.X - start.X))
+            {
+                float error = Math.Abs(VerticalWalkSteering.HorizontalError(start,end,actor.WorldPosition));
+                // The collider retains its lateral velocity in free fall.
+                // Brake before releasing so it stays over the next tread.
+                const float fallTime = 0.3f;
+                speedLimit = Math.Min(speedLimit, ConvertUnits.ToSimUnits(error) / fallTime);
+                anim.IgnorePlatforms = error <= ExitReach(route) &&
+                    anim.Collider.LinearVelocity.Y > -anim.ImpactTolerance / 3;
+            }
+            var movement = anim.TargetMovement;
+            movement.X = Math.Clamp(movement.X, -speedLimit, speedLimit);
+            anim.TargetMovement = movement;
+            return;
+        }
+        if (step.DropSurface is not { IsPlatform: true } platform) { return; }
         if (ContinuingDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
         else if (OnDropSurface(anim,platform)) { anim.IgnorePlatforms = CanDrop(route,path.CurrentIndex,actor,anim,out _); }
     }
@@ -310,24 +335,55 @@ internal static class DoorApproachSteering
 }
 
 [HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
-internal static class DirectAscentSteering
+internal static class VerticalWalkSteering
 {
+    // The ends can be on opposite edges of a platform stack. Track the
+    // segment just ahead of our height, not the edge at the final landing.
+    private const float LookAhead = 32;
+
+    internal static float HorizontalError(Vector2 start, Vector2 end, Vector2 position)
+    {
+        float rise = end.Y - start.Y;
+        float progress = Math.Clamp((position.Y + Math.Sign(rise) * LookAhead - start.Y) / rise, 0, 1);
+        return MathHelper.Lerp(start.X, end.X, progress) - position.X;
+    }
+
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
-        if (__instance.character is not { AnimController: HumanoidAnimController { InWater: false, CanWalk: true }, IsClimbing: false } actor ||
+        if (__instance.character is not { AnimController: HumanoidAnimController { InWater: false, CanWalk: true } anim, IsClimbing: false } actor ||
             __instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
             !Navigator.Routes.TryGetValue(path, out var route)) { return true; }
-        while (path.CurrentIndex < route.Steps.Length && route.Steps[path.CurrentIndex].Action == NavAction.Ascend &&
-            path.CurrentNode is WayPoint node)
+        while (path.CurrentIndex < route.Steps.Length && path.PrevNode is WayPoint previous)
         {
-            Vector2 diff = node.WorldPosition - actor.WorldPosition;
-            bool atHeight = diff.Y <= 8;
+            var step = route.Steps[path.CurrentIndex];
+            bool descending = step is { Direction: VerticalDirection.Drop, DropSurface: null };
+            if (!descending && step.Action != NavAction.Ascend) { break; }
+            var start = previous.WorldPosition;
+            var end = step.Target.WorldPosition;
+            if (descending && start.Y - end.Y <= Math.Abs(end.X - start.X)) { break; }
+            Vector2 diff = end - actor.WorldPosition;
+            bool atHeight = descending ? diff.Y >= -8 : diff.Y <= 8;
+            // The walking band uses a fixed standing height. A shorter
+            // collider can already be supported by the landing below that band.
+            if (!atHeight && !descending && diff.Y <= LookAhead && anim.OnGround &&
+                anim.floorFixture?.Body.UserData is Structure { IsPlatform: true } &&
+                actor.Submarine == step.Target.Submarine)
+            {
+                float standingY = ConvertUnits.ToDisplayUnits(anim.standOnFloorY) + WayPoint.WayPointHeightFromFloor;
+                atHeight = Math.Abs(step.Target.Position.Y - standingY) <= Region.WalkBandHalfHeight + 1;
+            }
             if (atHeight && Math.Abs(diff.X) <= 12)
             {
                 path.SkipToNextNode();
                 continue;
             }
-            __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X, -24, 24), atHeight ? 0 : 32));
+            float vertical = descending ? -LookAhead : LookAhead;
+            if (!atHeight)
+            {
+                diff.X = HorizontalError(start,end,actor.WorldPosition);
+                __instance.ResetX();
+            }
+            __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X, -24, 24), atHeight ? 0 : vertical));
             return false;
         }
         return true;
