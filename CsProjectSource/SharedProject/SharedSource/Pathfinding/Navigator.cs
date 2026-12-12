@@ -18,6 +18,9 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal AgentShape Shape => shape;
     internal Door? BlockedDoor => blockedDoor;
 
+    internal void RequireWater(WayPoint destination, Portal span) =>
+        (swimPassages ??= [])[destination] = span;
+
     internal bool IsNearDoor(Character actor, Door door, Vector2 waypoint)
     {
         var size = door.Item.Rect.Size;
@@ -180,11 +183,22 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 if (swimPassages != null && swimPassages.TryGetValue(n,out var span) &&
                     !NavigationWorld.CanSwimAcross(r,span,shape)) { return false; }
                 if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current &&
-                    !NavigationWorld.Instance.Reachable(current, shape)) { return false; }
+                    !NavigationWorld.Instance.Reachable(current, shape))
+                {
+                    // PathViews rounds each coordinate to an integer. At a breach
+                    // this can move a standing waypoint onto a crouch-only face.
+                    // Recover only within the rounding error, never by snapping
+                    // away from an allowed but disconnected face.
+                    if (current.Mode != NavAction.Crouch || current.Allows(shape) ||
+                        r.Project(n.WorldPosition, 0.72f, ReachableNearCorner).Face == null)
+                    { return false; }
+                }
             }
         }
         cursor = (cursor + 1) % regions.Length;
         return Current(regions[cursor]);
+
+        bool ReachableNearCorner(Face face, Vector2 _) => NavigationWorld.Instance.Reachable(face, shape);
     }
 }
 
@@ -217,7 +231,7 @@ internal static class Navigator
     internal static SteeringPath Find(PathFinder finder, Vector2 start, Vector2 end, Submarine? host, float gapWidth,
         Func<PathNode, bool>? startFilter, Func<PathNode, bool>? endFilter, Func<PathNode, bool>? nodeFilter,
         float outsidePenalty, Hull? startHull, bool visibility, string reason, AgentShape? overrideShape = null,
-        Structure? currentStairs = null, SteeringPath? currentPath = null)
+        Structure? currentStairs = null, SteeringPath? currentPath = null, bool localSwimProbe = false)
     {
         using var timing = new SimulationTime.Section();
         long time = Stopwatch.GetTimestamp();
@@ -227,7 +241,7 @@ internal static class Navigator
         var b = ConvertUnits.ToDisplayUnits(end) + offset;
         var shape = overrideShape ?? Shape(finder, gapWidth, host ?? startHull?.Submarine, a, b);
         var policy = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
-            outsidePenalty, startFilter, endFilter, nodeFilter);
+            outsidePenalty, startFilter, endFilter, nodeFilter) { LocalSwimProbe = localSwimProbe };
         var previous = history.GetOrCreateValue(finder);
         string cause = previous.Invalidation ?? (previous.Goal is not Vector2 old ? "New route" :
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
@@ -254,6 +268,14 @@ internal static class Navigator
                     currentPath, false, out _, room, approach.CloseEnough);
                 if (candidate.Unreachable && room.WaterVolume > 0)
                 {
+                    // The swimmer can turn before welding. The current shoulder
+                    // offset can point away from the opening, so also try the
+                    // actual tool radius around the leak, in the same room.
+                    candidate = Search(a, b, shape, startHull, policy, visibility, description, currentStairs,
+                        currentPath, false, out _, room, approach.CloseEnough);
+                }
+                if (candidate.Unreachable && room.WaterVolume > 0)
+                {
                     // A swimmer's aim can face away from the wall, placing the
                     // projected point beyond a corner. Try the room side of the
                     // opening and keep the entire projection within tool reach.
@@ -265,6 +287,15 @@ internal static class Navigator
                         candidate = Search(a, inside, shape, startHull, policy, visibility, description, currentStairs,
                             currentPath, false, out _, room, approach.CloseEnough - inset);
                     }
+                }
+                if (candidate.Unreachable && room.WaterVolume > 0 && NavigationWorld.Instance.Frozen)
+                {
+                    // The dry mesh may end below a ceiling leak. Its closest
+                    // reachable point is only an anchor, never a welding position.
+                    var anchor = Search(a, b, shape, startHull, policy, visibility, description, currentStairs,
+                        currentPath, false, out _, room);
+                    if (TryFinishSwim(anchor,room,b,approach.CloseEnough,Vector2.Distance(b,workPosition),policy,visibility))
+                    { candidate = anchor; }
                 }
                 if (candidate.Unreachable) { continue; }
                 if (Routes.TryGetValue(candidate,out var route) && route.BlockedDoor != null)
@@ -325,6 +356,36 @@ internal static class Navigator
         return path;
     }
 
+    private static bool TryFinishSwim(SteeringPath path, Hull room, Vector2 leak, float reach,
+        float aimOffset, QueryPolicy policy, bool visibility)
+    {
+        if (path.Unreachable || path.HasOutdoorsNodes || !Routes.TryGetValue(path,out var route) ||
+            route.BlockedDoor != null || path.Nodes.LastOrDefault() is not { } last || last.CurrentHull != room)
+        { return false; }
+
+        // Leave enough range to turn in the water. Check the rounded waypoint
+        // actually followed by steering, including the final underwater sweep.
+        var region = NavigationWorld.Instance.Geometry(RegionKey.Room(room),route.Shape);
+        var start = last.WorldPosition;
+        float distance = Vector2.Distance(start,leak);
+        float radius = reach - aimOffset;
+        if (radius <= 1 || distance <= radius) { return false; }
+        var target = Vector2.Lerp(leak,start,(radius - 1) / distance);
+        var waypoint = PathViews.Create(region,target);
+        var end = waypoint.WorldPosition;
+        var span = new Portal(region.ToLocal(start),region.ToLocal(end));
+        if (!Submarine.RectContains(room.WorldRect,end) || Vector2.Distance(leak,end) >= radius ||
+            !NavigationWorld.CanSwimAcross(region,span,route.Shape) ||
+            visibility && !Visible(leak,end,region) || !policy.Endpoint(region,end,false)) { return false; }
+        float cost = policy.Step(new(region,start),new(region,end));
+        if (!float.IsFinite(cost)) { return false; }
+        Link(last,waypoint);
+        path.AddNode(waypoint);
+        path.Cost += cost;
+        route.RequireWater(waypoint,span);
+        return true;
+    }
+
     private static AgentShape Shape(PathFinder finder, float width, Submarine? host, Vector2 start, Vector2 end)
     {
         if (finder.GetNodePenalty?.Target is Steering steering && steering.controlledSub is Submarine sub)
@@ -333,7 +394,17 @@ internal static class Navigator
         }
         if (finder.GetSingleNodePenalty?.Target is IndoorsSteeringManager manager && manager.character?.AIController is AIController ai)
         { return AgentShape.ForCharacter(ai, width); }
-        if (!finder.isCharacter) { return new(0,0,0,0,false,null); }
+        if (!finder.isCharacter)
+        {
+            // EventManager measures level progress from the reference entity,
+            // often the centre of a player sub. Keep the point-sized footprint
+            // used for the level length, but exclude its own connected hulls.
+            Submarine? owner = null;
+            if (NavigationWorld.Instance.Frozen && GameMain.GameSession?.EventManager?.pathFinder == finder &&
+                EventManager.GetRefEntity() is { } reference && Vector2.DistanceSquared(start,reference.WorldPosition) < 1)
+            { owner = reference as Submarine ?? reference.Submarine; }
+            return new(0,0,0,0,false,owner);
+        }
         var world = NavigationWorld.Instance;
         var crew = world.CrewShape;
         if (host != null || Hull.FindHull(start)?.Submarine != null || Hull.FindHull(end)?.Submarine != null ||
@@ -471,14 +542,51 @@ internal static class Navigator
         QueryPolicy policy, bool visibility, string reason)
     {
         var (sourceFace, sourcePoint) = Endpoint(start, shape, null, policy, true, visibility);
+        var world = NavigationWorld.Instance;
+        if (sourceFace == null && world.Frozen && shape.Vessel != null && !world.SegmentFits(start,start,shape))
+        {
+            // The expanded seabed can cover an entire tile. Look across its
+            // boundary within the normal projection radius. Only leave existing
+            // overlaps; never enter another solid on the way to open water.
+            var spans = new List<(float Start,float End)>();
+            foreach (var (face, point) in world.ClosestOceanPoints(start, level, shape))
+            {
+                if (Vector2.DistanceSquared(start,point) > (shape.High - shape.Low).LengthSquared()) { break; }
+                if (!policy.Endpoint(face,point,true) || !Visible(start,point,face.Region) ||
+                    ExteriorObstacles.Blocked(start,point,shape)) { continue; }
+                spans.Clear();
+                world.OceanClearanceBlocked(start,point,shape,spans,checkBakedHull:true);
+                if (spans.Count == 0 || spans.Exists(hit => hit.Start > 0 || hit.End >= 1)) { continue; }
+                (sourceFace,sourcePoint) = (face,point);
+                break;
+            }
+        }
         if (sourceFace == null) { return NoPath("No visible traversable start for this vessel"); }
         var source = (Face: sourceFace, Point: sourcePoint);
-        foreach (var target in NavigationWorld.Instance.ClosestOceanPoints(end, level, shape))
+        // A grounded vessel can project just a few metres onto the clearance
+        // boundary. Vanilla slows down within 500 units of that node, sometimes
+        // before the boat has enough buoyancy to leave the bottom. Continue the
+        // same escape direction into clear water, never across another obstacle.
+        var outward = sourcePoint - start;
+        if (outward.LengthSquared() > 1 && !world.SegmentFits(start,start,shape))
+        {
+            var aim = sourcePoint + Vector2.Normalize(outward) * 500;
+            var recovery = Endpoint(aim,shape,null,policy,true,visibility);
+            if (recovery.Face != null && Vector2.DistanceSquared(aim,recovery.Point) < 1 &&
+                world.SegmentFits(sourcePoint,recovery.Point,shape))
+            { source = (recovery.Face,recovery.Point); }
+        }
+        foreach (var target in world.ClosestOceanPoints(end, level, shape))
         {
             var region = target.Face.Region;
             if (!policy.Endpoint(target.Face, target.Point, false) ||
                 visibility && !Visible(end, target.Point, region)) { continue; }
             var path = SearchRoute(start, target.Point, shape, policy, reason, false, null, source, target);
+            if (path.Unreachable && source.Point != sourcePoint)
+            {
+                source = (sourceFace,sourcePoint);
+                path = SearchRoute(start, target.Point, shape, policy, reason, false, null, source, target);
+            }
             if (!path.Unreachable) { return path; }
         }
         return NoPath("No reachable exit point for this vessel");
@@ -507,6 +615,19 @@ internal static class Navigator
         var source = dockingSource ?? Endpoint(start, shape, hint, policy, true, visibility, currentStairs, currentPath,home);
         var target = Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
         if (source.Face == null) { return NoPath("No visible traversable start for this agent or start filter"); }
+        // An exterior door's center can be just beyond the room and inside the
+        // hull plating. Repair from the adjoining room, without routing through
+        // the door or relaxing the caller's visibility and interaction checks.
+        if (target.Face == null && workRoom == null && home != null &&
+            shape.Actor?.AIController is HumanAIController human &&
+            human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Item item } approach &&
+            item.Submarine == home && Vector2.DistanceSquared(item.WorldPosition,end) < 4 &&
+            item.GetComponent<Door>()?.LinkedGap is { IsRoomToRoom: false } opening &&
+            human.ObjectiveManager.GetFirstActiveObjective<AIObjectiveRepairItem>()?.Item == item &&
+            opening.linkedTo.OfType<Hull>().FirstOrDefault(h => h.Submarine == home) is Hull room)
+        {
+            target = Endpoint(end,shape,null,policy,false,visibility,preferred:home,workRoom:room,reach:approach.CloseEnough);
+        }
         if (target.Face != null && target.Face.Region != source.Face.Region && policy.CanApproachBlockedDoors &&
             NavigationWorld.Instance.IsSealedByDoors(target.Face.Region,shape,policy.GapWidth))
         {
@@ -659,6 +780,9 @@ internal static class Navigator
         bool checkEntries = incoming != null && src.Region == dst.Region && policy.PlainInterior &&
             NavigationWorld.Instance.HasOnlyBakedEntrances(dst.Region);
         float entryBound = float.PositiveInfinity;
+        // Alternate swim targets are disposable. Share the work limit between
+        // both queues and let the caller try its next contact on the next tick.
+        int remainingExpansions = policy.LocalSwimProbe ? 128 : int.MaxValue;
         open.Enqueue(0,policy.MinimumTravelCost(source.Point,target.Point));
         Explore(open, true);
         // Resume at the exits from the proposed corridor while they can improve the route.
@@ -813,6 +937,8 @@ internal static class Navigator
                 var v = visits[current];
                 if (v.G != best[(v.Face, v.Node)]) { continue; }
                 if (v.Face.Region != dst.Region && v.G >= entryBound) { continue; }
+                if (remainingExpansions == 0) { break; }
+                remainingExpansions--;
                 if (v.Face == target.Face)
                 {
                     float cost = v.Face.Region.Blocked(v.Node.World,dst.World,shape,v.Face.Mode) ||
@@ -877,6 +1003,7 @@ internal static class Navigator
                 }
             }
         }
+        if (finish < 0 && remainingExpansions == 0) { return direct ?? NoPath("Local swim probe reached its search limit"); }
         if (finish < 0) { return direct ?? NoPath(policy.BlockedReason ?? "No connected triangle corridor with sufficient clearance"); }
         var trail = buffers.Trail;
         Door? terminalDoor = null;

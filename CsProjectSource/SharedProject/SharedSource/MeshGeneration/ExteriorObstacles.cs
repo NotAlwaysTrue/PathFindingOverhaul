@@ -143,7 +143,7 @@ internal sealed class ExteriorObstacles
 
     private static bool OceanBlocked(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore,List<(float,float)>? spans)
     {
-        bool hit = MobileBlocked(a,b,shape,ignore,spans);
+        bool hit = BlockingVessel(a,b,shape,ignore,spans) != null;
         if (hit && spans == null) { return true; }
         return NavigationWorld.Instance.MovingObstacleNear(Vector2.Min(a,b)+shape.Low,Vector2.Max(a,b)+shape.High) &&
             QueryWalls(a,b,shape,spans,WallKind.MovingTerrain) || hit;
@@ -281,10 +281,10 @@ internal sealed class ExteriorObstacles
         }
     }
 
-    private static bool MobileBlocked(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore,List<(float,float)>? spans)
+    internal static Submarine? BlockingVessel(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore = null,List<(float,float)>? spans = null)
     {
-        if (!NavigationWorld.Instance.Frozen) { return false; }
-        bool hit = false;
+        if (!NavigationWorld.Instance.Frozen) { return null; }
+        Submarine? hit = null;
         var lo = Vector2.Min(a,b) + shape.Low;
         var hi = Vector2.Max(a,b) + shape.High;
         foreach (var outline in mobile)
@@ -302,9 +302,9 @@ internal sealed class ExteriorObstacles
                         foreach (var polygon in polygons)
                         {
                             if (!SweptBoxIntersects(polygon,a-offset,b-offset,shape,out var interval)) { continue; }
-                            if (spans == null) { return true; }
+                            if (spans == null) { return vessel; }
                             spans.Add(interval);
-                            hit = true;
+                            hit = vessel;
                         }
                     }
         }

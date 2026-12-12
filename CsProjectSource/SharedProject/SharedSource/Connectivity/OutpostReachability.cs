@@ -101,6 +101,11 @@ internal sealed partial class NavigationWorld
         if (frozen)
         {
             var profile = Profile(shape);
+            // CanClimb also drops when a human temporarily loses interaction
+            // control. This does not disconnect decks from the docking port.
+            // Actual endpoint and crossing checks still use the live shape.
+            if (!shape.Climb && shape.Actor is { AIController: HumanAIController, Params.CanClimb: true })
+            { profile = profile with { Climb = true }; }
             if (bakedReach.TryGetValue(profile,out var exact)) { return exact; }
             HashSet<FaceIsland> dockingIslands = new();
             if (profile.Character)

@@ -87,6 +87,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool CanWalkDirectlyUp => vanillaCharacter &&
         finder.GetNodePenalty?.Target is IndoorsSteeringManager { character.AnimController: HumanoidAnimController { CanWalk: true } };
     internal float GapWidth => width;
+    internal bool LocalSwimProbe { get; init; }
     internal string? BlockedReason { get; private set; }
 
     private static bool UsesNativePenalty(Delegate? callback, MethodInfo method) =>
@@ -120,12 +121,15 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return node;
     }
 
-    internal bool Endpoint(Face f, Vector2 p, bool first)
+    internal bool Endpoint(Face f, Vector2 p, bool first) =>
+        FitsPosture(f,p) && Endpoint(f.Region,p,first);
+
+    internal bool Endpoint(Region region, Vector2 p, bool first)
     {
-        var point = new RoutePoint(f.Region, p);
+        var point = new RoutePoint(region, p);
         var endpointFilter = first ? start : end;
-        return FitsPosture(f,p) && (endpointFilter == null || endpointFilter(View(point))) &&
-            (f.Region.Key.Hull?.Submarine != null && PlainInterior || Allowed(point));
+        return (endpointFilter == null || endpointFilter(View(point))) &&
+            (region.Key.Hull?.Submarine != null && PlainInterior || Allowed(point));
     }
 
     internal bool FitsPosture(Face face, Vector2 point) => !crouching || face.Mode != NavAction.Crouch ||
@@ -134,23 +138,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal static bool BelowWater(Region region, Vector2 point) =>
         region.Key.Hull is Hull { WaterVolume: > 0 } hull && point.Y < hull.WorldSurface;
 
-    // Several vanilla tasks check candidate routes before creating a GoTo.
-    // Relax their indoor-only predicates on exterior nodes, keeping checks
-    // on rooms, task-specific end filters and third-party callbacks intact.
-    private bool? exteriorTaskNodes;
-
-    private static bool IsCrewRouteFilter(Func<PathNode, bool> predicate)
-    {
-        if (predicate.GetInvocationList().Length != 1) { return false; }
-        var owner = predicate.Method.DeclaringType;
-        if (owner?.IsDefined(typeof(CompilerGeneratedAttribute), false) == true) { owner = owner.DeclaringType; }
-        return owner == typeof(AIObjectiveGetItem) || owner == typeof(HumanAIController) ||
-            owner == typeof(AIObjectiveFindSafety) || owner == typeof(AIObjectiveCombat) || owner == typeof(AIObjectiveIdle);
-    }
-
-    private bool PassesFilter(RoutePoint point) =>
-        filter == null || filter(View(point)) ||
-        point.Region.Key.Hull == null && (exteriorTaskNodes ??= IsCrewRouteFilter(filter));
+    // Movement permissions are resolved before the query. A caller's explicit
+    // restriction also applies to exterior nodes, including task prechecks.
+    private bool PassesFilter(RoutePoint point) => filter == null || filter(View(point));
 
     private bool Allowed(RoutePoint n) => PassesFilter(n) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);

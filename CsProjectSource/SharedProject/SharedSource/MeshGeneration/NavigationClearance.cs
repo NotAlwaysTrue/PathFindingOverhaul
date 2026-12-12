@@ -152,9 +152,10 @@ internal sealed partial class NavigationWorld
 {
     // Include adjacent tiles touched by the footprint, even when the center
     // never leaves the current triangle. This lookup cannot request a build.
-    internal bool OceanClearanceBlocked(Vector2 a, Vector2 b, AgentShape shape, List<(float Start,float End)>? spans)
+    internal bool OceanClearanceBlocked(Vector2 a, Vector2 b, AgentShape shape, List<(float Start,float End)>? spans,
+        bool checkBakedHull = false)
     {
-        if (!frozen || !shape.Character && bakedHelms.Contains(shape) ||
+        if (!frozen || !checkBakedHull && !shape.Character && bakedHelms.Contains(shape) ||
             shape.Low == Vector2.Zero && shape.High == Vector2.Zero)
         { return false; }
         var lo = RegionKey.Ocean(Vector2.Min(a,b) + shape.Low);

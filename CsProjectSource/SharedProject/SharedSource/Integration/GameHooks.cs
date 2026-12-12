@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using Barotrauma;
 using Barotrauma.Items.Components;
@@ -89,6 +90,24 @@ internal static class LegacyOutdoorGraph
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CalculateSteeringSeek")]
 internal static class RouteInvalidation
 {
+    private sealed class Retry
+    {
+        internal Hull? Room;
+        internal Vector2 Origin, Target;
+        internal double Next;
+        internal bool Pending;
+    }
+
+    private static readonly ConditionalWeakTable<IndoorsSteeringManager, Retry> retries = new();
+
+    internal static void Discard(IndoorsSteeringManager manager)
+    {
+        Navigator.Invalidated(manager.PathFinder);
+        manager.ResetPath();
+        manager.findPathTimer = -1;
+        retries.GetOrCreateValue(manager).Pending = true;
+    }
+
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result, Vector2 target, float minGapSize,
         Func<PathNode,bool>? startNodeFilter, Func<PathNode,bool>? endNodeFilter, Func<PathNode,bool>? nodeFilter,
         bool checkVisibility, float outsideNodePenalty)
@@ -97,9 +116,7 @@ internal static class RouteInvalidation
         RouteRecord? route = null;
         if (previous != null && Navigator.Routes.TryGetValue(previous, out route) && !route.Valid(previous))
         {
-            Navigator.Invalidated(__instance.PathFinder);
-            __instance.ResetPath();
-            __instance.findPathTimer = -1;
+            Discard(__instance);
             previous = null;
         }
         else if (previous != null && route != null && route.BlockedDoor == null)
@@ -111,6 +128,24 @@ internal static class RouteInvalidation
         {
             if (previous == null || previous.Finished || previous.Unreachable) { __result = Vector2.Zero; return false; }
             __instance.findPathTimer = (float)Timing.Step;
+        }
+        // Discard an unsafe path immediately. If its replacement also fails
+        // validation before the actor moves, don't repeat the same search
+        // every tick. Keep the deadline fixed so retries cannot starve.
+        if (previous == null && __instance.findPathTimer < 0 &&
+            retries.TryGetValue(__instance,out var retry) && retry.Pending)
+        {
+            if (__instance.character is not { CurrentHull: Hull room } actor)
+            { retries.Remove(__instance); return true; }
+            if (Timing.TotalTime < retry.Next && retry.Room == room &&
+                Vector2.DistanceSquared(actor.Position,retry.Origin) < 50 * 50 &&
+                Vector2.DistanceSquared(target,retry.Target) < 0.04f * 0.04f)
+            { __result = Vector2.Zero; return false; }
+            retry.Room = room;
+            retry.Origin = actor.Position;
+            retry.Target = target;
+            retry.Next = Timing.TotalTime + 0.25;
+            retry.Pending = false;
         }
         return true;
     }
@@ -318,9 +353,7 @@ internal static class DoorApproachSteering
                 waypoint.ConnectedGap = gap;
                 if (__instance.PathFinder.GetSingleNodePenalty(new PathNode(waypoint)).HasValue)
                 {
-                    Navigator.Invalidated(__instance.PathFinder);
-                    __instance.ResetPath();
-                    __instance.findPathTimer = -1;
+                    RouteInvalidation.Discard(__instance);
                     return false;
                 }
             }

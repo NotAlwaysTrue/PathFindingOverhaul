@@ -6,16 +6,57 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
-// Let the native movement objective consider exterior waypoints and handle
-// the required diving gear itself, including when refreshing an existing path.
+// Decide at the point where vanilla builds its node filter and reviews the
+// current path. Never persist a permission on a moving target or a repeat order.
 [HarmonyPatch(typeof(AIObjectiveGoTo), "Act")]
 internal static class ExteriorTaskRoutes
 {
-    static void Prefix(AIObjectiveGoTo __instance) => __instance.AllowGoingOutside = true;
+    static void Prefix(AIObjectiveGoTo __instance)
+    {
+        // HasOutdoorsNodes includes the part already swum. On re-entry or
+        // when a follow target comes aboard, replan indoors before vanilla
+        // mistakes the previous route for a forbidden departure and abandons.
+        if (__instance.character is { CurrentHull: not null, AIController: HumanAIController ai } &&
+            ai.PathSteering?.CurrentPath?.HasOutdoorsNodes == true && !RequiresExterior(__instance))
+        {
+            RouteInvalidation.Discard(ai.PathSteering);
+        }
+    }
+
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+        instructions.MethodReplacer(AccessTools.PropertyGetter(typeof(AIObjectiveGoTo), nameof(AIObjectiveGoTo.AllowGoingOutside)),
+            AccessTools.DeclaredMethod(typeof(ExteriorTaskRoutes), nameof(RequiresExterior)));
+
+    internal static bool RequiresExterior(AIObjectiveGoTo move)
+    {
+        var target = move.Target;
+        if (target is null or Entity { Removed: true } || target == move.character) { return false; }
+
+        var source = move.character.CurrentHull?.Submarine;
+        if (source != null)
+        {
+            // A wall, leak or hatch may be centered outside its room. Its
+            // owning vessel still determines whether the trip is internal.
+            var destination = target.Submarine ?? Hull.FindHull(target.WorldPosition)?.Submarine;
+            if (destination != null && source.IsConnectedTo(destination)) { return false; }
+        }
+        else if (target is Hull)
+        {
+            // An actor already in the water must be able to re-enter a room.
+            return true;
+        }
+
+        // Native exploration, return and follow orders opt in themselves.
+        // Only direct movement orders and the actual rescue leg may opt in
+        // implicitly. Fetching supplies for a rescue is still an indoor task.
+        if (move.AllowGoingOutside || move.objectiveManager.IsOrder(move)) { return true; }
+        return target is Character patient && !patient.IsDead &&
+            move.objectiveManager.GetFirstActiveObjective<AIObjectiveRescue>() is { } rescue &&
+            rescue.Target == patient && rescue.goToObjective == move;
+    }
 }
 
-// Priority is checked before Act, including on the parent task while a bot
-// is swimming between compartments. Only relax the location check in transit.
+// Priority is checked before Act. Preserve every parent task's own rule.
 [HarmonyPatch(typeof(AIObjective), nameof(AIObjective.IsAllowed), MethodType.Getter)]
 internal static class ExteriorTaskPriority
 {
@@ -24,7 +65,7 @@ internal static class ExteriorTaskPriority
             AccessTools.DeclaredMethod(typeof(ExteriorTaskPriority), nameof(CanContinue)));
 
     private static bool CanContinue(AIObjective objective) =>
-        objective.AllowOutsideSubmarine || objective.GetActiveObjective() is AIObjectiveGoTo;
+        objective.AllowOutsideSubmarine || objective is AIObjectiveGoTo move && ExteriorTaskRoutes.RequiresExterior(move);
 }
 
 // A miniature, unwired copy can still match the reactor order and win the
