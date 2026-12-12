@@ -10,6 +10,7 @@ internal sealed class EnvironmentReview
     internal static void Clear() => reviews.Clear();
     private readonly Dictionary<Hull, int> versions = [];
     private EnvironmentProfile profile;
+    private float? burn;
     private int combat;
     private double next, checkAlternatives;
     private float previous;
@@ -18,7 +19,9 @@ internal sealed class EnvironmentReview
     internal static void Register(SteeringPath path, EnvironmentEvaluator? env)
     {
         if (env == null || path.Unreachable) { return; }
-        reviews.GetOrCreateValue(path).watchAlternatives = env.SawHazard || env.Combat.Known.Count > 0;
+        var review = reviews.GetOrCreateValue(path);
+        review.watchAlternatives = env.SawHazard || env.Combat.Known.Count > 0;
+        review.burn = env.SampledBurn;
     }
 
     internal static RouteCost? Describe(Character actor, SteeringPath path)
@@ -48,11 +51,20 @@ internal sealed class EnvironmentReview
         bool changed = review.profile != env.Profile || review.combat != env.Combat.Version;
         review.profile = env.Profile;
         review.combat = env.Combat.Version;
+        // Include fire encountered on alternatives, even if the selected route avoids it.
+        bool checkBurn = review.burn.HasValue;
         for (int i = Math.Max(0, path.CurrentIndex); i < path.Nodes.Count; i++)
         {
             if (path.Nodes[i].CurrentHull is not Hull room) { continue; }
-            int version = EnvironmentCostWorld.Get(room).Version;
+            var snapshot = EnvironmentCostWorld.Get(room);
+            checkBurn |= snapshot.Fires.Count > 0;
+            int version = snapshot.Version;
             if (review.versions.GetValueOrDefault(room) != version) { changed = true; review.versions[room] = version; }
+        }
+        if (checkBurn)
+        {
+            changed |= review.burn != env.BurnMultiplier;
+            review.burn = env.BurnMultiplier;
         }
         if (!changed && (!review.watchAlternatives || Timing.TotalTime < review.checkAlternatives)) { return; }
         NavigationMetrics.Reviews++;

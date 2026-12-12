@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Barotrauma;
+using Barotrauma.Plugins;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
 
@@ -10,15 +12,32 @@ namespace PathFindingRework;
 // collections and integer polygons to exercise the closed generic code.
 internal static class NavigationCompilation
 {
+    internal static readonly BooleanSetting JitWarmup = new(
+        "PathFindingRework.JitWarmup".ToIdentifier(), true, "Enable JIT warmup")
+    {
+        ShowInUI = true,
+        SyncMode = SettingSyncMode.NoSync,
+        ToolTip = "Precompile pathfinding code during loading to reduce stutter on first use."
+    };
+
     private static readonly Lazy<Task> warmup = new(() =>
         RuntimeFeature.IsDynamicCodeCompiled ? Task.Run(Prepare) : Task.CompletedTask);
     private static string status = "Background warmup inactive. ";
-    internal static string Stats => Volatile.Read(ref status);
+    internal static string Stats => JitWarmup.Value ? Volatile.Read(ref status) : "Background warmup disabled. ";
 
-    internal static void Start() => _ = warmup.Value;
+    internal static void Start()
+    {
+        if (JitWarmup.Value) { _ = warmup.Value; }
+    }
 
     // Only called at the end of loading. Repeated rounds reuse the compiled code.
-    internal static void Finish() => warmup.Value.GetAwaiter().GetResult();
+    internal static double Finish()
+    {
+        if (!JitWarmup.Value || !warmup.IsValueCreated) { return 0; }
+        long began = Stopwatch.GetTimestamp();
+        warmup.Value.GetAwaiter().GetResult();
+        return Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+    }
 
     private static void Prepare()
     {

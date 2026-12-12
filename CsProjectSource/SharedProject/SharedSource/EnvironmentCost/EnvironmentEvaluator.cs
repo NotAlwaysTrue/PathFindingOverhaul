@@ -8,6 +8,8 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
 {
     private EnvironmentProfile? profile;
     internal EnvironmentProfile Profile => profile ??= EnvironmentProfile.For(ai);
+    internal float? SampledBurn { get; private set; }
+    internal float BurnMultiplier => SampledBurn ??= FireCost.BurnMultiplier(ai.Character);
     internal readonly CombatCost Combat = CombatCost.For(ai);
     private List<float>? cutBuffer;
     private Hull? cachedRoom;
@@ -43,8 +45,8 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
         }
         float wet = s.Water > 0 ? FloodingCost.Risk(s.Surface - p.Y, Profile.HalfHeight, Profile.Air) : 0;
         float pressure = PressureCost.Risk(s.Pressure, p.Y + room.WorldPosition.Y, Profile.Protection);
-        return new(wet * EnvironmentProfile.FloodWeight, combat,
-            fire * Profile.Burn * (Profile.Extinguish == room ? 2 : EnvironmentProfile.FireWeight), pressure * EnvironmentProfile.PressureWeight);
+        if (fire > 0) { fire *= BurnMultiplier * (Profile.Extinguish == room ? 2 : EnvironmentProfile.FireWeight); }
+        return new(wet * EnvironmentProfile.FloodWeight, combat, fire, pressure * EnvironmentProfile.PressureWeight);
     }
 
     // Split at exposure boundaries before integrating. Small fires must not disappear on long edges.

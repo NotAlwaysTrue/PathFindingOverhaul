@@ -169,9 +169,7 @@ internal sealed partial class NavigationWorld
         long began = Stopwatch.GetTimestamp();
         PrepareRoundIndexes();
         IndexMilliseconds = Stopwatch.GetElapsedTime(began).TotalMilliseconds;
-        began = Stopwatch.GetTimestamp();
-        NavigationCompilation.Finish();
-        CompileWaitMilliseconds = Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        CompileWaitMilliseconds = NavigationCompilation.Finish();
         PreparationMilliseconds += IndexMilliseconds + CompileWaitMilliseconds;
     }
 
