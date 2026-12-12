@@ -47,8 +47,11 @@ internal sealed partial class NavigationWorld
         {
             if (side.Room.Removed || !Usable(side.Hatch, width, shape, ignoreDoorAccess: true)) { return null; }
             var room = Geometry(RegionKey.Room(side.Room), shape);
-            return PassageAnchors(room,shape).TryGetValue(side.Hatch, out var anchor) && Reachable(anchor.Face, shape)
-                ? new(approach, side.Hatch, anchor, middle) : null;
+            foreach (var anchor in SideAnchors(room,side.Hatch,shape))
+            {
+                if (Reachable(anchor.Face,shape)) { return new(approach,side.Hatch,anchor,middle); }
+            }
+            return null;
         }
     }
 }

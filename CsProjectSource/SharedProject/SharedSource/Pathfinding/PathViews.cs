@@ -275,7 +275,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             Vector2 point = Vector2.Lerp(from.World, to.World, (float)i / segments);
             var next = i == segments ? to : new RoutePoint(from.Region, point);
             if (i < segments && !Allowed(next)) { return null; }
-            // The walking mesh supports the whole segment. Keep the native checks for each step.
+            // Retain native checks at each step of a continuous ascent.
             if (finder.GetNodePenalty(View(previous), View(next)) is not float cost || !float.IsFinite(cost)) { return null; }
             penalty = Math.Max(penalty, cost);
             previous = next;

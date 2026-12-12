@@ -71,8 +71,8 @@ internal sealed partial class NavigationWorld
                 foreach (float offset in halfTravel > 1 ? new[] { 0f,-halfTravel,halfTravel } : [0f])
                 {
                     var center = middle + tangent * offset;
-                    var entry = Project(room,center - outward);
-                    var landing = Project(far,center + outward);
+                    var entry = Project(room,center - outward,-outward);
+                    var landing = Project(far,center + outward,outward);
                     if (entry.Face == null || landing.Face == null ||
                         Vector2.Dot(entry.Point-middle,outward) >= 0 || Vector2.Dot(landing.Point-middle,outward) <= 0 ||
                         !ExteriorObstacles.BreachClear(sub,entry.Point,landing.Point,profile)) { continue; }
@@ -85,8 +85,30 @@ internal sealed partial class NavigationWorld
         breachIndexes.Add(profile,index);
         return index;
 
-        (Face? Face, Vector2 Point) Project(Region region,Vector2 point) =>
-            region.Project(point,Math.Max(96,profile.Top - profile.Bottom),(f,_) => f.Allows(profile),raw:true);
+        (Face? Face, Vector2 Point) Project(Region region,Vector2 point,Vector2 direction)
+        {
+            // First extend along the opening normal. Nearest-triangle projection
+            // can shift the center above or below a narrow, otherwise clear breach.
+            float range = Math.Max(96,profile.High.Y-profile.Low.Y);
+            var end = point + Vector2.Normalize(direction)*range;
+            var a = region.ToLocal(point);
+            var b = region.ToLocal(end);
+            var parts = new List<Portal>();
+            Face? best = null;
+            var result = end;
+            foreach (var face in region.RawFaces)
+            {
+                if (!face.Allows(profile) || !face.Clip(a,b,out float lo,out float hi)) { continue; }
+                var edge = new Portal(Vector2.Lerp(point,end,lo),Vector2.Lerp(point,end,hi));
+                region.ClearParts(edge,profile,face.Mode,parts);
+                if (parts.Count == 0) { continue; }
+                var candidate = parts[0].A;
+                if (Vector2.DistanceSquared(point,candidate) >= Vector2.DistanceSquared(point,result)) { continue; }
+                result = candidate;
+                best = face;
+            }
+            return best != null ? (best,result) : region.ProjectFor(profile,point,range,(_,_) => true);
+        }
     }
 
     internal IReadOnlySet<FaceIsland>? ReconnectedVesselRooms(AgentShape shape) => GetBreachIndex(shape)?.ReconnectedRooms;

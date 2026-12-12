@@ -20,7 +20,11 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
     public void OnContentLoaded()
     {
         ResetRound();
-        if (Level.Loaded is { Generating: false } level) { LegacyNavigationPoints.RemoveNavigationPoints(level); }
+        if (Level.Loaded is { Generating: false })
+        {
+            // Content can be reloaded in an already running round, after StartRound.
+            if (GameMain.GameSession?.IsRunning == true) { NavigationWorld.Instance.PrepareRound(); }
+        }
         if (ready) { PrepareSubEditorTest(); return; }
         Console = PluginServiceProvider.GetService<IDebugConsole>();
         Network = PluginServiceProvider.GetService<IGameNetwork>();
@@ -50,7 +54,6 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
 
     internal static void ResetRound()
     {
-        LegacyNavigationPoints.Clear();
         NavigationWorld.Instance.Clear();
         Navigator.Reset();
         Swimming.Clear();

@@ -92,7 +92,7 @@ internal readonly record struct RegionKey(Hull? Hull, int X, int Y,Submarine? Ex
     internal static RegionKey Ocean(Vector2 p) => new(null, (int)Math.Floor(p.X / TileSize), (int)Math.Floor(p.Y / TileSize));
 }
 
-internal sealed class Region
+internal sealed partial class Region
 {
     internal readonly RegionKey Key;
     internal readonly bool RequiresDockingAccess;
@@ -119,13 +119,9 @@ internal sealed class Region
     internal readonly List<(Face Face, Portal Edge)> Boundary = new();
     internal readonly List<Ladder> Ladders = new();
     internal readonly Dictionary<Gap,PassageAnchor> Passages = new();
-    private Dictionary<Gap,PassageAnchor>? crouchPassages;
-    internal bool PassagesPrepared, CrouchPassagesPrepared;
-    internal Dictionary<Gap,PassageAnchor> PassagesFor(AgentShape shape) =>
-        shape.Crouches ? crouchPassages ??= new() : Passages;
+    internal readonly Dictionary<Gap,NavigationWorld.PassageBand[]> Openings = new();
+    internal bool PassagesPrepared;
     internal readonly List<(Structure Stair, Portal Segment)> StairRuns = new();
-    internal readonly Dictionary<Face, List<(Face To, Vector2 Start, Vector2 End, Structure Platform)>> Drops = new();
-    private readonly List<(Vector2 Top, Structure Platform)> platformTops = new();
     [ThreadStatic] private static List<(float Start, float End)>? walkIntervals;
     private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches = new();
     internal bool SwitchesChanged => switches.Any(s => s.Component.Item.Removed || s.Component.ColliderEnabled != s.Enabled);
@@ -171,42 +167,30 @@ internal sealed class Region
             bool wetRoom = includeWater && h.WaterVolume > 0;
             bool captureDryPreview = false;
 #if CLIENT
-            captureDryPreview = wetRoom && shape == NavigationWorld.Instance.CrewShape;
+            captureDryPreview = wetRoom && shape.Character;
 #endif
             var walking = new Paths64();
-            var free = Indoor(h, shape, walking, wetRoom, captureDryPreview, out var previewFree);
-            if (free.Count == 0 && !shape.CanCrouch) { return; }
+            var free = Indoor(h, walking, wetRoom, captureDryPreview, out var previewFree, out var low);
+            if (free.Count == 0 && low.Count == 0) { return; }
             var dry = free;
             if (wetRoom)
             {
                 var r = h.Rect;
-                float surface = h.WaterPercentage > 99 ? r.Y : Math.Min(r.Y,h.Surface + Math.Max(8,shape.Top));
+                float surface = h.WaterPercentage > 99 ? r.Y : Math.Min(r.Y,h.Surface + 8);
                 var wet = new Paths64 { MeshMath.Box(r.Left,r.Y-r.Height,r.Right,surface) };
                 AddTriangles(Clipper.Intersect(free,wet,FillRule.NonZero),NavAction.Swim);
                 dry = Clipper.Difference(free,wet,FillRule.NonZero);
             }
             AddTriangles(Clipper.Intersect(dry,walking,FillRule.NonZero),NavAction.Walk);
             AddTriangles(Clipper.Difference(dry,walking,FillRule.NonZero),NavAction.Climb);
-#if CLIENT
-            Paths64? previewCrouch = null;
-#endif
-            if (shape.CanCrouch)
-            {
-                var crouchFloor = new Paths64();
-                var crouchFree = Indoor(h,shape with { Crouches = true },crouchFloor,wetRoom,captureDryPreview,out var previewCrouchFree);
-                var extra = Clipper.Difference(Clipper.Intersect(crouchFree,crouchFloor,FillRule.NonZero),free,FillRule.NonZero);
-                // The crouch-only clearance stays in the mesh when the hull floods.
-                AddTriangles(extra,NavAction.Crouch);
-#if CLIENT
-                if (previewFree != null && previewCrouchFree != null)
-                { previewCrouch = Clipper.Difference(Clipper.Intersect(previewCrouchFree,crouchFloor,FillRule.NonZero),previewFree,FillRule.NonZero); }
-#endif
-            }
+            // Low support is also baked for a point. Actual headroom and the
+            // ability to crouch are checked by the query, never by the baker.
+            AddTriangles(Clipper.Difference(low,free,FillRule.NonZero),NavAction.Crouch);
 #if CLIENT
             if (previewFree != null)
             {
                 DryPreview = (Clipper.Intersect(previewFree,walking,FillRule.NonZero),
-                    Clipper.Difference(previewFree,walking,FillRule.NonZero), previewCrouch ?? []);
+                    Clipper.Difference(previewFree,walking,FillRule.NonZero), Clipper.Difference(low,previewFree,FillRule.NonZero));
             }
 #endif
             // The waterline or a ladder landing can split only one side of a
@@ -221,8 +205,8 @@ internal sealed class Region
                     { a.Neighbors.Add((b,overlap)); b.Neighbors.Add((a,new(overlap.B,overlap.A))); }
                 }
         }
-        else if (key.Exterior is Submarine sub) { AddTriangles(ExteriorObstacles.Shell(sub,shape),NavAction.Swim); }
-        else if (key.Surface is MovingSurface surface) { AddTriangles(surface.Shell(shape),NavAction.Swim); }
+        else if (key.Exterior is Submarine sub) { AddTriangles(ExteriorObstacles.Shell(sub,shape,this),NavAction.Swim); }
+        else if (key.Surface is MovingSurface surface) { AddTriangles(surface.Shell(shape,this),NavAction.Swim); }
         else { AddTriangles(Outdoors(key,shape),NavAction.Swim); }
         void AddTriangles(Paths64 area,NavAction mode)
         {
@@ -267,32 +251,6 @@ internal sealed class Region
                 }
             }
         }
-        foreach (var (physicsTop, platform) in platformTops)
-        {
-            if (Key.Hull is not Hull platformHull || platformHull.Surface >= physicsTop.Y) { continue; }
-            var top = physicsTop + bakeOffset;
-            var source = Project(top + Offset, 20);
-            if (source.Face == null) { continue; }
-            Face? dest = null;
-            float landingY = float.NegativeInfinity;
-            foreach (var f in Faces)
-            {
-                for (int i = 0; i < 3; i++)
-                {
-                    Vector2 a = f.Vertices[i], b = f.Vertices[(i + 1) % 3];
-                    if (a.X == b.X || top.X < Math.Min(a.X, b.X) || top.X > Math.Max(a.X, b.X)) { continue; }
-                    float y = a.Y + (top.X - a.X) / (b.X - a.X) * (b.Y - a.Y);
-                    if (y >= top.Y - 48 || y <= landingY) { continue; }
-                    landingY = y; dest = f;
-                }
-            }
-            if (dest == null || dest == source.Face) { continue; }
-            Vector2 landing = new(top.X, landingY);
-            if (Submarine.PickBody(ConvertUnits.ToSimUnits(physicsTop), ConvertUnits.ToSimUnits(landing-bakeOffset),
-                collisionCategory: Physics.CollisionWall, customPredicate: f => f.Body.UserData is Structure { IsPlatform: false, StairDirection: Direction.None }) != null) { continue; }
-            if (!Drops.TryGetValue(source.Face, out var exits)) { Drops[source.Face] = exits = []; }
-            exits.Add((dest, source.Point - Offset, landing, platform));
-        }
     }
 
     internal (Face? Face, Vector2 Point) Project(Vector2 world, float maxDistance, Func<Face, Vector2, bool>? allowed = null,
@@ -325,6 +283,28 @@ internal sealed class Region
         return Ladders.Find(l => !l.Item.Removed && !l.Item.IsHidden && !l.Item.NonInteractable &&
             Math.Abs(p.X - l.Item.Position.X) <= Math.Max(12, l.Item.Rect.Width / 2) &&
             p.Y >= l.Item.Rect.Y - l.Item.Rect.Height - 10 && p.Y <= l.Item.Rect.Y + 30);
+    }
+
+    internal const float WalkBandHalfHeight = 12;
+    private static float StandingHeight(Hull hull) => Math.Min(WayPoint.WayPointHeightFromFloor, hull.Rect.Height * 0.65f);
+
+    // Platform spans track the walking band. Recover the actual surface at the
+    // ladder in submarine coordinates, the same frame as GetColliderBottom.
+    internal float? LadderLanding(Ladder ladder, float exitY)
+    {
+        if (Platforms == null || Key.Hull is not Hull hull) { return null; }
+        float x = ladder.Item.Position.X + bakeOffset.X;
+        float stand = StandingHeight(hull);
+        float? floor = null;
+        foreach (var (span, platform) in Platforms)
+        {
+            if (platform.Removed || platform.IsDisabled || x < span.A.X || x > span.B.X) { continue; }
+            float t = (x - span.A.X) / (span.B.X - span.A.X);
+            float y = MathHelper.Lerp(span.A.Y,span.B.Y,t) - bakeOffset.Y - stand;
+            if (y > exitY + 1 || exitY - y > stand + WalkBandHalfHeight) { continue; }
+            if (!floor.HasValue || y > floor.Value) { floor = y; }
+        }
+        return floor;
     }
 
     internal Structure? StairsAt(Vector2 local) => StairRuns.Find(s =>
@@ -395,29 +375,26 @@ internal sealed class Region
     private static bool Near(Rectangle a, Rectangle b, float margin)
         => a.Left <= b.Right + margin && a.Right >= b.Left - margin && a.Y >= b.Y - b.Height - margin && a.Y - a.Height <= b.Y + margin;
 
-    private Paths64 Indoor(Hull h, AgentShape agent, Paths64 walking, bool wetRoom, bool captureDryPreview, out Paths64? previewFree)
+    private Paths64 Indoor(Hull h, Paths64 walking, bool wetRoom, bool captureDryPreview,
+        out Paths64? previewFree, out Paths64 low)
     {
         var r = h.Rect;
-        float floorOffset = agent.Crouches ? agent.Crouch.HeightFromFloor : WayPoint.WayPointHeightFromFloor;
+        float floorOffset = WayPoint.WayPointHeightFromFloor;
         float bottom = r.Y - r.Height;
-        float stand = agent.Crouches ? floorOffset : Math.Min(floorOffset, h.Rect.Height * 0.65f);
+        float stand = StandingHeight(h);
         var domain = new Paths64 { MeshMath.Box(r.X, bottom, r.Right, r.Y) };
         var allowed = new Paths64();
+        var lowBands = new Paths64();
         var solid = new Paths64();
-        bool rotated = agent.GroundedHalfSize != default && !agent.Crouches;
-        var groundedSize = agent.GroundedHalfSize.ToVector2();
-        float stairSupportSpan = rotated ? Math.Max(0, groundedSize.X - groundedSize.Y) : 0;
-        Paths64? swimSolids = rotated && wetRoom ? new() : null;
         var floors = new List<Portal>();
         var treads = new List<(Structure Stair,Portal Surface)>();
         void Band(Vector2 a, Vector2 b, float height)
         {
-            if (!agent.Walk || b.X <= a.X) { return; }
+            if (b.X <= a.X) { return; }
             var up = new Vector2(0, height);
-            // Low ceilings can press the crouched collider below its nominal
-            // ride height. Solid clipping still requires the full capsule to fit.
-            var down = agent.Crouches ? new Vector2(0, height + 20) : up;
-            Path64 band = [MeshMath.Pt(a - down), MeshMath.Pt(b - down), MeshMath.Pt(b + up), MeshMath.Pt(a + up)];
+            var down = Vector2.UnitY * stand;
+            lowBands.Add([MeshMath.Pt(a - down), MeshMath.Pt(b - down), MeshMath.Pt(b), MeshMath.Pt(a)]);
+            Path64 band = [MeshMath.Pt(a - up), MeshMath.Pt(b - up), MeshMath.Pt(b + up), MeshMath.Pt(a + up)];
             allowed.Add(band);
             walking.Add(band);
         }
@@ -425,11 +402,11 @@ internal sealed class Region
         foreach (var ladder in Ladder.List)
         {
             var item = ladder.Item;
-            if (!agent.Climb || item.IsHidden || item.NonInteractable || item.Submarine != h.Submarine || !Near(r, item.Rect, 32)) { continue; }
-            if (!agent.Crouches) { Ladders.Add(ladder); }
+            if (item.IsHidden || item.NonInteractable || item.Submarine != h.Submarine || !Near(r, item.Rect, 32)) { continue; }
+            Ladders.Add(ladder);
             allowed.Add(MeshMath.Box(item.Position.X - 10, item.Rect.Y - item.Rect.Height - 20, item.Position.X + 10, item.Rect.Y + 30));
         }
-        if (agent.Walk && h.Submarine != null)
+        if (h.Submarine != null)
         {
             foreach (var stair in NavigationWorld.Instance.StairsFor(h.Submarine))
             {
@@ -437,14 +414,14 @@ internal sealed class Region
                 foreach (var tread in StairTreads(stair)) { treads.Add((stair,tread)); }
             }
         }
-        void AddSolid(IEnumerable<Vector2> points)
+        void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null)
         {
-            solid.Add(rotated ? MeshMath.Expand(points, -groundedSize, groundedSize) : MeshMath.Expand(points, agent.Low, agent.High));
-            swimSolids?.Add(MeshMath.Expand(points, agent.Low, agent.High));
+            AddObstacle(contour,selective);
+            if (selective == null) { solid.Add(contour); }
         }
         foreach (var wall in Structure.WallList)
         {
-            if (wall.Submarine != h.Submarine || !Near(r, wall.Rect, stand + Math.Max(agent.Right, agent.Top) + 64)) { continue; }
+            if (wall.Submarine != h.Submarine || !Near(r, wall.Rect, stand + 128)) { continue; }
             if (wall.StairDirection != Direction.None)
             {
                 continue;
@@ -463,12 +440,15 @@ internal sealed class Region
                         Vector2 a = MeshMath.Vec(contour[i]), b = MeshMath.Vec(contour[(i + 1) % contour.Count]);
                         if (a.X > b.X && Math.Abs(a.Y - b.Y) <= a.X - b.X)
                         {
-                            Band(b + new Vector2(0, stand), a + new Vector2(0, stand), 12);
-                            if (agent.Walk) { floors.Add(new(b,a)); }
-                            if (wall.IsPlatform && !agent.Crouches) { platformTops.Add(((a + b) / 2 + new Vector2(0, stand),wall)); }
+                            Band(b + new Vector2(0, stand), a + new Vector2(0, stand), WalkBandHalfHeight);
+                            floors.Add(new(b,a));
+                            if (wall.IsPlatform)
+                            {
+                                (Platforms ??= []).Add((new Portal(b,a).Offset(Vector2.UnitY * stand + bakeOffset),wall));
+                            }
                         }
                     }
-                    if (!wall.IsPlatform) { AddSolid(vertices); }
+                    if (!wall.IsPlatform) { AddSolid(contour); }
                 }
             }
         }
@@ -496,18 +476,8 @@ internal sealed class Region
             {
                 if (a.X > b.X) { (a,b) = (b,a); }
                 var run = new Portal(a,b);
-                if (stairSupportSpan > 0 && b.X > a.X)
-                {
-                    // Either end of a long ground collider can rest on the tread.
-                    // Clip this support against the rotated clearance like any other floor.
-                    var up = new Vector2(0, 14);
-                    var span = new Vector2(stairSupportSpan, 0);
-                    Path64 band = MeshMath.Expand([a - up, b - up, b + up, a + up], -span, span);
-                    allowed.Add(band);
-                    walking.Add(band);
-                }
-                else { Band(run.A, run.B, 14); }
-                if (!agent.Crouches) { StairRuns.Add((stair,run.Offset(bakeOffset))); }
+                Band(run.A, run.B, 14);
+                StairRuns.Add((stair,run.Offset(bakeOffset)));
             }
             // A thin Hull can divide a tall stairwell halfway up a flight.
             // Keep the character center on the same slope on both sides.
@@ -539,16 +509,16 @@ internal sealed class Region
                 { AddBody(door.Body?.FarseerBody); }
                 continue;
             }
-            if (item.GetComponent<SelectiveColliderComponent>() is { } selective)
+            var selective = item.GetComponent<SelectiveColliderComponent>();
+            if (selective != null)
             {
-                if (!agent.Crouches) { switches.Add((selective, selective.ColliderEnabled)); }
-                bool allowedSpecies = selective.SpeciesAllowedToPass.Contains(agent.Species);
-                if (selective.ColliderEnabled && !allowedSpecies && !(agent.Carried && selective.AllowPassingIfSelectedByAnotherCharacter))
-                { AddBody(selective.collider?.FarseerBody); }
+                switches.Add((selective, selective.ColliderEnabled));
+                AddBody(selective.collider?.FarseerBody,selective);
             }
-            if (item.body?.FarseerBody is { BodyType: BodyType.Static, Enabled: true } body) { AddBody(body); }
+            if (item.body?.FarseerBody is { BodyType: BodyType.Static, Enabled: true } body &&
+                body != selective?.collider?.FarseerBody) { AddBody(body); }
         }
-        void AddBody(Body? body)
+        void AddBody(Body? body, SelectiveColliderComponent? selective = null)
         {
             if (body == null) { return; }
             foreach (var fixture in body.FixtureList)
@@ -563,7 +533,7 @@ internal sealed class Region
                     points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
                 }
                 else { continue; }
-                AddSolid(points);
+                AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective);
             }
         }
         // A door sill and the thin docking hull can have their supporting fixture in the other submarine.
@@ -579,29 +549,23 @@ internal sealed class Region
             // DockingPort generates temporary hulls whose floor bodies belong to the port.
             Band(new(r.Left, bottom + stand), new(r.Right, bottom + stand), 12);
         }
-        previewFree = captureDryPreview ? ClearSupportedArea(solid) : null;
+        low = Clipper.Difference(Clipper.Intersect(domain,lowBands,FillRule.NonZero),solid,FillRule.NonZero);
+        previewFree = captureDryPreview ? ClearSupportedArea() : null;
         if (wetRoom)
         {
             if (h.WaterPercentage > 99) { allowed.AddRange(domain); }
-            else { allowed.Add(MeshMath.Box(r.X, bottom, r.Right, Math.Min(r.Y, h.Surface + Math.Max(8, agent.Top)))); }
+            else { allowed.Add(MeshMath.Box(r.X, bottom, r.Right, Math.Min(r.Y, h.Surface + 8))); }
         }
-        var free = ClearSupportedArea(solid);
-        if (swimSolids == null) { return free; }
-        float waterline = h.WaterPercentage > 99 ? r.Y : Math.Min(r.Y, h.Surface + Math.Max(8, agent.Top));
-        var wet = new Paths64 { MeshMath.Box(r.Left, bottom, r.Right, waterline) };
-        var dry = Clipper.Difference(free, wet, FillRule.NonZero);
-        var swim = Clipper.Intersect(ClearSupportedArea(swimSolids), wet, FillRule.NonZero);
-        dry.AddRange(swim);
-        return dry;
+        return ClearSupportedArea();
 
-        Paths64 ClearSupportedArea(Paths64 obstacles)
+        Paths64 ClearSupportedArea()
         {
             var supported = Clipper.Intersect(domain, Clipper.Union(allowed, FillRule.NonZero), FillRule.NonZero);
-            return Clipper.Difference(supported, obstacles, FillRule.NonZero);
+            return Clipper.Difference(supported, solid, FillRule.NonZero);
         }
 
         bool SupportsDoorway(Gap gap) => RequiresDockingAccess
-            ? NavigationWorld.DockingOpening(gap,0,agent) : NavigationWorld.Usable(gap,0,agent);
+            ? NavigationWorld.DockingOpening(gap,0,default) : NavigationWorld.Usable(gap,0);
     }
 
     internal static int TerrainSearchDepth(AgentShape agent) =>
@@ -624,7 +588,7 @@ internal sealed class Region
     }
     private static readonly ConditionalWeakTable<VoronoiCell,TerrainContours> staticContours = new();
 
-    private static Paths64 Outdoors(RegionKey key, AgentShape agent)
+    private Paths64 Outdoors(RegionKey key, AgentShape agent)
     {
         Level? level = Level.Loaded;
         int size = RegionKey.TileSize;
@@ -650,6 +614,7 @@ internal sealed class Region
             }
         }
         ExteriorObstacles.AddTo(blocked, key, agent);
+        if (agent.Character) { foreach (var contour in blocked) { AddObstacle(contour); } }
         return blocked.Count == 0 ? domain : Clipper.Difference(domain, blocked, FillRule.NonZero);
     }
 }

@@ -25,6 +25,7 @@ internal sealed partial class NavigationWorld
 
     private ShellIndex GetShellIndex(AgentShape shape)
     {
+        shape = MeshShape(shape);
         var key = (shape.Left,shape.Bottom,shape.Right,shape.Top,shape.Character,shape.Vessel);
         if (!shellIndexes.TryGetValue(key,out var index)) { shellIndexes.Add(key,index = BuildShellIndex(shape)); }
         if (index.Checked == Timing.TotalTime) { return index; }
@@ -122,7 +123,10 @@ internal sealed partial class NavigationWorld
 
     // Both sides of a frame transition must accept the point in world space.
     private bool ContactOpen(SeaContact contact,AgentShape shape) =>
-        preparing || !ExteriorObstacles.SegmentBlocked(contact.ShellFace.Region.Key,contact.World,contact.World,shape) &&
+        preparing || !(contact.ShellFace.Region.Key.Exterior is Submarine hull && shape.Vessel?.IsConnectedTo(hull) == true) &&
+        !contact.ShellFace.Region.Blocked(contact.World,contact.World,shape) &&
+        !OceanClearanceBlocked(contact.World,contact.World,shape,null) &&
+        !ExteriorObstacles.SegmentBlocked(contact.ShellFace.Region.Key,contact.World,contact.World,shape) &&
         !ExteriorObstacles.Blocked(contact.World,contact.World,shape);
 
     private bool ShellReachable(FaceIsland island,AgentShape shape,ReachMap origins)
@@ -140,9 +144,12 @@ internal sealed partial class NavigationWorld
         foreach (var (gap,hull) in openings)
         {
             var room = Geometry(RegionKey.Room(hull),shape);
-            if (PassageAnchors(room,shape).TryGetValue(gap,out var anchor) && origins.Known.GetValueOrDefault(anchor.Face.Island) &&
-                Usable(gap,0,shape) && ThroughGap(anchor.Face,gap,hull,shape) is Crossing exit &&
-                exit.To.Island == island) { return true; }
+            if (!Usable(gap,0,shape)) { continue; }
+            foreach (var anchor in SideAnchors(room,gap,shape))
+            {
+                if (origins.Known.GetValueOrDefault(anchor.Face.Island) &&
+                    ThroughGap(anchor.Face,gap,hull,shape,anchor) is Crossing exit && exit.To.Island == island) { return true; }
+            }
         }
         return false;
     }

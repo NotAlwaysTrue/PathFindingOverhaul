@@ -62,6 +62,12 @@ internal sealed partial class NavigationWorld
 
     private static AgentShape Profile(AgentShape shape) => shape with { Actor = null };
     private static readonly AgentShape MinimumCharacterShape = AgentShape.Swimmer(0,0);
+    private readonly HashSet<AgentShape> bakedHelms = new();
+
+    // A changed docking envelope or a late-spawned vessel also uses the point mesh.
+    // Its current footprint is still checked at query time.
+    private AgentShape MeshShape(AgentShape shape) =>
+        shape.Character || frozen && !bakedHelms.Contains(shape) ? MinimumCharacterShape : shape;
 
     internal void PrepareRound()
     {
@@ -122,15 +128,16 @@ internal sealed partial class NavigationWorld
                 (RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
         }
         var timer = Stopwatch.StartNew();
-        // The point mesh records the most permissive character envelope. Sized
-        // regions and their connections are cached when a query requests them.
+        // One point mesh per region for every species, size and posture.
         PrepareProfile(bounds,MinimumCharacterShape);
         foreach (var sub in Submarine.Loaded)
         {
             if (sub.Info.Type != SubmarineType.Player &&
                 !Item.ItemList.Any(i => i.Submarine == sub && i.GetComponent<Steering>()?.AutoPilot == true)) { continue; }
             var vesselBounds = sub.GetDockedBorders();
-            PrepareProfile(bounds,new(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub));
+            var helm = new AgentShape(vesselBounds.Left,vesselBounds.Y - vesselBounds.Height,vesselBounds.Right,vesselBounds.Y,false,sub);
+            bakedHelms.Add(helm);
+            PrepareProfile(bounds,helm);
         }
         PreparationMilliseconds += timer.Elapsed.TotalMilliseconds;
         foreach (var wall in Structure.WallList)
@@ -153,6 +160,12 @@ internal sealed partial class NavigationWorld
         if (shape.Character)
         {
             foreach (var hull in bakedPassages.Keys) { regions.Add(Geometry(RegionKey.Room(hull),shape)); }
+            foreach (var room in regions)
+            {
+                if (room.Key.Hull == null) { continue; }
+                PreparePlatformDrops(room);
+                PassageAnchors(room,shape);
+            }
         }
         var origin = level?.StartPosition ?? editorTestSub!.WorldPosition;
         foreach (var region in regions)
@@ -214,6 +227,7 @@ internal sealed partial class NavigationWorld
                 var center = face.Region.ToWorld(face.Center);
                 var exits = frozen || preparing ? StaticExits(face,shape,center,center) :
                     ComputeCrossings(face,shape,width,center,center,false,structuralDoors:true);
+                if (face.Region.Platforms != null) { exits = exits.Concat(PlatformExits(face, shape)); }
                 foreach (var exit in exits)
                 {
                     if (exit.To.Region.Key.Hull?.Submarine != frame || !exit.To.Allows(shape) ||

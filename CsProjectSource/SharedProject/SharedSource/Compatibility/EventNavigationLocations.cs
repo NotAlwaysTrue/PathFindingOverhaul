@@ -9,6 +9,11 @@ internal static class EventNavigationLocations
 {
     private static readonly AgentShape PointShape = AgentShape.Swimmer(0, 0);
 
+    // Keep real entities and links intact for campaign saves, docking and mission IDs.
+    // Only these event queries substitute mesh locations for ordinary path points.
+    private static List<WayPoint> EventMarkers() => WayPoint.WayPointList.FindAll(w =>
+        (w.SpawnType & ~SpawnType.Disabled) != SpawnType.Path || w.Tags.Any());
+
     internal static WayPoint? Terrain(Vector2 position, Level.Tunnel? tunnel = null)
     {
         var mesh = NavigationWorld.Instance.Get(RegionKey.Ocean(position), PointShape);
@@ -49,11 +54,10 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Candidates(SpawnAction.SpawnLocationType location, SpawnType? type)
         {
-            var authored = WayPoint.WayPointList;
-            if (Level.Loaded is not { Generating: false } level) { return authored; }
-            if (type != SpawnType.Path && authored.Any(w => SpawnAction.IsValidSubmarineType(location, w.Submarine) &&
-                (!type.HasValue || w.SpawnType == type))) { return authored; }
-            var result = new List<WayPoint>(authored);
+            if (Level.Loaded is not { Generating: false } level) { return WayPoint.WayPointList; }
+            var result = EventMarkers();
+            if (type != SpawnType.Path && result.Any(w => SpawnAction.IsValidSubmarineType(location, w.Submarine) &&
+                (!type.HasValue || w.SpawnType == type))) { return result; }
             foreach (var hull in Hull.HullList)
             {
                 if (!SpawnAction.IsValidSubmarineType(location, hull.Submarine)) { continue; }
@@ -75,8 +79,14 @@ internal static class EventNavigationLocations
                 var mesh = NavigationWorld.Instance.Get(RegionKey.Room(hull), shape);
                 foreach (var island in mesh.Islands)
                 {
-                    if (NavigationWorld.Instance.Reachable(island.Faces[0],shape))
-                    { result.Add(PathViews.Create(mesh, island.Faces[0].Center + mesh.Offset)); }
+                    if (!NavigationWorld.Instance.Reachable(island.Faces[0],shape)) { continue; }
+                    foreach (var face in island.Faces)
+                    {
+                        var point = mesh.ToWorld(face.Center);
+                        if (mesh.Blocked(point,point,shape,face.Mode)) { continue; }
+                        result.Add(PathViews.Create(mesh,point));
+                        break;
+                    }
                 }
             }
             if (SpawnAction.IsValidSubmarineType(location, null))
@@ -105,8 +115,8 @@ internal static class EventNavigationLocations
         }
         private static List<WayPoint> Candidates(MonsterEvent ev)
         {
-            var result = new List<WayPoint>(WayPoint.WayPointList);
-            if (ev.SpawnPos is not Vector2 origin || Level.Loaded == null) { return result; }
+            if (ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return WayPoint.WayPointList; }
+            var result = EventMarkers();
             foreach (var tunnel in Level.Loaded.Tunnels)
             {
                 var nodes = tunnel.Nodes.Where(n => n.X > origin.X)

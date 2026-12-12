@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Diagnostics;
 using Barotrauma;
@@ -74,79 +74,6 @@ internal static class LegacySearch
     static void Prefix() => Calls++;
 }
 
-[HarmonyPatch(typeof(Level), "Generate", typeof(bool), typeof(Location), typeof(Location))]
-internal static class LegacyNavigationPoints
-{
-    private static readonly HashSet<WayPoint> pending = new();
-    private static readonly HashSet<WayPoint> scanCandidates = new();
-    // Terrain, modules and docking still use the temporary graph during generation.
-    static void Postfix(Level __instance) => RemoveNavigationPoints(__instance);
-
-    internal static void RemoveNavigationPoints(Level? level)
-    {
-        pending.Clear();
-        Remove(level, MapEntity.MapEntityList.OfType<WayPoint>());
-    }
-
-    private static void Remove(Level? level, IEnumerable<WayPoint> candidates)
-    {
-        var removed = candidates.Where(w => !w.Removed && (w.SpawnType & ~SpawnType.Disabled) == SpawnType.Path && !w.Tags.Any()).ToHashSet();
-        if (removed.Count == 0) { return; }
-        foreach (var scan in ScanMissions())
-        {
-            // Scan missions transmit real waypoint IDs. Keep candidates until the
-            // server has selected targets or the client has read the initial packet.
-            if (scan.scanTargets.Count == 0)
-            { scanCandidates.UnionWith(removed.Where(w => w.Submarine?.Info.IsRuin == true && w.CurrentHull != null)); }
-            removed.ExceptWith(scan.scanTargets.Keys);
-        }
-        removed.ExceptWith(scanCandidates);
-        foreach (var sub in Submarine.Loaded)
-        {
-            sub.ForcedOutpostModuleWayPoints?.RemoveAll(removed.Contains);
-            if (sub.WreckAI is not { } wreck) { continue; }
-            // Thalamus keeps cell spawn positions for the lifetime of the wreck.
-            for (int i = 0; i < wreck.wayPoints.Count; i++)
-            {
-                var wp = wreck.wayPoints[i];
-                if (removed.Contains(wp)) { wreck.wayPoints[i] = PathViews.Location(wp.WorldPosition, wp.Submarine, wp.CurrentHull); }
-            }
-        }
-        if (level != null)
-        {
-            foreach (var tunnel in level.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
-            foreach (var cave in level.Caves)
-                foreach (var tunnel in cave.Tunnels) { tunnel.WayPoints.RemoveAll(removed.Contains); }
-        }
-        foreach (var point in removed) { point.Remove(); }
-    }
-
-    private static IEnumerable<ScanMission> ScanMissions() =>
-        (GameMain.GameSession?.Missions ?? []).Concat(GameMain.GameSession?.GameMode?.Missions ?? []).OfType<ScanMission>().Distinct();
-
-    internal static void Clear() { pending.Clear(); scanCandidates.Clear(); }
-    internal static void Flush()
-    {
-        var level = Level.Loaded;
-        if (level is not { Generating: false } && !NavigationWorld.Instance.IsEditorTest) { return; }
-        if (scanCandidates.Count != 0 && ScanMissions().All(s => s.scanTargets.Count != 0))
-        { pending.UnionWith(scanCandidates); scanCandidates.Clear(); }
-        if (pending.Count == 0) { return; }
-        Remove(level, pending);
-        pending.Clear();
-    }
-
-    [HarmonyPatch]
-    private static class NewPoints
-    {
-        static IEnumerable<MethodBase> TargetMethods() => typeof(WayPoint).GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        static void Postfix(WayPoint __instance)
-        {
-            if (Level.Loaded is { Generating: false } || NavigationWorld.Instance.IsEditorTest) { pending.Add(__instance); }
-        }
-    }
-}
-
 [HarmonyPatch(typeof(Submarine), nameof(Submarine.GenerateOutdoorNodes))]
 internal static class LegacyOutdoorGraph
 {
@@ -185,11 +112,61 @@ internal static class CrouchRouteSteering
     static void Postfix(HumanAIController __instance)
     {
         if (__instance.SteeringManager is not IndoorsSteeringManager steering ||
-            __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } ||
-            steering.CurrentPath is not { Unreachable: false } path ||
+            __instance.Character is not { IsClimbing: false, CurrentHull: Hull hull,
+                AnimController: HumanoidAnimController { InWater: false } anim } actor) { return; }
+        // A door node may advance before the back of the collider clears the lintel.
+        // Hold the existing crouch across a route refresh until standing fits.
+        if (anim.ColliderIndex == 1 && NavigationWorld.Instance.Frozen)
+        {
+            var standing = AgentShape.ForCharacter(__instance);
+            var at = actor.WorldPosition;
+            var raised = at + Vector2.UnitY * Math.Max(0,standing.Top-standing.Crouch.HalfHeight);
+            if (standing.CanCrouch && NavigationWorld.Instance.Geometry(RegionKey.Room(hull),standing)
+                .Blocked(at,raised,standing,NavAction.Walk))
+            {
+                anim.Crouching = true;
+                return;
+            }
+        }
+        if (steering.CurrentPath is not { Unreachable: false } path ||
             !Navigator.Routes.TryGetValue(path, out var route) || !route.NeedsCrouch(path) ||
             path.Finished && Math.Abs(anim.TargetMovement.X) < 0.01f) { return; }
         anim.Crouching = true;
+    }
+}
+
+[HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
+internal static class LadderExitSteering
+{
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    {
+        if (__instance.character is not { IsClimbing: true, CanClimb: true, AnimController: HumanoidAnimController anim } actor ||
+            __instance.CurrentPath is not { Unreachable: false, PrevNode: WayPoint previous,
+                CurrentNode: { Ladders: Ladder ladder, CurrentHull: Hull hull, ConnectedGap: null } current,
+                NextNode: { Ladders: null, IsInWater: false } next } path ||
+            previous.Ladders != ladder || previous.Position.Y >= current.Position.Y || next.CurrentHull != hull ||
+            actor.SelectedSecondaryItem != ladder.Item || actor.Submarine != hull.Submarine ||
+            !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
+
+        // A low walking node can be within the native release radius while the
+        // character's feet are still below the platform and FloorY is the deck below.
+        var region = NavigationWorld.Instance.Geometry(RegionKey.Room(hull),route.Shape);
+        if (region.LadderLanding(ladder,current.Position.Y) is not float floor || next.Position.Y < floor)
+        { return true; }
+        float rise = floor - ConvertUnits.ToDisplayUnits(anim.GetColliderBottom().Y);
+        if (rise > 0)
+        {
+            var landing = actor.WorldPosition + Vector2.UnitY * rise;
+            if (landing.Y > ladder.Item.WorldRect.Y ||
+                region.Blocked(actor.WorldPosition,landing,route.Shape with { Crouches = false }))
+            { return true; }
+            __result = Vector2.UnitY;
+            return false;
+        }
+        actor.StopClimbing();
+        path.SkipToNextNode();
+        __result = ConvertUnits.ToSimUnits(new Vector2(next.WorldPosition.X - actor.WorldPosition.X,0));
+        return false;
     }
 }
 
@@ -204,7 +181,7 @@ internal static class DropSteering
             !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
 
         int index = path.CurrentIndex;
-        if (!CanDrop(route,index,actor,anim,out var diff))
+        if (!ContinuingDrop(route,index,actor,anim,out var diff) && !CanDrop(route,index,actor,anim,out diff))
         {
             if (current.ConnectedGap != null || current.Ladders != null ||
                 Math.Abs(current.WorldPosition.X - actor.WorldPosition.X) > ExitReach(route) ||
@@ -213,6 +190,8 @@ internal static class DropSteering
                 route.Steps[index + 1].DropSurface is { IsPlatform: false } stairs && current.Stairs != stairs) { return true; }
             path.SkipToNextNode();
         }
+        if (route.Steps[path.CurrentIndex].DropSurface is { IsPlatform: true })
+        { route.ActivePlatformDrop = path.CurrentNode; }
         __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X,-32,32),Math.Min(diff.Y,-24)));
         return false;
     }
@@ -228,25 +207,41 @@ internal static class DropSteering
             (!surface.IsPlatform || Math.Abs(diff.X) <= ExitReach(route));
     }
 
-    internal static bool OnDropSurface(HumanoidAnimController anim, Structure surface) => !surface.Removed &&
-        (surface.IsPlatform ? anim.floorFixture?.Body.UserData == surface : anim.Stairs == surface);
+    private static bool OnDropSurface(HumanoidAnimController anim, Structure surface) => !surface.Removed &&
+        (surface.IsPlatform ? !surface.IsDisabled && anim.floorFixture?.Body.UserData == surface : anim.Stairs == surface);
 
-    private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);
-}
+    // Releasing the platform clears floorFixture before the collider has
+    // passed through it. Keep the landing node active during that interval.
+    private static bool ContinuingDrop(RouteRecord route, int index, Character actor, HumanoidAnimController anim, out Vector2 diff)
+    {
+        diff = default;
+        if ((uint)index >= (uint)route.Steps.Length ||
+            route.Steps[index].DropSurface is not { IsPlatform: true, Removed: false, IsDisabled: false } platform)
+        { return false; }
+        var target = route.Steps[index].Target;
+        // Native steering may already have released the floor on the frame
+        // that advanced from the departure node to the landing.
+        if (route.ActivePlatformDrop != target && !(anim.IgnorePlatforms && anim.floorFixture == null))
+        { return false; }
+        diff = target.WorldPosition - actor.WorldPosition;
+        return diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 && Math.Abs(diff.X) <= ExitReach(route) &&
+            actor.Position.Y >= platform.Rect.Y &&
+            (anim.floorFixture?.Body.UserData is not Structure { IsPlatform: true } floor || floor == platform);
+    }
 
-[HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
-internal static class DropPlatformCollision
-{
-    static void Postfix(HumanAIController __instance)
+    [HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
+    [HarmonyPostfix]
+    static void ApplyPlatformDrop(HumanAIController __instance)
     {
         if (__instance.SteeringManager is not IndoorsSteeringManager { CurrentPath: { Unreachable: false, Finished: false } path } ||
             __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } actor ||
             !Navigator.Routes.TryGetValue(path,out var route) || (uint)path.CurrentIndex >= (uint)route.Steps.Length ||
-            route.Steps[path.CurrentIndex].DropSurface is not { } surface || !DropSteering.OnDropSurface(anim,surface)) { return; }
-
-        if (DropSteering.CanDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
-        else if (surface.IsPlatform) { anim.IgnorePlatforms = false; }
+            route.Steps[path.CurrentIndex].DropSurface is not { IsPlatform: true } platform) { return; }
+        if (ContinuingDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
+        else if (OnDropSurface(anim,platform)) { anim.IgnorePlatforms = CanDrop(route,path.CurrentIndex,actor,anim,out _); }
     }
+
+    private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);
 }
 
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CheckDoorsInPath")]
@@ -378,7 +373,6 @@ internal static class GeometryQueue
 {
     static void Postfix()
     {
-        LegacyNavigationPoints.Flush();
         NavigationWorld.Instance.RebuildPending();
     }
 }

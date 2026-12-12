@@ -220,9 +220,10 @@ internal sealed partial class NavigationWorld
                 yield break;
             }
             var region = current.Faces[0].Region;
-            foreach (var drop in region.Drops)
+            // The reverse flood follows incoming drops only.
+            if (region.Key.Hull != null)
             {
-                if (drop.Value.Any(exit => exit.To.Island == current)) { Visit(drop.Key, current); }
+                foreach (var source in IncomingPlatforms(region, current, shape)) { Visit(source, current); }
             }
             foreach (var f in current.Faces)
             {
@@ -239,6 +240,7 @@ internal sealed partial class NavigationWorld
 
     internal ReachMap? PreviewOrigin(AgentShape shape)
     {
+        if (frozen && Level.Loaded != level) { return null; }
         if (Level.Loaded != level) { Clear(); level = Level.Loaded; }
         if (level == null && !IsEditorTest) { return null; }
         var source = Reachability(shape);

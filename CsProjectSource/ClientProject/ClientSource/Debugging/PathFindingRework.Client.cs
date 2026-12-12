@@ -1,0 +1,152 @@
+using Barotrauma;
+using Barotrauma.Items.Components;
+using Barotrauma.Plugins;
+using HarmonyLib;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+
+namespace PathFindingRework;
+
+public sealed partial class PathFindingRework
+{
+    private static Selection selection;
+    private static RoutePacket? remoteRoute;
+    private static readonly HashSet<Steering> helms = new();
+    private static bool showingHelms;
+
+
+    static partial void InitPlatform()
+    {
+        Network.RegisterHandler<DebugHeader, RoutePacket>(DebugHeader.Route, data =>
+        {
+            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; }
+        });
+        if (GameMain.SubEditorScreen != null) { InstallEditorMeshButton(GameMain.SubEditorScreen); }
+    }
+
+    // TestSubmarine restores the editor's layer visibility after StartRound.
+    // The submarine and its crew at this point belong to the test session.
+    [HarmonyPatch(typeof(SubEditorScreen),"TestSubmarine")]
+    private static class SubEditorTestStarted
+    {
+        static void Postfix() => PrepareSubEditorTest();
+    }
+
+    static partial void PrepareSubEditorTest()
+    {
+        if (Screen.Selected != GameMain.GameScreen || GameMain.GameSession?.GameMode is not TestGameMode ||
+            Level.Loaded != null || Submarine.MainSub is not { } main) { return; }
+        NavigationWorld.Instance.PrepareEditorTest(main);
+    }
+
+    static partial void DisposePlatform()
+    {
+        MeshPreview.DisposeRenderer();
+        NavigationMarkers.Clear();
+        helms.Clear();
+        RemoveEditorMeshButtons();
+        if (selection.Target != 0) { Select(0); }
+    }
+
+    static partial void ResetPlatform() { selection = new(0, selection.Generation + 1); remoteRoute = null; showingHelms = false; helms.Clear(); MeshPreview.Clear(); RemoveTestMeshButton(); }
+
+    [HarmonyPatch(typeof(Steering), "UpdateAutoPilot")]
+    private static class TrackActiveHelm
+    {
+        static void Postfix(Steering __instance)
+        {
+            if (showingHelms) { helms.Add(__instance); }
+        }
+    }
+
+    private static void SelectDebugRoute(string[] args)
+    {
+        string? mode = args.FirstOrDefault()?.ToLowerInvariant();
+        if (mode == "clear") { Select(0); return; }
+        if (!HumanAIController.DebugAI) { Console.NewMessage("Enable debugai to see the NavMesh and select a route."); return; }
+        ushort id;
+        if (mode == "select")
+        {
+            var cam = Screen.Selected?.Cam;
+            if (cam == null) { return; }
+            var p = cam.ScreenToWorld(PlayerInput.MousePosition);
+            var targets = Character.CharacterList.Cast<Entity>().Concat(Item.ItemList.Where(i => i.GetComponent<Steering>() != null));
+            id = targets.Where(e => Vector2.DistanceSquared(e.WorldPosition, p) < 250 * 250).MinBy(e => Vector2.DistanceSquared(e.WorldPosition, p))?.ID ?? 0;
+        }
+        else if (!ushort.TryParse(mode, out id)) { Console.NewMessage("navmesh select | clear | <entity ID>"); return; }
+        Select(id);
+    }
+
+    private static void Select(ushort id)
+    {
+        selection = new(id, selection.Generation + 1);
+        remoteRoute = null;
+        if (GameMain.Client != null) { Network.Send(DebugHeader.Subscribe, selection); }
+    }
+
+    [HarmonyPatch(typeof(GameMain), "Update")]
+    private static class DebugAiSelection
+    {
+        static void Postfix()
+        {
+            bool show = HumanAIController.DebugAI && GameMain.Client == null && Screen.Selected is GameScreen;
+            if (show != showingHelms)
+            {
+                showingHelms = show;
+                helms.Clear();
+                if (show) { helms.UnionWith(Powered.PoweredList.OfType<Steering>().Where(s => s.AutoPilot)); }
+            }
+            if (selection.Target != 0 && (!HumanAIController.DebugAI || Entity.FindEntityByID(selection.Target) == null)) { Select(0); }
+            if (ShowNavigationMesh && Screen.Selected is GameScreen or SubEditorScreen &&
+                Screen.Selected.Cam is Camera cam)
+            {
+                MeshPreview.Update(cam, selection.Target == 0 ? null : Entity.FindEntityByID(selection.Target) as Character);
+            }
+            else { MeshPreview.Clear(); }
+        }
+    }
+
+    private static bool ShowNavigationMesh => HumanAIController.DebugAI ||
+        showEditorMesh && (Screen.Selected is SubEditorScreen || NavigationWorld.Instance.IsEditorTest);
+
+    [HarmonyPatch(typeof(GameScreen), nameof(GameScreen.DrawMap))]
+    private static class GameDebugOverlay
+    {
+        static void Postfix(GameScreen __instance, SpriteBatch spriteBatch)
+        {
+            if (Screen.Selected != __instance || !ShowNavigationMesh) { return; }
+            MeshPreview.DrawFill(spriteBatch.GraphicsDevice,__instance.Cam);
+            spriteBatch.Begin(SpriteSortMode.Deferred, BlendState.NonPremultiplied, transformMatrix: __instance.Cam.Transform);
+            MeshPreview.DrawConnections(spriteBatch, __instance.Cam);
+            spriteBatch.End();
+        }
+    }
+
+    [HarmonyPatch(typeof(Submarine), nameof(Submarine.DrawFront))]
+    private static class EditorDebugOverlay
+    {
+        static void Postfix(SpriteBatch spriteBatch, bool editing)
+        {
+            if (!editing || Screen.Selected is not SubEditorScreen editor || !ShowNavigationMesh) { return; }
+            spriteBatch.End();
+            MeshPreview.DrawFill(spriteBatch.GraphicsDevice,editor.Cam);
+            spriteBatch.Begin(SpriteSortMode.BackToFront, BlendState.NonPremultiplied, transformMatrix: editor.Cam.Transform);
+            MeshPreview.DrawConnections(spriteBatch, editor.Cam);
+        }
+    }
+
+    [HarmonyPatch]
+    private static class NavigationOverlay
+    {
+        static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+        {
+            yield return AccessTools.DeclaredMethod(typeof(GameScreen), nameof(GameScreen.Draw));
+            yield return AccessTools.DeclaredMethod(typeof(SubEditorScreen), nameof(SubEditorScreen.Draw));
+        }
+
+        static void Postfix(Screen __instance, SpriteBatch spriteBatch)
+        {
+            if (Screen.Selected == __instance && ShowNavigationMesh) { NavigationDisplay.Draw(spriteBatch, __instance.Cam, selection, remoteRoute, helms); }
+        }
+    }
+}

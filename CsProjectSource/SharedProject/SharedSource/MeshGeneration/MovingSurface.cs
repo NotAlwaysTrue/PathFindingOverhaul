@@ -46,7 +46,7 @@ internal sealed class MovingSurface
         return p.X >= min.X-margin && p.X <= max.X+margin && p.Y >= min.Y-margin && p.Y <= max.Y+margin;
     }
 
-    internal Paths64 Shell(AgentShape agent)
+    internal Paths64 Shell(AgentShape agent, Region region)
     {
         if (polygons.Length == 0) { return []; }
         float radius = Math.Max(agent.Low.Length(),agent.High.Length());
@@ -55,6 +55,7 @@ internal sealed class MovingSurface
         if (!Body.FixedRotation || Body.Rotation != 0)
         { lo = new(-radius); hi = new(radius); }
         var solids = new Paths64(polygons.Select(p => MeshMath.Expand(p,lo,hi)));
+        if (agent.Character) { foreach (var contour in solids) { region.AddObstacle(contour); } }
         return Clipper.Difference(new Paths64 { MeshMath.Box(min.X-margin,min.Y-margin,max.X+margin,max.Y+margin) },
             solids,FillRule.NonZero);
     }

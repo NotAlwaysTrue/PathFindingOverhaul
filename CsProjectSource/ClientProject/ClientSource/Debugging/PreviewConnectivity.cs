@@ -81,6 +81,7 @@ internal sealed class PreviewConnectivity(AgentShape shape)
     }
 
     private readonly Dictionary<Face,List<Piece>> parts = new();
+    private readonly List<Portal> clear = new();
     private readonly List<double> cuts = new();
     private readonly Queue<Piece> frontier = new();
     private readonly List<(Face Face, Vector2 Local)> roots = new();
@@ -124,9 +125,20 @@ internal sealed class PreviewConnectivity(AgentShape shape)
             return from.Contains(from.Face.Closest(r.ToLocal(exit.Via))) &&
                    to.Contains(to.Face.Closest(s.ToLocal(exit.Landing)));
         }
-        if (from.Polygon == null && to.Polygon == null) { return true; }
-        var a=r.ToLocal(exit.Edge.A); var b=r.ToLocal(exit.Edge.B);
-        var c=s.ToLocal(exit.Edge.A); var d=s.ToLocal(exit.Edge.B);
+        r.ClearParts(exit.Edge, shape, from.Face.Mode, clear, to.Face);
+        foreach (var part in clear)
+        {
+            if (from.Polygon == null && to.Polygon == null || Overlap(from, to, part)) { return true; }
+        }
+        return false;
+    }
+
+    private bool Overlap(Piece from, Piece to, Portal edge)
+    {
+        var r = from.Face.Region;
+        var s = to.Face.Region;
+        var a = r.ToLocal(edge.A); var b = r.ToLocal(edge.B);
+        var c = s.ToLocal(edge.A); var d = s.ToLocal(edge.B);
         cuts.Clear(); cuts.Add(0); cuts.Add(1);
         from.Intersections(a,b,cuts); to.Intersections(c,d,cuts); cuts.Sort();
         for (int i=1; i<cuts.Count; i++)
@@ -184,7 +196,7 @@ internal sealed class PreviewConnectivity(AgentShape shape)
 
     internal bool Accessible(Face face,Vector2 local) => parts.TryGetValue(face,out var list) && list.Any(p => p.Reached && p.Contains(local));
 
-    internal IEnumerable<Vector2> ReachableTriangles(Face face)
+    internal IEnumerable<(Vector2 A, Vector2 B, Vector2 C)> ReachableTriangles(Face face)
     {
         if (!parts.TryGetValue(face,out var list)) { yield break; }
         foreach (var part in list)
@@ -192,7 +204,7 @@ internal sealed class PreviewConnectivity(AgentShape shape)
             if (!part.Reached) { continue; }
             if (part.Polygon is not { Polygon: { } outer } polygon)
             {
-                foreach (var point in face.Vertices) { yield return point; }
+                yield return (face.Vertices[0], face.Vertices[1], face.Vertices[2]);
                 continue;
             }
             var paths = new Paths64 { outer };
@@ -200,7 +212,8 @@ internal sealed class PreviewConnectivity(AgentShape shape)
             Clipper.Triangulate(paths, out var triangles);
             foreach (var triangle in triangles)
             {
-                foreach (var point in triangle) { yield return MeshMath.Vec(point) / ClipScale; }
+                yield return (MeshMath.Vec(triangle[0]) / ClipScale, MeshMath.Vec(triangle[1]) / ClipScale,
+                    MeshMath.Vec(triangle[2]) / ClipScale);
             }
         }
     }

@@ -77,7 +77,7 @@ internal sealed class ExteriorObstacles
     internal static bool IsFixedScene(Submarine? sub) => sub != null && fixedScenes.Contains(sub);
 
     internal const int ShellMargin = 384;
-    internal static Paths64 Shell(Submarine sub,AgentShape shape)
+    internal static Paths64 Shell(Submarine sub,AgentShape shape,Region region)
     {
         if (!cache.TryGetValue(sub,out var outline)) { cache[sub] = outline = new(sub); }
         var rect=sub.Borders;
@@ -88,6 +88,7 @@ internal sealed class ExteriorObstacles
         var solid=new Paths64();
         foreach (var polygon in outline.buckets.Values.SelectMany(b=>b).Distinct())
         { solid.Add(MeshMath.Expand(polygon,shape.Low,shape.High)); }
+        if (shape.Character) { foreach (var contour in solid) { region.AddObstacle(contour); } }
         return Clipper.Difference(domain,solid,FillRule.NonZero);
     }
 
@@ -299,8 +300,8 @@ internal sealed class ExteriorObstacles
         return hit;
     }
 
-    private static bool SweptBoxIntersects(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,AgentShape shape,
-        out (float Start,float End) interval)
+    internal static bool SweptBoxIntersects(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,AgentShape shape,
+        out (float Start,float End) interval, float tolerance = 0)
     {
         float enter=0, leave=1;
         interval = default;
@@ -312,6 +313,10 @@ internal sealed class ExteriorObstacles
             float x1=axis.X*shape.Left,x2=axis.X*shape.Right,y1=axis.Y*shape.Bottom,y2=axis.Y*shape.Top;
             min-=Math.Max(x1,x2)+Math.Max(y1,y2);
             max-=Math.Min(x1,x2)+Math.Min(y1,y2);
+            // Touching a baked solid at the exact clearance limit is legal.
+            float inset = tolerance * axis.Length();
+            min += inset; max -= inset;
+            if (min >= max) { return false; }
             float start=Vector2.Dot(a,axis), speed=Vector2.Dot(b-a,axis);
             if (Math.Abs(speed)<0.00001f) { return start>=min && start<=max; }
             float t1=(min-start)/speed,t2=(max-start)/speed;

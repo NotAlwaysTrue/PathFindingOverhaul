@@ -1,0 +1,138 @@
+using Barotrauma;
+using FarseerPhysics;
+using Microsoft.Xna.Framework;
+
+namespace PathFindingRework;
+
+internal sealed partial class Region
+{
+    internal List<(Portal Span, Structure Platform)>? Platforms;
+    internal bool DropsPrepared;
+    internal readonly Dictionary<Face, List<(Face To, Vector2 Start, Vector2 End, Structure Platform)>> Drops = new();
+}
+
+internal sealed partial class NavigationWorld
+{
+    // Resolve destinations after triangulation. A platform at the bottom of
+    // one Hull can open directly into the Hull below, in the same local frame.
+    internal void PreparePlatformDrops(Region room)
+    {
+        if (room.Platforms == null || room.Key.Hull is not Hull hull) { return; }
+        if (room.DropsPrepared)
+        {
+            if (frozen || preparing || !room.Drops.Values.Any(list => list.Any(d => d.To.Region.Obsolete))) { return; }
+            room.Drops.Clear();
+        }
+        var rect = hull.Rect;
+        var origin = room.ToLocal(hull.Submarine?.Position ?? Vector2.Zero);
+        var hits = new List<(float Enter, float Exit, Face Face)>();
+        foreach (var (span, platform) in room.Platforms)
+        {
+            float left = Math.Max(span.A.X, rect.Left + origin.X);
+            float right = Math.Min(span.B.X, rect.Right + origin.X);
+            if (left >= right) { continue; }
+            // Leave options on either side of a central obstruction.
+            int count = (int)Math.Ceiling((right - left) / 64);
+            for (int i = 0; i < count; i++)
+            {
+                float x = left + (right - left) * ((i + 0.5f) / count);
+                var start = Vector2.Lerp(span.A, span.B, (x - span.A.X) / (span.B.X - span.A.X));
+                float bottom = rect.Y - rect.Height + origin.Y;
+                if (start.Y <= bottom || start.Y > rect.Y + origin.Y) { continue; }
+                var end = new Vector2(start.X, bottom);
+                Collect(room, start, end);
+                if (hits.Count == 0 || hits[0].Enter > 0 || hits[0].Face.Mode != NavAction.Walk) { continue; }
+                var from = hits[0].Face;
+                // Merge the entire continuous walking strip at the departure.
+                // Internal triangle edges in a staircase are not drop targets.
+                int next = 1;
+                float covered = hits[0].Exit;
+                while (next < hits.Count && hits[next].Enter <= covered + 0.00001f)
+                { covered = Math.Max(covered, hits[next++].Exit); }
+                // Stacked platforms can form one continuous walkable slope.
+                // Only its bottom platform leads into the unsupported span.
+                if (covered * (start.Y - bottom) > Region.WalkBandHalfHeight + 1) { continue; }
+                if (next == hits.Count)
+                {
+                    if (covered >= 1) { continue; }
+                    var below = AdjacentRooms(hull).FirstOrDefault(h => h.Rect.Y == rect.Y - rect.Height &&
+                        x > h.Rect.Left + origin.X && x < h.Rect.Right + origin.X);
+                    if (below == null) { continue; }
+                    end.Y -= below.Rect.Height;
+                    Collect(Geometry(RegionKey.Room(below), MinimumCharacterShape), start, end);
+                    if (hits.Count == 0) { continue; }
+                    next = 0;
+                }
+                // Aim inside the landing strip. The swim mesh begins 8 units
+                // above water. Leave room for the AI's arrival radius so it
+                // doesn't finish the objective while still above the platform.
+                var hit = hits[next];
+                float inset = hit.Face.Mode == NavAction.Swim ? 8 + 32 : Region.WalkBandHalfHeight;
+                float aim = hit.Enter + inset / (start.Y - end.Y);
+                while (hit.Exit < aim && next + 1 < hits.Count && hits[next+1].Enter <= hit.Exit + 0.00001f &&
+                    hits[next+1].Face.Mode == hit.Face.Mode)
+                { hit = hits[++next]; }
+                var landing = Vector2.Lerp(start, end, Math.Min(aim,hit.Exit));
+                if (!room.Drops.TryGetValue(from, out var list)) { room.Drops[from] = list = []; }
+                list.Add((hit.Face, start, landing, platform));
+            }
+        }
+        room.DropsPrepared = true;
+
+        void Collect(Region region, Vector2 start, Vector2 end)
+        {
+            hits.Clear();
+            foreach (var face in region.RawFaces)
+            {
+                if (face.Mode is NavAction.Walk or NavAction.Swim &&
+                    face.Clip(start,end,out float enter,out float exit) && exit > enter)
+                { hits.Add((enter,exit,face)); }
+            }
+            hits.Sort(static (a,b) => a.Enter.CompareTo(b.Enter));
+        }
+    }
+
+    internal IEnumerable<Crossing> PlatformExits(Face face, AgentShape shape)
+    {
+        var room = face.Region;
+        if (!shape.Character || !shape.Walk) { yield break; }
+        PreparePlatformDrops(room);
+        if (!room.Drops.TryGetValue(face, out var drops)) { yield break; }
+        foreach (var (to, start, end, platform) in drops)
+        {
+            if (platform.Removed || platform.IsDisabled || to.Region.Obsolete || !to.Allows(shape)) { continue; }
+            var at = room.ToWorld(start);
+            var landing = to.Region.ToWorld(end);
+            if (QueryPolicy.BelowWater(room, at) ||
+                shape.Actor?.AnimController is HumanoidAnimController anim &&
+                ConvertUnits.ToSimUnits(start.Y - end.Y) > anim.ImpactTolerance / 2 ||
+                room.Blocked(at, landing, shape, to.Mode)) { continue; }
+            if (room != to.Region)
+            {
+                if (to.Region.Blocked(at, landing, shape, to.Mode)) { continue; }
+                // Hatches require their own interaction. Never bypass a closed
+                // or undersized passage by falling across the Hull boundary.
+                var seam = new Vector2(at.X, room.Key.Hull!.WorldRect.Y - room.Key.Hull.Rect.Height);
+                if (room.Key.Hull.ConnectedGaps.Any(g => g.linkedTo.Contains(to.Region.Key.Hull!) &&
+                    CoversSeam(g,new(seam,seam),shape) && (g.ConnectedDoor != null ||
+                    !Usable(g,0,shape) || !FitsOpening(g,seam,shape)))) { continue; }
+            }
+            yield return new(to, new(at,at), landing, Action:true, DropPlatform:platform);
+        }
+    }
+
+    private IEnumerable<Face> IncomingPlatforms(Region room, FaceIsland target, AgentShape shape)
+    {
+        var hull = room.Key.Hull!;
+        var above = AdjacentRooms(hull).Where(h => h.Rect.Y - h.Rect.Height == hull.Rect.Y);
+        foreach (var source in above.Select(h => Geometry(RegionKey.Room(h),shape)).Prepend(room))
+        {
+            PreparePlatformDrops(source);
+            foreach (var face in source.Drops.Keys)
+            {
+                if (face.Island != target && PlatformExits(face,shape).Any(c => c.To.Island == target))
+                { yield return face; }
+            }
+        }
+    }
+}

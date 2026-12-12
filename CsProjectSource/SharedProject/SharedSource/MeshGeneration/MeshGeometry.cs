@@ -26,8 +26,6 @@ internal sealed class Face
 {
     internal NavAction Mode;
     internal Crossing[]? StaticExits;
-    private Crossing[]? crouchExits;
-    internal ref Crossing[]? ExitsFor(AgentShape shape) => ref (shape.Crouches && Region.Key.Hull != null ? ref crouchExits : ref StaticExits);
     internal bool Allows(AgentShape shape) => Mode switch
     {
         NavAction.Swim => true,
