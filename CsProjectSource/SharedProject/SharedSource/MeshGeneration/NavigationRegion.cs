@@ -41,13 +41,20 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
     internal bool CanCrouch => Crouch.HeightFromFloor > 0 && Crouch.HalfHeight < Top && !Carried;
     internal Vector2 Low => Crouches ? new(-Crouch.HalfWidth,-Crouch.HalfHeight) : new(Left,Bottom);
     internal Vector2 High => Crouches ? new(Crouch.HalfWidth,Crouch.HalfHeight) : new(Right,Top);
+
+    // A flooded deck still uses its baked walking band. A long fish that turns
+    // into its swim direction presents its broad side along that band, just
+    // as it does on land. Keep the full length in the horizontal sweep.
+    internal bool SwimsAlongDeck => GroundedHalfSize.X > GroundedHalfSize.Y &&
+        Actor?.AnimController is FishAnimController { InWater: true, CurrentSwimParams.RotateTowardsMovement: true };
+
     internal bool UsesGroundedOpening(Gap gap)
     {
         if (!Walk || WalkOffset == 0 || !gap.IsHorizontal || !gap.IsRoomToRoom || gap.ConnectedWall != null)
         { return false; }
         foreach (var link in gap.linkedTo)
         {
-            if (link is Hull { WaterVolume: > 0 } hull && hull.WorldSurface >= gap.WorldPosition.Y) { return false; }
+            if (link is Hull { WaterVolume: > 0 } hull && hull.WorldSurface >= gap.WorldPosition.Y) { return SwimsAlongDeck; }
         }
         return true;
     }

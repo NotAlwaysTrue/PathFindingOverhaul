@@ -37,7 +37,9 @@ internal sealed partial class Region
             return shape with { Left = -radius, Bottom = -radius, Right = radius, Top = radius };
         }
         if (Key.Hull == null) { return shape; }
-        if (mode == NavAction.Swim || QueryPolicy.BelowWater(this,a) || QueryPolicy.BelowWater(this,b))
+        if (mode == NavAction.Swim ||
+            (QueryPolicy.BelowWater(this,a) || QueryPolicy.BelowWater(this,b)) &&
+            !(mode == NavAction.Walk && shape.SwimsAlongDeck))
         { return shape with { Crouches = false }; }
         grounded = shape.WalkOffset == WalkOffset && mode is null or NavAction.Walk or NavAction.Crouch;
         var half = shape.Crouches ? new Point(shape.Crouch.HalfWidth,shape.Crouch.HalfHeight) : shape.GroundedHalfSize;

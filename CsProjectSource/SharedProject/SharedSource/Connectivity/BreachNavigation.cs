@@ -26,9 +26,48 @@ internal sealed partial class NavigationWorld
 
     private readonly HashSet<Structure> breachedWalls = new();
     private readonly Dictionary<AgentShape,BreachIndex> breachIndexes = new();
-#if CLIENT
     internal long BreachRevision { get; private set; }
-#endif
+
+    // The baked walking band survives the loss of an inclined floor. At its
+    // high end a remaining section and the next deck can form a wedge.
+    internal bool CrossesBrokenLip(SteeringPath path, AgentShape shape)
+    {
+        if (breachedWalls.Count == 0 || !shape.Walk || shape.StandingOffset <= 0 ||
+            shape.Actor is not { AIController: HumanAIController, AnimController.InWater: false,
+                Submarine: Submarine sub } actor) { return false; }
+
+        foreach (var wall in breachedWalls)
+        {
+            if (wall.Removed || wall.Submarine != sub || wall.SectionCount < 2 || !wall.IsHorizontal) { continue; }
+            var first = wall.SectionPosition(0, world: true);
+            var last = wall.SectionPosition(wall.SectionCount - 1, world: true);
+            int high = first.Y > last.Y ? 0 : wall.SectionCount - 1;
+            int lower = high == 0 ? 1 : high - 1;
+            if (!wall.SectionBodyDisabled(high) || wall.SectionBodyDisabled(lower) ||
+                wall.Sections[high].gap is not { Removed: false, IsRoomToRoom: true } gap) { continue; }
+            var tip = high == 0 ? first : last;
+            var rise = tip - wall.SectionPosition(lower, world: true);
+            if (rise.Y <= 0 || rise.Y < shape.High.X || Math.Abs(rise.X) < rise.Y) { continue; }
+
+            var from = actor.WorldPosition;
+            for (int i = path.CurrentIndex; i < path.Nodes.Count; i++)
+            {
+                var node = path.Nodes[i];
+                var to = node.WorldPosition;
+                if (node.CurrentHull is Hull room && room.Submarine == sub && gap.linkedTo.Contains(room) &&
+                    node.Ladders == null && node.Stairs == null && !node.IsInWater &&
+                    (tip.X - from.X) * rise.X > 0 && (to.X - tip.X) * rise.X >= 0)
+                {
+                    float y = MathHelper.Lerp(from.Y, to.Y, (tip.X - from.X) / (to.X - from.X));
+                    if (Math.Abs(y - shape.WalkOffset - tip.Y) < shape.High.Y &&
+                        !ExteriorObstacles.BreachClear(sub, tip, tip - Vector2.UnitY * shape.High.Y, shape))
+                    { return true; }
+                }
+                from = to;
+            }
+        }
+        return false;
+    }
 
     private static bool HasBreach(Structure wall) => !wall.Removed && wall.Sections != null &&
         wall.Sections.Any(section => section.gap is { Removed: false, Open: > 0.05f } && section.damage >= wall.MaxHealth);
@@ -39,9 +78,7 @@ internal sealed partial class NavigationWorld
         if (HasBreach(wall)) { breachedWalls.Add(wall); }
         else { breachedWalls.Remove(wall); }
         // A damaged or repaired adjacent wall can also change clearance at an existing opening.
-#if CLIENT
         BreachRevision++;
-#endif
         breachIndexes.Clear();
         InvalidateOutsideGaps();
     }

@@ -158,13 +158,31 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         g.ConnectedDoor?.Impassable, g.ConnectedDoor?.IsBroken, g.linkedTo.Count, g.ConnectedDoor == null && g.Open <= 0.05f);
     private bool Current(Region r) => !r.Obsolete && r.Key.Hull?.Removed != true && r.Key.Surface?.Active != false &&
         ReferenceEquals(r, NavigationWorld.Instance.Geometry(r.Key, shape));
+    private long checkedBreaches = -1;
+    internal bool BrokenFooting(SteeringPath path)
+    {
+        var world = NavigationWorld.Instance;
+        if (checkedBreaches == world.BreachRevision) { return false; }
+        if (world.CrossesBrokenLip(path, shape)) { return true; }
+        checkedBreaches = world.BreachRevision;
+        return false;
+    }
+
     internal bool Valid(SteeringPath path)
     {
         using var timing = new SimulationTime.Section();
+        if (BrokenFooting(path)) { return false; }
         if (dockingOrigin is { } origin && !NavigationWorld.Instance.IsDockingPassage(origin)) { return false; }
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
         if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor &&
             AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
+        // A broken floor can drop a walker below an otherwise valid, baked
+        // route. Replan from the actual room instead of steering at the ceiling.
+        if (shape.StandingOffset > 0 && shape.Actor is { AIController: HumanAIController, IsClimbing: false,
+                CurrentHull: Hull landed, AnimController: { InWater: false, Stairs: null } } walker &&
+            path.CurrentNode is { CurrentHull: Hull intended } next && intended != landed &&
+            next.Submarine == walker.Submarine && next.WorldPosition.Y - walker.WorldPosition.Y > shape.StandingOffset &&
+            !byKey.ContainsKey(RegionKey.Room(landed))) { return false; }
         if (shape.Vessel is Submarine sub)
         {
             var current = AgentShape.ForVessel(sub);
@@ -265,62 +283,16 @@ internal static class Navigator
             human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Gap leak } approach &&
             leak.ConnectedWall != null && Vector2.DistanceSquared(leak.WorldPosition, b) < 4)
         {
-            // A breach is centered in the wall. Its position can be outside every Hull.
-            // Approach it from a linked room without requiring a passage through the breach.
-            SteeringPath? repairPath = null, doorApproach = null;
-            float bestScore = float.PositiveInfinity;
-            bool needsTrigger = false;
-            var aimOffset = shape.Actor.AnimController.AimSourceWorldPos - shape.Actor.WorldPosition;
-            Vector2 workPosition = b - aimOffset;
-            foreach (Hull room in leak.linkedTo.OfType<Hull>().OrderByDescending(h => h == shape.Actor.CurrentHull))
+            path = SearchLeak(leak, approach.CloseEnough, a, b, shape, startHull, policy, visibility,
+                description, currentStairs, currentPath);
+            if (path.Unreachable && !shape.Actor.AnimController.InWater && shape.Crouching() is AgentShape low)
             {
-                var station = WeldingPosition.Select(leak, room, shape, aimOffset, approach.CloseEnough, policy, visibility);
-                if (!needsTrigger && station is { } spot &&
-                    policy.MinimumTravelCost(a, spot.Point) + spot.Penalty >= bestScore) { continue; }
-                SteeringPath SearchRoom(Vector2 target, float reach, WeldingPosition? welding = null) =>
-                    Search(a,target,shape,startHull,policy,visibility,description,currentStairs,currentPath,
-                        false,out _,room,reach,welding:welding);
-
-                var candidate = SearchRoom(station?.Point ?? workPosition,approach.CloseEnough,station);
-                if (station != null && candidate.Unreachable)
-                {
-                    station = null;
-                    candidate = SearchRoom(workPosition,approach.CloseEnough);
-                }
-                if (candidate.Unreachable && room.WaterVolume > 0)
-                {
-                    // A swimmer can turn. Try the full tool radius, then inset toward the room
-                    // so a projection beyond a corner still stays within reach.
-                    candidate = SearchRoom(b,approach.CloseEnough);
-                    if (candidate.Unreachable)
-                    {
-                        var inward = room.WorldPosition - b;
-                        float inset = Math.Min(inward.Length(),approach.CloseEnough * 0.6f);
-                        if (inset > 0)
-                        { candidate = SearchRoom(b + Vector2.Normalize(inward) * inset,approach.CloseEnough - inset); }
-                    }
-                    if (candidate.Unreachable && NavigationWorld.Instance.Frozen)
-                    {
-                        // A dry anchor below a ceiling leak still needs a valid final swim.
-                        var anchor = SearchRoom(b,float.PositiveInfinity);
-                        if (TryFinishSwim(anchor,room,b,approach.CloseEnough,Vector2.Distance(b,workPosition),policy,visibility))
-                        { candidate = anchor; }
-                    }
-                }
-                if (candidate.Unreachable) { continue; }
-                if (Routes.TryGetValue(candidate,out var route) && route.BlockedDoor != null)
-                {
-                    if (doorApproach == null || candidate.Cost < doorApproach.Cost) { doorApproach = candidate; }
-                    continue;
-                }
-                float score = candidate.Cost + (station?.Penalty ?? 2f);
-                bool trigger = leak.linkedTo.Count > 1 && WeldingPosition.NeedsHatchTrigger(candidate, a);
-                if (repairPath != null && (trigger == needsTrigger ? score >= bestScore : trigger)) { continue; }
-                needsTrigger = trigger;
-                bestScore = score;
-                repairPath = candidate;
+                var lowPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, low.Right - low.Left),
+                    outsidePenalty, startFilter, endFilter, nodeFilter, crouching: true);
+                var lowPath = SearchLeak(leak, approach.CloseEnough, a, b, low, startHull, lowPolicy, visibility,
+                    $"[Crouch] {description}", currentStairs, currentPath);
+                if (!lowPath.Unreachable) { path = lowPath; policy = lowPolicy; }
             }
-            path = repairPath ?? doorApproach ?? NoPath("No reachable welding position in a room adjoining the leak");
         }
         else
         {
@@ -360,14 +332,89 @@ internal static class Navigator
         }
         if (Routes.TryGetValue(path, out var record))
         {
-            record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager);
-            EnvironmentReview.Register(path,policy.Environment);
+            if (record.BrokenFooting(path)) { path = NoPath("Broken uphill footing without clearance to drop"); }
+            else
+            {
+                record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager);
+                EnvironmentReview.Register(path,policy.Environment);
+            }
         }
         Queries++;
         double elapsed = Stopwatch.GetElapsedTime(time).TotalMilliseconds;
         durations.Add(elapsed);
         NavigationMetrics.RecordQuery(meshReady, shape.Actor?.AIController is HumanAIController, elapsed);
         return path;
+    }
+
+    private static SteeringPath SearchLeak(Gap leak, float reach, Vector2 a, Vector2 b, AgentShape shape,
+        Hull? startHull, QueryPolicy policy, bool visibility, string description, Structure? currentStairs,
+        SteeringPath? currentPath)
+    {
+        // A breach is centered in the wall. Its position can be outside every Hull.
+        // Approach it from a linked room without requiring a passage through the breach.
+        SteeringPath? repairPath = null, doorApproach = null;
+        float bestScore = float.PositiveInfinity;
+        bool needsTrigger = false;
+        var actor = shape.Actor!;
+        var aimOffset = actor.AnimController.AimSourceWorldPos - actor.WorldPosition;
+        Vector2 workPosition = b - aimOffset;
+        // AIObjectiveFixLeak accepts directly linked subdivisions of the same room.
+        // Prefer the actual leak side and only extend to a verified tool position.
+        var sides = leak.linkedTo.OfType<Hull>();
+        var linked = sides.SelectMany(h => h.linkedTo.OfType<Hull>());
+        foreach (Hull room in sides.OrderByDescending(h => h == actor.CurrentHull).Union(linked))
+        {
+            bool adjacent = leak.linkedTo.Contains(room);
+            if (!adjacent && repairPath != null) { break; }
+            if (room.Submarine != leak.Submarine || room.Removed) { continue; }
+            var station = WeldingPosition.Select(leak, room, shape, aimOffset, reach, policy, visibility);
+            if (!adjacent && station == null) { continue; }
+            if (!needsTrigger && station is { } spot &&
+                policy.MinimumTravelCost(a, spot.Point) + spot.Penalty >= bestScore) { continue; }
+            SteeringPath SearchRoom(Vector2 target, float radius, WeldingPosition? welding = null) =>
+                Search(a,target,shape,startHull,policy,visibility,description,currentStairs,currentPath,
+                    false,out _,room,radius,welding:welding);
+
+            var candidate = SearchRoom(station?.Point ?? workPosition,reach,station);
+            if (adjacent && station != null && candidate.Unreachable)
+            {
+                station = null;
+                candidate = SearchRoom(workPosition,reach);
+            }
+            if (adjacent && candidate.Unreachable && room.WaterVolume > 0)
+            {
+                // A swimmer can turn. Try the full tool radius, then inset toward the room
+                // so a projection beyond a corner still stays within reach.
+                candidate = SearchRoom(b,reach);
+                if (candidate.Unreachable)
+                {
+                    var inward = room.WorldPosition - b;
+                    float inset = Math.Min(inward.Length(),reach * 0.6f);
+                    if (inset > 0)
+                    { candidate = SearchRoom(b + Vector2.Normalize(inward) * inset,reach - inset); }
+                }
+                if (candidate.Unreachable && NavigationWorld.Instance.Frozen)
+                {
+                    // A dry anchor below a ceiling leak still needs a valid final swim.
+                    var anchor = SearchRoom(b,float.PositiveInfinity);
+                    if (TryFinishSwim(anchor,room,b,reach,Vector2.Distance(b,workPosition),policy,visibility))
+                    { candidate = anchor; }
+                }
+            }
+            if (candidate.Unreachable) { continue; }
+            if (Routes.TryGetValue(candidate,out var route) && route.BlockedDoor != null)
+            {
+                if (doorApproach == null || candidate.Cost < doorApproach.Cost) { doorApproach = candidate; }
+                continue;
+            }
+            float score = candidate.Cost + (station?.Penalty ?? 2f);
+            bool trigger = leak.linkedTo.Count > 1 && WeldingPosition.NeedsHatchTrigger(candidate, a);
+            if (repairPath != null && (trigger == needsTrigger ? score >= bestScore : trigger)) { continue; }
+            needsTrigger = trigger;
+            bestScore = score;
+            repairPath = candidate;
+        }
+        return repairPath ?? doorApproach ?? NoPath("No reachable welding position in a room adjoining the leak");
     }
 
     private static bool TryFinishSwim(SteeringPath path, Hull room, Vector2 leak, float reach,
@@ -445,7 +492,38 @@ internal static class Navigator
                 if (entity is Hull own && !own.Removed && Submarine.RectContains(own.WorldRect,p)) { h=own; break; }
             }
         }
-        if (h != null) { return Project(RegionKey.Room(h)); }
+        if (h != null)
+        {
+            var here = Project(RegionKey.Room(h));
+            if (here.Face != null || !first || !shape.Crouches || shape.Actor is not
+                { AIController: HumanAIController, AnimController.InWater: false } actor ||
+                actor.CurrentHull != h || Vector2.DistanceSquared(actor.WorldPosition, p) > 4)
+            { return here; }
+
+            // A fall can leave the collider straddling an open seam in a
+            // multi-hull room, on a side too narrow to contain a walk face.
+            float width = shape.Right - shape.Left;
+            foreach (var gap in h.ConnectedGaps)
+            {
+                if (!gap.IsHorizontal || !gap.IsRoomToRoom || gap.ConnectedWall != null || gap.ConnectedDoor != null ||
+                    Math.Abs(gap.WorldPosition.X - p.X) > width / 2 + gap.Rect.Width / 2 ||
+                    Math.Abs(gap.WorldPosition.Y - p.Y) > gap.Rect.Height / 2 + width / 2 ||
+                    !NavigationWorld.Usable(gap, policy.GapWidth, shape)) { continue; }
+                foreach (var side in gap.linkedTo)
+                {
+                    if (side is not Hull other || other == h || !h.linkedTo.Contains(other) ||
+                        other.Submarine != h.Submarine || other.Removed) { continue; }
+                    // Inset away from the overhang rather than projecting onto its edge.
+                    float direction = Math.Sign(other.WorldPosition.X - gap.WorldPosition.X);
+                    var inset = new Vector2(gap.WorldPosition.X + direction * 2 * width, p.Y);
+                    var entry = Project(RegionKey.Room(other), inset);
+                    if (entry.Face is { Mode: NavAction.Walk } face &&
+                        Vector2.DistanceSquared(p, entry.Point) <= 9 * width * width &&
+                        Visible(p, entry.Point, face.Region)) { return entry; }
+                }
+            }
+            return here;
+        }
         RegionKey? tried = null;
         if (preferred != null)
         {
@@ -461,7 +539,7 @@ internal static class Navigator
         var bestWater = Project(water);
         return preferred != null && water.IsShell && bestWater.Face == null ? Project(RegionKey.Ocean(p)) : bestWater;
 
-        (Face? Face,Vector2 Point) Project(RegionKey key)
+        (Face? Face,Vector2 Point) Project(RegionKey key, Vector2? inset = null)
         {
             var region = world.Geometry(key, shape);
             if (h == null && ExteriorObstacles.SegmentBlocked(key,p,p,shape)) { return (null,default); }
@@ -491,9 +569,9 @@ internal static class Navigator
                 departure = occupied.Island;
             }
             range = Math.Min(range, reach);
-            var best = region.ProjectFor(shape,p,range,Allowed,stairs != null || current != null ? Preference : null);
+            var best = region.ProjectFor(shape,inset ?? p,range,Allowed,stairs != null || current != null ? Preference : null);
             if (departure != null || !requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
-            return region.ProjectFor(shape,p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
+            return region.ProjectFor(shape,inset ?? p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
                 stairs != null || current != null ? Preference : null);
         }
     }
@@ -1228,9 +1306,41 @@ internal static class Navigator
         }
     }
 
+    // A shallow water layer can split a continuous ladder inside a hatch. Native
+    // steering must see the hatch as NextNode before the closed lid stops the bot.
+    private static void TrimHatchApproach(List<WayPoint> nodes, Door hatch,
+        Dictionary<WayPoint, Structure>? drops, Dictionary<WayPoint, Portal>? swimPassages)
+    {
+        var gate = nodes[^1];
+        if (gate.Ladders is not Ladder ladder || gate.CurrentHull is not Hull hull ||
+            gate.Submarine != hatch.Item.Submarine) { return; }
+
+        int first = nodes.Count - 1;
+        while (first > 1)
+        {
+            var point = nodes[first - 1];
+            var approach = nodes[first - 2];
+            if (point.Ladders != ladder || approach.Ladders != ladder ||
+                point.CurrentHull != hull || approach.CurrentHull != hull ||
+                point.ConnectedGap != null || point.Stairs != null ||
+                drops?.ContainsKey(point) == true || swimPassages?.ContainsKey(point) == true ||
+                !Submarine.RectContains(hatch.Item.Rect,point.Position,inclusive: true)) { break; }
+            first--;
+        }
+        if (first == nodes.Count - 1) { return; }
+
+        var before = nodes[first - 1];
+        before.linkedTo.Remove(nodes[first]);
+        gate.linkedTo.Remove(nodes[^2]);
+        Link(before,gate);
+        nodes.RemoveRange(first,nodes.Count - 1 - first);
+    }
+
     private static void AddLanding(SteeringPath path, in Crossing crossing, ref Dictionary<WayPoint, Structure>? drops,
         ref Dictionary<WayPoint,Portal>? swimPassages)
     {
+        if (crossing.Gap?.ConnectedDoor is { IsHorizontal: true } hatch)
+        { TrimHatchApproach(path.Nodes,hatch,drops,swimPassages); }
         var room = crossing.To.Region;
         Add(path, room, crossing.Landing);
         if (crossing.RequiresWater)

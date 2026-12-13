@@ -55,6 +55,16 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
             // At a corner, the closest projection to the ideal can fall
             // outside tool range even when part of the same face is usable.
             (face, point) = region.ProjectFor(shape, origin, reach, Allowed);
+            // A projection onto the shared edge of two hulls fails the strict
+            // room containment test. Try just inside, still measuring tool
+            // range and visibility from the original aim position.
+            const int inset = 4;
+            if (face == null && room.WorldRect is { } rect && rect.Width > 2 * inset && rect.Height > 2 * inset)
+            {
+                var inside = Vector2.Clamp(origin, new(rect.X + inset, rect.Y - rect.Height + inset),
+                    new(rect.Right - inset, rect.Y - inset));
+                if (inside != origin) { (face, point) = region.ProjectFor(shape, inside, reach, Allowed); }
+            }
             if (face == null) { return null; }
             Penalty(face, point);
         }
