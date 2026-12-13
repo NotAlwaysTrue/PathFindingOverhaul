@@ -96,8 +96,13 @@ internal sealed partial class NavigationWorld
     {
         observedWorld = GameMain.World;
         observedWorld.BodyRemoved += OnBodyRemoved;
-        var wallBodies = loaded.ExtraWalls.Select(w => w.Body).Where(b => b != null).ToHashSet();
-        var iceBodies = loaded.ExtraWalls.OfType<DestructibleLevelWall>().Where(w => !w.Destroyed).Select(w => w.Body).ToHashSet();
+        HashSet<Body> wallBodies = [], iceBodies = [];
+        foreach (var wall in loaded.ExtraWalls)
+        {
+            if (wall.Body is not { } body) { continue; }
+            wallBodies.Add(body);
+            if (wall is DestructibleLevelWall { Destroyed: false }) { iceBodies.Add(body); }
+        }
         foreach (var body in observedWorld.BodyList)
         {
             if (body.BodyType == BodyType.Static && !iceBodies.Contains(body) || !(wallBodies.Contains(body) || body.UserData is LevelObject) ||
@@ -132,6 +137,7 @@ internal sealed partial class NavigationWorld
     internal void RemoveSubmarine(Submarine sub)
     {
         RemoveOwnedMeshes(sub);
+        hiddenInteriorDoors.RemoveAll(entry => entry.Door.Item.Submarine == sub);
         breachedWalls.RemoveWhere(w => w.Submarine == sub);
         breachIndexes.Clear();
         foreach (var hull in dockingPassages.Keys.Where(h => h.Submarine == sub).ToArray()) { RemoveDockingPassage(hull); }
@@ -170,5 +176,11 @@ internal sealed partial class NavigationWorld
             foreach (var map in bakedReach.Values)
                 foreach (var island in region.Islands) { map.Known.Remove(island); }
         }
+#if CLIENT
+        foreach (var map in bakedReach.Values)
+        {
+            map.Seeds.RemoveAll(static seed => seed.Face.Region.Obsolete);
+        }
+#endif
     }
 }

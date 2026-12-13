@@ -113,16 +113,18 @@ internal static class RouteInvalidation
         bool checkVisibility, float outsideNodePenalty)
     {
         var previous = __instance.CurrentPath;
-        RouteRecord? route = null;
-        if (previous != null && Navigator.Routes.TryGetValue(previous, out route) && !route.Valid(previous))
+        if (previous != null && Navigator.Routes.TryGetValue(previous,out var route))
         {
-            Discard(__instance);
-            previous = null;
-        }
-        else if (previous != null && route != null && route.BlockedDoor == null)
-        {
-            EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
-                checkVisibility,outsideNodePenalty);
+            if (!route.Valid(previous))
+            {
+                Discard(__instance);
+                previous = null;
+            }
+            else if (route.BlockedDoor == null)
+            {
+                EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
+                    checkVisibility,outsideNodePenalty,route.Shape.Crouches);
+            }
         }
         if (!FrameBudget.Available && __instance.findPathTimer <= 0)
         {
@@ -183,34 +185,91 @@ internal static class CrouchRouteSteering
 [HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
 internal static class LadderExitSteering
 {
+    private readonly record struct Landing(int NextIndex, float Floor, float Rise);
+
+    // A path refresh can put several ladder nodes at the same height. Native
+    // steering can also advance to the first walking node before letting go.
+    private static bool TryExit(Character actor, SteeringPath path, out Landing landing)
+    {
+        landing = default;
+        if (path.Unreachable || path.CurrentNode is not { CurrentHull: Hull hull, IsInWater: false } current ||
+            actor.Submarine != hull.Submarine || !actor.CanClimb ||
+            (current.Ladders ?? path.PrevNode?.Ladders) is not Ladder ladder ||
+            actor.SelectedSecondaryItem != ladder.Item || ladder.Item.Submarine != actor.Submarine ||
+            !Navigator.Routes.TryGetValue(path,out var route)) { return false; }
+
+        int exitIndex = current.Ladders == null ? path.CurrentIndex - 1 : path.CurrentIndex;
+        if (current.Ladders != null)
+        {
+            // Only group nodes in one landing band. Never skip a hatch or a ladder transfer.
+            while (exitIndex + 1 < path.Nodes.Count && path.Nodes[exitIndex + 1].Ladders == ladder)
+            {
+                var node = path.Nodes[exitIndex + 1];
+                if (current.ConnectedGap != null || node.CurrentHull != hull || node.ConnectedGap != null || node.IsInWater ||
+                    Math.Abs(node.Position.Y - current.Position.Y) > 2 * Region.WalkBandHalfHeight + 1) { return false; }
+                exitIndex++;
+            }
+        }
+        var exit = path.Nodes[exitIndex];
+        var next = exitIndex + 1 < path.Nodes.Count ? path.Nodes[exitIndex + 1] : null;
+        if (next != null && (next.Ladders != null || next.IsInWater || next.Submarine != actor.Submarine)) { return false; }
+
+        // A hatch node is on the opening plane, not at standing height. Leave
+        // interaction to native steering until the hatch is fully traversable.
+        float exitY = exit.Position.Y;
+        if (exit.ConnectedGap is Gap gap)
+        {
+            if (gap.IsHorizontal || gap.Open < 1 || gap.ConnectedDoor is { IsFullyOpen: false, IsBroken: false } ||
+                exit.Submarine != actor.Submarine || next?.CurrentHull is not Hull upperHull || next.Position.Y <= exitY)
+            { return false; }
+            hull = upperHull;
+            exitY = next.Position.Y;
+        }
+        else if (exit.CurrentHull != hull || next != null && next.CurrentHull != hull) { return false; }
+
+        var region = NavigationWorld.Instance.Geometry(RegionKey.Room(hull),route.Shape);
+        var bottom = ConvertUnits.ToDisplayUnits(actor.AnimController.GetColliderBottom());
+        if (region.LadderLanding(bottom.X,exitY) is not float floor || next?.Position.Y < floor) { return false; }
+        float rise = floor - bottom.Y;
+        landing = new(exitIndex + 1,floor,rise);
+        return rise <= 0 || !region.Blocked(actor.WorldPosition,actor.WorldPosition + Vector2.UnitY * rise,
+            route.Shape with { Crouches = false });
+    }
+
+    // At the last node GoTo can complete and release the ladder before steering runs.
+    [HarmonyPatch(typeof(AIObjectiveGoTo), nameof(AIObjectiveGoTo.IsCloseEnough), MethodType.Getter)]
+    [HarmonyPostfix]
+    static void CheckArrival(AIObjectiveGoTo __instance, ref bool __result)
+    {
+        if (__result && __instance.character is { IsClimbing: true, AnimController: HumanoidAnimController,
+                AIController: HumanAIController { SteeringManager: IndoorsSteeringManager { CurrentPath: { } path } } } actor &&
+            TryExit(actor,path,out _)) { __result = false; }
+    }
+
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
-        if (__instance.character is not { IsClimbing: true, CanClimb: true, AnimController: HumanoidAnimController anim } actor ||
-            __instance.CurrentPath is not { Unreachable: false, PrevNode: WayPoint previous,
-                CurrentNode: { Ladders: Ladder ladder, CurrentHull: Hull hull, ConnectedGap: null } current,
-                NextNode: { Ladders: null, IsInWater: false } next } path ||
-            previous.Ladders != ladder || previous.Position.Y >= current.Position.Y || next.CurrentHull != hull ||
-            actor.SelectedSecondaryItem != ladder.Item || actor.Submarine != hull.Submarine ||
-            !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
+        if (__instance.character is not { IsClimbing: true, AnimController: HumanoidAnimController anim } actor ||
+            __instance.CurrentPath is not { } path || !TryExit(actor,path,out var landing)) { return true; }
 
-        // A low walking node can be within the native release radius while the
-        // character's feet are still below the platform and FloorY is the deck below.
-        var region = NavigationWorld.Instance.Geometry(RegionKey.Room(hull),route.Shape);
-        if (region.LadderLanding(ladder,current.Position.Y) is not float floor || next.Position.Y < floor)
-        { return true; }
-        float rise = floor - ConvertUnits.ToDisplayUnits(anim.GetColliderBottom().Y);
-        if (rise > 0)
+        __result = landing.Rise < 0 ? -Vector2.UnitY : Vector2.UnitY;
+        if (landing.Rise < -Region.WalkBandHalfHeight ||
+            landing.Rise > 0 && actor.Position.Y < actor.SelectedSecondaryItem.Rect.Y) { return false; }
+
+        // At a short ladder's top the climbing animation stops applying upward
+        // force. Only use the game's step tolerance if it actually finds support.
+        anim.IgnorePlatforms = false;
+        anim.ForceRefreshFloorY();
+        anim.RefreshFloorY(0,ignoreStairs: true);
+        if (!anim.OnGround || anim.floorFixture == null ||
+            Math.Abs(ConvertUnits.ToDisplayUnits(anim.standOnFloorY) - landing.Floor) > Region.WalkBandHalfHeight)
         {
-            var landing = actor.WorldPosition + Vector2.UnitY * rise;
-            if (landing.Y > ladder.Item.WorldRect.Y ||
-                region.Blocked(actor.WorldPosition,landing,route.Shape with { Crouches = false }))
-            { return true; }
-            __result = Vector2.UnitY;
+            anim.IgnorePlatforms = true;
             return false;
         }
         actor.StopClimbing();
-        path.SkipToNextNode();
-        __result = ConvertUnits.ToSimUnits(new Vector2(next.WorldPosition.X - actor.WorldPosition.X,0));
+        path.SkipToNode(landing.NextIndex);
+        __result = path.CurrentNode is WayPoint next
+            ? ConvertUnits.ToSimUnits(new Vector2(next.WorldPosition.X - actor.WorldPosition.X,0)) : Vector2.Zero;
         return false;
     }
 }
@@ -247,10 +306,13 @@ internal static class DropSteering
         if ((uint)index >= (uint)route.Steps.Length || route.Steps[index] is not { DropSurface: Structure surface } step ||
             !OnDropSurface(anim,surface)) { return false; }
         diff = step.Target.WorldPosition - actor.WorldPosition;
-        // Route waypoints are rounded to display units.
-        return diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 &&
-            (!surface.IsPlatform || Math.Abs(diff.X) <= ExitReach(route));
+        return WithinDropRange(route,anim,surface,diff);
     }
+
+    // Route waypoints are rounded to display units.
+    private static bool WithinDropRange(RouteRecord route, HumanoidAnimController anim, Structure surface, Vector2 diff) =>
+        diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 &&
+        (!surface.IsPlatform || Math.Abs(diff.X) <= ExitReach(route));
 
     private static bool OnDropSurface(HumanoidAnimController anim, Structure surface) => !surface.Removed &&
         (surface.IsPlatform ? !surface.IsDisabled && anim.floorFixture?.Body.UserData == surface : anim.Stairs == surface);
@@ -269,7 +331,7 @@ internal static class DropSteering
         if (route.ActivePlatformDrop != target && !(anim.IgnorePlatforms && anim.floorFixture == null))
         { return false; }
         diff = target.WorldPosition - actor.WorldPosition;
-        return diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 && Math.Abs(diff.X) <= ExitReach(route) &&
+        return WithinDropRange(route,anim,platform,diff) &&
             actor.Position.Y >= platform.Rect.Y &&
             (anim.floorFixture?.Body.UserData is not Structure { IsPlatform: true } floor || floor == platform);
     }
@@ -308,7 +370,8 @@ internal static class DropSteering
         }
         if (step.DropSurface is not { IsPlatform: true } platform) { return; }
         if (ContinuingDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
-        else if (OnDropSurface(anim,platform)) { anim.IgnorePlatforms = CanDrop(route,path.CurrentIndex,actor,anim,out _); }
+        else if (OnDropSurface(anim,platform))
+        { anim.IgnorePlatforms = WithinDropRange(route,anim,platform,step.Target.WorldPosition - actor.WorldPosition); }
     }
 
     private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);

@@ -35,16 +35,9 @@ internal sealed class ExteriorObstacles
             var rect = wall.Rect;
             min = Vector2.Min(min,new(rect.Left,rect.Y-rect.Height));
             max = Vector2.Max(max,new(rect.Right,rect.Y));
-            if (!wall.HasBody || wall.Bodies == null) { continue; }
-            foreach (var body in wall.Bodies)
-            {
-                if (!body.Enabled) { continue; }
-                foreach (var f in body.FixtureList)
-                {
-                    if (!f.IsSensor && f.Shape is PolygonShape p)
-                    { Index(p.Vertices.Select(v => ConvertUnits.ToDisplayUnits(body.GetWorldPoint(v))).ToArray()); }
-                }
-            }
+            if (!wall.HasBody) { continue; }
+            foreach (var (body,polygon) in MeshMath.SolidPolygons(wall))
+            { Index(MeshMath.WorldVertices(body,polygon)); }
         }
     }
 
@@ -52,9 +45,12 @@ internal sealed class ExteriorObstacles
     private void Index(Vector2[] vertices)
     {
         if (vertices.Length < 3) { return; }
-        foreach (var p in vertices) { min = Vector2.Min(min,p); max = Vector2.Max(max,p); }
-        for (int x = Bucket(vertices.Min(p => p.X)); x <= Bucket(vertices.Max(p => p.X)); x++)
-            for (int y = Bucket(vertices.Min(p => p.Y)); y <= Bucket(vertices.Max(p => p.Y)); y++)
+        var lo = vertices[0]; var hi = lo;
+        foreach (var p in vertices) { lo = Vector2.Min(lo,p); hi = Vector2.Max(hi,p); }
+        min = Vector2.Min(min,lo); max = Vector2.Max(max,hi);
+        int left = Bucket(lo.X), right = Bucket(hi.X), bottom = Bucket(lo.Y), top = Bucket(hi.Y);
+        for (int x = left; x <= right; x++)
+            for (int y = bottom; y <= top; y++)
             {
                 if (!buckets.TryGetValue((x, y), out var list)) { buckets[(x, y)] = list = []; }
                 list.Add(vertices);
@@ -64,13 +60,15 @@ internal sealed class ExteriorObstacles
     internal static void Clear() { cache.Clear(); mobile = []; fixedScenes.Clear(); }
     internal static void PrepareMobile()
     {
-        foreach (var sub in Submarine.Loaded) { cache.TryAdd(sub,new(sub)); }
+        var moving = new List<ExteriorObstacles>();
         foreach (var sub in Submarine.Loaded)
         {
+            if (!cache.TryGetValue(sub,out var outline)) { cache[sub] = outline = new(sub); }
             if (sub.Info.Type != SubmarineType.Player && sub.PhysicsBody?.BodyType == BodyType.Static)
             { fixedScenes.Add(sub); }
+            else { moving.Add(outline); }
         }
-        mobile = Submarine.Loaded.Where(s => !fixedScenes.Contains(s)).Select(s => cache[s]).ToArray();
+        mobile = moving.ToArray();
     }
     internal static bool IsFixedScene(Submarine? sub) => sub != null && fixedScenes.Contains(sub);
 

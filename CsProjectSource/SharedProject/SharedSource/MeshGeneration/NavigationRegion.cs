@@ -148,13 +148,13 @@ internal sealed partial class Region
 #endif
     internal IReadOnlyList<(SelectiveColliderComponent Component, bool Enabled)> Switches => switches;
     internal readonly List<(Face Face, Portal Edge)> Boundary = new();
-    internal readonly List<Ladder> Ladders = new();
+    internal readonly List<Ladder> Ladders;
     internal readonly Dictionary<Gap,PassageAnchor> Passages = new();
     internal readonly Dictionary<Gap,NavigationWorld.PassageBand[]> Openings = new();
     internal bool PassagesPrepared;
     internal readonly List<(Structure Stair, Portal Segment)> StairRuns = new();
     [ThreadStatic] private static List<(float Start, float End)>? walkIntervals;
-    private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches = new();
+    private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches;
     internal bool SwitchesChanged => switches.Any(s => s.Component.Item.Removed || s.Component.ColliderEnabled != s.Enabled);
     internal bool Obsolete;
     private readonly Dictionary<(int, int, Level.Cave?), Level.Tunnel?> tunnels = new();
@@ -189,9 +189,11 @@ internal sealed partial class Region
     {
         Key = key;
         RequiresDockingAccess = key.RequiresDockingAccess;
+        Ladders = source?.Ladders ?? [];
+        switches = source?.switches ?? [];
         if (empty) { return; }
-        FixedRoom = key.Hull != null && ExteriorObstacles.IsFixedScene(key.Frame);
-        bakeOffset = FixedRoom ? key.Frame!.Position : Vector2.Zero;
+        FixedRoom = source?.FixedRoom ?? (key.Hull != null && ExteriorObstacles.IsFixedScene(key.Frame));
+        bakeOffset = source?.bakeOffset ?? (FixedRoom ? key.Frame!.Position : Vector2.Zero);
         var open = new Dictionary<(Point64, Point64), (Face, Portal)>();
         if (key.Hull is Hull h)
         {
@@ -205,12 +207,8 @@ internal sealed partial class Region
             }
             else
             {
-                FixedRoom = source.FixedRoom;
-                bakeOffset = source.bakeOffset;
                 roomGeometry = source.roomGeometry!;
                 obstacles = source.obstacles;
-                switches = source.switches;
-                Ladders = source.Ladders;
             }
             var layers = new Dictionary<NavTag, Paths64>();
             var free = Indoor(roomGeometry,layers,out var previewFree);
@@ -354,6 +352,9 @@ internal sealed partial class Region
     }
 
     internal const float WalkBandHalfHeight = 12;
+    private const float MaxHorizontalSeamGap = 48f;
+    private const float MaxWalkSlopeDegrees = 55f;
+    private static readonly float MinWalkNormalY = MathF.Cos(MathHelper.ToRadians(MaxWalkSlopeDegrees));
     internal readonly int WalkOffset;
     internal readonly bool HeightVariant;
     private readonly RoomGeometry? roomGeometry;
@@ -368,20 +369,22 @@ internal sealed partial class Region
     }
 
     // Platform spans track the walking band. Recover the actual surface at the
-    // ladder in submarine coordinates, the same frame as GetColliderBottom.
-    internal float? LadderLanding(Ladder ladder, float exitY)
+    // collider in submarine coordinates. Climbers hang to one side of the ladder.
+    internal float? LadderLanding(float colliderX, float exitY)
     {
         if (Platforms == null || Key.Hull == null) { return null; }
-        float x = ladder.Item.Position.X + bakeOffset.X;
-        float stand = WalkOffset;
+        float x = colliderX + bakeOffset.X;
+        float best = WalkBandHalfHeight + 1;
         float? floor = null;
         foreach (var (span, platform) in Platforms)
         {
             if (platform.Removed || platform.IsDisabled || x < span.A.X || x > span.B.X) { continue; }
             float t = (x - span.A.X) / (span.B.X - span.A.X);
-            float y = MathHelper.Lerp(span.A.Y,span.B.Y,t) - bakeOffset.Y - stand;
-            if (y > exitY + 1 || exitY - y > stand + WalkBandHalfHeight) { continue; }
-            if (!floor.HasValue || y > floor.Value) { floor = y; }
+            float standingY = MathHelper.Lerp(span.A.Y,span.B.Y,t) - bakeOffset.Y;
+            float distance = Math.Abs(standingY - exitY);
+            if (distance > best) { continue; }
+            best = distance;
+            floor = standingY - WalkOffset;
         }
         return floor;
     }
@@ -427,26 +430,20 @@ internal sealed partial class Region
 
     private static IEnumerable<Portal> StairTreads(Structure stair)
     {
-        if (stair.Bodies == null) { yield break; }
-        foreach (var body in stair.Bodies)
+        foreach (var (body,shape) in MeshMath.SolidPolygons(stair))
         {
-            if (!body.Enabled) { continue; }
-            foreach (var fixture in body.FixtureList)
+            // Take the upward-facing edge of the physical tread, independent of the sprite.
+            var polygon = MeshMath.Expand(MeshMath.WorldVertices(body,shape),Vector2.Zero,Vector2.Zero);
+            Portal top = default;
+            float longest = 0;
+            for (int i = 0; i < polygon.Count; i++)
             {
-                if (fixture.IsSensor || fixture.Shape is not PolygonShape p) { continue; }
-                // The top edge of the rotated collision rectangle faces upward.
-                // The sprite bounds can have a different slope, size and offset.
-                var polygon = MeshMath.Expand(p.Vertices.Select(v => ConvertUnits.ToDisplayUnits(body.GetWorldPoint(v))), Vector2.Zero, Vector2.Zero);
-                Portal top = default;
-                float longest = 0;
-                for (int i = 0; i < polygon.Count; i++)
-                {
-                    var a = MeshMath.Vec(polygon[i]); var b = MeshMath.Vec(polygon[(i+1)%polygon.Count]);
-                    if (a.X <= b.X || Vector2.DistanceSquared(a,b) <= longest) { continue; }
-                    top = new(b,a); longest = Vector2.DistanceSquared(a,b);
-                }
-                if (longest > 0) { yield return top; }
+                var a = MeshMath.Vec(polygon[i]); var b = MeshMath.Vec(polygon[(i+1)%polygon.Count]);
+                float lengthSquared = Vector2.DistanceSquared(a,b);
+                if (a.X <= b.X || lengthSquared <= longest) { continue; }
+                top = new(b,a); longest = lengthSquared;
             }
+            if (longest > 0) { yield return top; }
         }
     }
 
@@ -484,35 +481,27 @@ internal sealed partial class Region
         }
         foreach (var wall in Structure.WallList)
         {
-            if (wall.Submarine != h.Submarine || !Near(r, wall.Rect, margin)) { continue; }
-            if (wall.StairDirection != Direction.None)
+            if (wall.Submarine != h.Submarine || !wall.HasBody || wall.StairDirection != Direction.None ||
+                !Near(r,wall.Rect,margin)) { continue; }
+            foreach (var (body,poly) in MeshMath.SolidPolygons(wall))
             {
-                continue;
-            }
-            if (!wall.HasBody || wall.Bodies == null) { continue; }
-            foreach (var body in wall.Bodies)
-            {
-                if (!body.Enabled) { continue; }
-                foreach (var fixture in body.FixtureList)
+                var vertices = MeshMath.WorldVertices(body,poly);
+                for (int i = 0; i < vertices.Length; i++)
                 {
-                    if (fixture.IsSensor || fixture.Shape is not PolygonShape poly) { continue; }
-                    var vertices = poly.Vertices.Select(v => ConvertUnits.ToDisplayUnits(body.GetWorldPoint(v))).ToArray();
-                    var contour = MeshMath.Expand(vertices, Vector2.Zero, Vector2.Zero);
-                    for (int i = 0; i < contour.Count; i++)
-                    {
-                        Vector2 a = MeshMath.Vec(contour[i]), b = MeshMath.Vec(contour[(i + 1) % contour.Count]);
-                        if (a.X > b.X && Math.Abs(a.Y - b.Y) <= a.X - b.X)
-                        {
-                            floors.Add(new(b,a));
-                            room.Supports.Add((new(b,a),null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
-                        }
-                    }
-                    if (!wall.IsPlatform) { AddSolid(contour); }
+                    // Test the physical slope before snapping endpoints to the mesh grid.
+                    // Allow for float error when rotating a normal exactly at the limit.
+                    if (body.GetWorldVector(poly.Normals[i]).Y < MinWalkNormalY - 1e-6f) { continue; }
+                    var a = MeshMath.Vec(MeshMath.Pt(vertices[i]));
+                    var b = MeshMath.Vec(MeshMath.Pt(vertices[(i + 1) % vertices.Length]));
+                    if (a.X <= b.X) { continue; }
+                    floors.Add(new(b,a));
+                    room.Supports.Add((new(b,a),null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
                 }
+                if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero)); }
             }
         }
         // A ladder can end over a steep hull bevel, just short of the flat
-        // deck. Allow the same short step as a deck seam at the foot only.
+        // deck. Allow a short step at the foot only.
         // The normal solid clipping and swept clearance still apply.
         foreach (var ladder in Ladders)
         {
@@ -537,7 +526,7 @@ internal sealed partial class Region
             {
                 if (rightFloor.B.X <= leftFloor.B.X || rightFloor.A.X <= leftFloor.A.X) { continue; }
                 float gap = rightFloor.A.X - leftFloor.B.X;
-                if (gap is < -32 or > 32) { continue; }
+                if (gap is < -32 or > MaxHorizontalSeamGap) { continue; }
                 var from = leftFloor.B;
                 var to = rightFloor.A;
                 if (Math.Abs(to.Y-from.Y) > 32 || gap <= 0 && Math.Abs(to.Y-from.Y) < 1) { continue; }
@@ -624,7 +613,7 @@ internal sealed partial class Region
         }
         return room;
 
-        bool SupportsDoorway(Gap gap) => RequiresDockingAccess
+        bool SupportsDoorway(Gap gap) => RequiresDockingAccess || NavigationWorld.HiddenInteriorDoor(gap)
             ? NavigationWorld.DockingOpening(gap,0,default) : NavigationWorld.Usable(gap,0);
     }
 
@@ -711,7 +700,7 @@ internal sealed partial class Region
                 if (cell.Body is not { Enabled:true, BodyType:BodyType.Static } || cell.IsDestructible ||
                     NavigationWorld.Instance.IsMovingSurface(cell.Body) || cell.BodyVertices is not { Count: >= 3 }) { continue; }
                 if (!cell.IsPointInsideAABB(center, margin)) { continue; }
-                var contour = cell.Body.BodyType == BodyType.Static && cell.Translation == Vector2.Zero
+                var contour = cell.Translation == Vector2.Zero
                     ? staticContours.GetOrCreateValue(cell).For(cell,agent)
                     : MeshMath.Expand(cell.BodyVertices.Select(v => v + cell.Translation), agent.Low, agent.High);
                 blocked.Add(contour);

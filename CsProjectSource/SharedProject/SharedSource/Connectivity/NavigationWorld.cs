@@ -72,6 +72,7 @@ internal sealed partial class NavigationWorld
         editorTestSub = null;
         SeaBounds = null;
         bakedPassages.Clear();
+        hiddenInteriorDoors.Clear();
         bakedReach.Clear();
         bakedHelms.Clear();
         shellIndexes.Clear();
@@ -188,7 +189,7 @@ internal sealed partial class NavigationWorld
             {
                 foreach (var island in mesh.Islands)
                 {
-                    island.Reachable = ReachedFromStart(island, shape, reach);
+                    island.Reachable = ReachedFromStart(island, reach);
                 }
                 mesh.ReachabilityVersion = reach.Revision;
             }
@@ -205,17 +206,19 @@ internal sealed partial class NavigationWorld
         if (frozen && face.Region.RequiresDockingAccess && !origins.Known.GetValueOrDefault(face.Island) &&
             ReconnectedVesselRooms(shape)?.Contains(face.Island) == true) { return true; }
         return frozen && origins.Complete && face.Region.Key.IsShell ? ShellReachable(face.Island,shape,origins) :
-            ReachedFromStart(face.Island,frozen ? Profile(shape) : shape,origins);
+            ReachedFromStart(face.Island,origins);
     }
 
-    internal readonly struct DockAccess(IReadOnlyDictionary<FaceIsland, bool>? known, IReadOnlySet<FaceIsland>? reconnected)
+    internal readonly struct DockAccess(ReachMap? origins, IReadOnlySet<FaceIsland>? reconnected)
     {
-        internal bool Allows(Face face) => !face.Region.RequiresDockingAccess || known == null ||
-            known.GetValueOrDefault(face.Island) || reconnected?.Contains(face.Island) == true;
+        // Projection checks access before Reachable. A lazy profile may only
+        // know its seeds here, so prove missing islands on first use.
+        internal bool Allows(Face face) => !face.Region.RequiresDockingAccess || origins == null ||
+            reconnected?.Contains(face.Island) == true || Instance.ReachedFromStart(face.Island,origins);
     }
 
     internal DockAccess DockingAccess(AgentShape shape) => frozen && shape.Character
-        ? new(Reachability(shape).Known, ReconnectedVesselRooms(shape)) : default;
+        ? new(Reachability(shape), ReconnectedVesselRooms(shape)) : default;
 
     internal IEnumerable<Face> AvailableFaces(Region region,AgentShape shape)
     {
@@ -271,6 +274,15 @@ internal sealed partial class NavigationWorld
         }
     }
 
+    private void AddRegion((RegionKey Key, AgentShape Shape) id, Entry entry)
+    {
+        regions.Add(id, entry);
+        object? owner = (object?)id.Key.Frame ?? id.Key.Surface;
+        if (owner == null) { return; }
+        if (!ownedMeshes.TryGetValue(owner,out var keys)) { ownedMeshes[owner] = keys = []; }
+        keys.Add(id);
+    }
+
     internal Region Geometry(RegionKey key, AgentShape shape)
     {
         shape = key.Hull == null ? MeshShape(shape) : RoomLayer(shape);
@@ -282,7 +294,7 @@ internal sealed partial class NavigationWorld
             if (key.Hull == null || !regions.TryGetValue((key,RoomLayer(default)),out var basis) ||
                 basis.Mesh.Obsolete) { return EmptyRegion; }
             var layer = new Region(key,shape,source:basis.Mesh);
-            regions.Add((key,shape),new(layer,basis.Stamp));
+            AddRegion((key,shape),new(layer,basis.Stamp));
             // Publish before resolving links. A platform or doorway can reference another layer.
             PreparePlatformDrops(layer);
             PrepareSwimAnchors(layer);
@@ -301,14 +313,19 @@ internal sealed partial class NavigationWorld
         if (entry == null || entry.Stamp != stamp || entry.Mesh.Obsolete || entry.Mesh.SwitchesChanged)
         {
             long began = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (entry != null) { entry.Mesh.Obsolete = true; }
-            if (entry == null && ((object?)key.Frame ?? key.Surface) is object owner)
+            var mesh = new Region(key, shape, includeWater: includeWater);
+            if (entry == null)
             {
-                if (!ownedMeshes.TryGetValue(owner,out var keys)) { ownedMeshes[owner] = keys = []; }
-                keys.Add(id);
+                entry = new(mesh, stamp);
+                AddRegion(id, entry);
             }
-            regions[id] = entry = new(new(key, shape, includeWater: includeWater), stamp);
-            foreach (var s in entry.Mesh.Switches) { observedSwitches.Add(s.Component); }
+            else
+            {
+                entry.Mesh.Obsolete = true;
+                entry.Mesh = mesh;
+                entry.Stamp = stamp;
+            }
+            foreach (var s in mesh.Switches) { observedSwitches.Add(s.Component); }
             Builds++;
             double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds;
             BuildMilliseconds += elapsed;
@@ -386,13 +403,14 @@ internal sealed partial class NavigationWorld
 
     internal void RebuildPending()
     {
-        if (frozen || dirty.Count == 0 || !SimulationTime.HasTime) { return; }
+        if (frozen) { RefreshHiddenDoors(); return; }
+        if (dirty.Count == 0 || !SimulationTime.HasTime) { return; }
         using var timing = new SimulationTime.Section();
         // Synchronous legacy calls can still demand a dirty tile before its scheduled turn.
         for (int i = 0; i < 2 && SimulationTime.HasTime && dirty.TryDequeue(out var key); i++)
         {
             pending.Remove(key);
-            if (key.Item1.Hull?.Removed == true || key.Item2.Vessel?.Removed == true) { regions.Remove(key); continue; }
+            if (key.Item1.Hull?.Removed == true) { regions.Remove(key); continue; }
             if (regions.TryGetValue(key, out var entry) && entry.Mesh.Obsolete) { Geometry(key.Item1, key.Item2); }
         }
     }
@@ -442,6 +460,8 @@ internal sealed partial class NavigationWorld
         }
         foreach (var c in StaticExits(face,shape,start,end))
         {
+            // TraceToStart visits ordinary neighbors before following incoming transitions.
+            if (upstream && c.To.Region == face.Region && c.Gap == null && !c.Action) { continue; }
             if (!ResolveExit(face,c,shape,gapWidth,ignoreDoorAccess,out var exit)) { continue; }
             if (exit.IsPassageSpan)
             {
@@ -528,7 +548,8 @@ internal sealed partial class NavigationWorld
             foreach (var gap in gaps)
             {
                 if (staticOnly && !gap.IsRoomToRoom) { continue; }
-                bool usable = structuralDoors && region.RequiresDockingAccess && gap.ConnectedDoor != null
+                bool usable = structuralDoors && gap.ConnectedDoor != null &&
+                    (region.RequiresDockingAccess || HiddenInteriorDoor(gap))
                     ? DockingOpening(gap,gapWidth,shape) : Usable(gap,gapWidth,shape,ignoreDoorAccess);
                 if (!usable) { continue; }
                 Hull from = upstream ? gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) ?? hull : hull;
@@ -680,7 +701,13 @@ internal sealed partial class NavigationWorld
         }
     }
 
-    internal static bool HiddenPassage(Gap gap) => gap.IsHidden || gap.ConnectedDoor?.Item.IsHidden == true;
+    // An invisible door can mark an open seam between rooms. Bots cannot
+    // operate it, so only accept it while the game considers it traversable.
+    internal static bool HiddenInteriorDoor(Gap gap) =>
+        gap.IsRoomToRoom && gap.ConnectedDoor?.Item.IsHidden == true;
+
+    internal static bool HiddenPassage(Gap gap) => gap.IsHidden ||
+        gap.ConnectedDoor is { Item.IsHidden: true } door && (!gap.IsRoomToRoom || !door.CanBeTraversed);
 
     internal static bool DockingOpening(Gap gap, float size, AgentShape shape) =>
         !gap.Removed && !gap.IsDisabled && !gap.IsHidden &&
@@ -770,10 +797,8 @@ internal sealed partial class NavigationWorld
 
     internal void Forget(Character actor)
     {
-        if (frozen) { doorAccess.Remove(actor); return; }
-        foreach (var key in regions.Keys.Where(k => k.Item2.Actor == actor).ToArray())
-        { regions[key].Mesh.Obsolete = true; regions.Remove(key); pending.Remove(key); }
         doorAccess.Remove(actor);
+        if (frozen) { return; }
         foreach (var shape in reachMaps.Keys.Where(k => k.Actor == actor).ToArray()) { reachMaps.Remove(shape); }
         foreach (var shape in outsideGaps.Keys.Where(k => k.Actor == actor).ToArray()) { outsideGaps.Remove(shape); }
     }

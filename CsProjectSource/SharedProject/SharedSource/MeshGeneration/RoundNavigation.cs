@@ -10,6 +10,27 @@ internal sealed partial class NavigationWorld
 {
     private readonly Dictionary<AgentShape,ReachMap> bakedReach = new();
     private readonly Dictionary<Hull, Gap[]> bakedPassages = new();
+    private readonly List<(Door Door, bool Traversable)> hiddenInteriorDoors = new();
+
+    // Static exits retain the opening. Only the cached reachability from
+    // spawns depends on the state of a hidden interior door.
+    private void RefreshHiddenDoors()
+    {
+        bool changed = false;
+        for (int i = 0; i < hiddenInteriorDoors.Count; i++)
+        {
+            var (door, traversable) = hiddenInteriorDoors[i];
+            if (door.CanBeTraversed == traversable) { continue; }
+            hiddenInteriorDoors[i] = (door, door.CanBeTraversed);
+            changed = true;
+        }
+        if (!changed) { return; }
+        foreach (var profile in bakedReach.Keys)
+        {
+            if (profile.Character) { bakedReach.Remove(profile); }
+        }
+    }
+
     private readonly Dictionary<DockingPort,(Hull Hull,Gap Gap)> dockingAnchors = new();
     private readonly Dictionary<Hull,List<DockingPort>> dockingRooms = new();
     private static (Hull Room, Gap Gap)? DockingEntrance(DockingPort port) =>
@@ -147,10 +168,15 @@ internal sealed partial class NavigationWorld
             if (!dockingRooms.TryGetValue(room,out var ports)) { dockingRooms[room] = ports = []; }
             ports.Add(port);
         }
+        foreach (var gap in Gap.GapList)
+        {
+            if (!gap.Removed && !gap.IsHidden && HiddenInteriorDoor(gap) && gap.ConnectedDoor is Door door)
+            { hiddenInteriorDoors.Add((door, door.CanBeTraversed)); }
+        }
         foreach (var hull in Hull.HullList)
         {
             bakedPassages.Add(hull,hull.ConnectedGaps.Where(gap => !gap.Removed && !gap.IsHidden &&
-                (RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
+                (gap.IsRoomToRoom || RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
         }
         var timer = Stopwatch.StartNew();
         // Bake the human layer and retain the underlying room geometry for other heights.
@@ -197,10 +223,18 @@ internal sealed partial class NavigationWorld
                 actor.AnimController?.Collider?.FarseerBody == null) { continue; }
             Include(AgentShape.ForCharacter(ai));
         }
-        foreach (var profile in profiles)
+        // Only the structural flood depends solely on height. Keep each profile's
+        // projected origins and dynamic access separate, and share only during loading.
+        foreach (var layer in profiles.GroupBy(RoomLayer))
         {
-            _ = DockingAccess(profile);
-            _ = OutsideGaps(default,profile);
+            HashSet<FaceIsland>? islands = null;
+            foreach (var profile in layer)
+            {
+                if (!bakedReach.ContainsKey(profile))
+                { AddProfileOrigins(profile,islands ??= CollectDockingIslands(layer.Key)); }
+                _ = ReconnectedVesselRooms(profile);
+                _ = OutsideGaps(default,profile);
+            }
         }
         PreparedProfiles = profiles.Count;
         AvoidanceWorld.Prepare();
@@ -248,13 +282,9 @@ internal sealed partial class NavigationWorld
                 }
             }
         }
-        HashSet<FaceIsland> dockingIslands = new();
-        if (shape.Character)
-        {
-            foreach (var _ in TraceDockingIslands(shape,dockingIslands)) { }
-        }
+        var dockingIslands = CollectDockingIslands(shape);
         var map = BuildOriginsForProfile(shape,dockingIslands.Contains);
-        var frontier = new Queue<FaceIsland>(map.Known.Where(p => p.Value).Select(p => p.Key));
+        var frontier = new Queue<FaceIsland>(map.Known.Keys);
         while (frontier.TryDequeue(out var island))
         {
             foreach (var face in island.Faces)
@@ -283,10 +313,47 @@ internal sealed partial class NavigationWorld
         bakedReach[shape] = map;
     }
 
+    private HashSet<FaceIsland> CollectDockingIslands(AgentShape shape)
+    {
+        HashSet<FaceIsland> reached = [];
+        if (shape.Character)
+        {
+            foreach (var _ in TraceDockingIslands(shape,reached)) { }
+        }
+        return reached;
+    }
+
     internal IEnumerable<FaceIsland> TraceDockingIslands(AgentShape shape, HashSet<FaceIsland> reached)
     {
+        // This is a structural exclusion test. Keep the mesh height, but leave
+        // clearance, movement abilities and permission checks to live routes.
+        shape = RoomLayer(shape);
         float width = shape.Right - shape.Left;
         var frontier = new Queue<FaceIsland>();
+        void Enqueue(Face? face)
+        {
+            if (face != null && reached.Add(face.Island)) { frontier.Enqueue(face.Island); }
+        }
+
+        // Crew can start inside a vessel even if none of its ports provides
+        // a path to the crew deck. Airlocks are independent entrances too.
+        foreach (var spawn in WayPoint.WayPointList)
+        {
+            if (!spawn.SpawnType.HasFlag(SpawnType.Human) || spawn.CurrentHull is not Hull hull ||
+                !RegionKey.Room(hull).RequiresDockingAccess) { continue; }
+            var room = Geometry(RegionKey.Room(hull),shape);
+            Enqueue(room.Project(spawn.WorldPosition,hull.Rect.Height).Face);
+        }
+        foreach (var (hull,gaps) in bakedPassages)
+        {
+            if (!RegionKey.Room(hull).RequiresDockingAccess) { continue; }
+            foreach (var gap in gaps)
+            {
+                if (gap.IsRoomToRoom || !DockingOpening(gap,width,shape)) { continue; }
+                var room = Geometry(RegionKey.Room(hull),shape);
+                if (GetPassageAnchors(room).TryGetValue(gap,out var anchor)) { Enqueue(anchor.Face); }
+            }
+        }
         foreach (var port in DockingPort.List)
         {
             if (DockingEntrance(port) is not (Hull room, Gap gap) || !DockingOpening(gap,width,shape)) { continue; }
@@ -295,7 +362,7 @@ internal sealed partial class NavigationWorld
             var face = GetPassageAnchors(region).TryGetValue(gap,out var anchor)
                 ? anchor.Face
                 : region.Project(GapEntry(gap,room,region.WalkOffset),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape)).Face;
-            if (face != null && face.Allows(shape) && reached.Add(face.Island)) { frontier.Enqueue(face.Island); }
+            Enqueue(face);
         }
         while (frontier.TryDequeue(out var island))
         {
@@ -305,12 +372,19 @@ internal sealed partial class NavigationWorld
                 var center = face.Region.ToWorld(face.Center);
                 var exits = frozen || preparing ? StaticExits(face,shape,center,center) :
                     ComputeCrossings(face,shape,width,center,center,false,structuralDoors:true);
-                if (face.Region.Platforms != null) { exits = exits.Concat(PlatformExits(face, shape)); }
+                if (face.Region.Platforms != null)
+                {
+                    PreparePlatformDrops(face.Region);
+                    if (face.Region.Drops.TryGetValue(face,out var drops))
+                    {
+                        foreach (var drop in drops) { Enqueue(drop.To); }
+                    }
+                }
                 foreach (var exit in exits)
                 {
-                    if (exit.To.Region.Key.Hull?.Submarine != frame || !exit.To.Allows(shape) ||
-                        exit.Gap is Gap gap && !DockingOpening(gap,width,shape) || !reached.Add(exit.To.Island)) { continue; }
-                    frontier.Enqueue(exit.To.Island);
+                    if (exit.To.Region.Key.Hull?.Submarine != frame ||
+                        exit.Gap is Gap gap && !DockingOpening(gap,width,shape)) { continue; }
+                    Enqueue(exit.To);
                 }
             }
             yield return island;

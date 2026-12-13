@@ -6,8 +6,9 @@ namespace PathFindingRework;
 
 internal sealed partial class NavigationWorld
 {
-    internal sealed class ReachMap
+    internal sealed class ReachMap(AgentShape profile)
     {
+        internal readonly AgentShape Profile = profile;
         internal readonly Dictionary<FaceIsland, bool> Known = new();
 #if CLIENT
         internal readonly List<(Face Face,Vector2 Local)> Seeds = new();
@@ -62,6 +63,15 @@ internal sealed partial class NavigationWorld
         InvalidateReachability();
     }
 
+    private void AddWallState(ref HashCode stamp)
+    {
+        foreach (var wall in level!.ExtraWalls)
+        {
+            stamp.Add(wall); stamp.Add(wall.Body?.Position); stamp.Add(wall.Body?.Enabled);
+            stamp.Add(wall is DestructibleLevelWall dw && dw.Destroyed);
+        }
+    }
+
     private void UpdateTopology()
     {
         if (topologyChecked == Timing.TotalTime) { return; }
@@ -83,17 +93,21 @@ internal sealed partial class NavigationWorld
             foreach (var link in gap.linkedTo) { stamp.Add(link.ID); }
         }
         foreach (var ladder in Ladder.List) { stamp.Add(ladder.Item.ID); stamp.Add(ladder.Item.IsHidden); }
-        foreach (var wall in level.ExtraWalls)
-        {
-            stamp.Add(wall); stamp.Add(wall.Body?.Position); stamp.Add(wall.Body?.Enabled);
-            stamp.Add(wall is DestructibleLevelWall dw && dw.Destroyed);
-        }
+        AddWallState(ref stamp);
         observedSwitches.RemoveWhere(s => s.Item.Removed);
         foreach (var s in observedSwitches) { stamp.Add(s.ColliderEnabled); }
         int current = stamp.ToHashCode();
         if (current == topologyStamp) { return; }
         topologyStamp = current;
         InvalidateReachability(exterior: false);
+    }
+
+    private ReachMap AddProfileOrigins(AgentShape profile, HashSet<FaceIsland> dockingIslands)
+    {
+        var map = BuildOriginsForProfile(profile,dockingIslands.Contains);
+        foreach (var island in dockingIslands) { map.Known.TryAdd(island,true); }
+        bakedReach.Add(profile,map);
+        return map;
     }
 
     private ReachMap Reachability(AgentShape shape)
@@ -106,16 +120,8 @@ internal sealed partial class NavigationWorld
             // Actual endpoint and crossing checks still use the live shape.
             if (!shape.Climb && shape.Actor is { AIController: HumanAIController, Params.CanClimb: true })
             { profile = profile with { Climb = true }; }
-            if (bakedReach.TryGetValue(profile,out var exact)) { return exact; }
-            HashSet<FaceIsland> dockingIslands = new();
-            if (profile.Character)
-            {
-                foreach (var _ in TraceDockingIslands(profile,dockingIslands)) { }
-            }
-            exact = BuildOriginsForProfile(profile,dockingIslands.Contains);
-            foreach (var island in dockingIslands) { exact.Known.TryAdd(island,true); }
-            bakedReach.Add(profile,exact);
-            return exact;
+            return bakedReach.TryGetValue(profile,out var exact) ? exact :
+                AddProfileOrigins(profile,CollectDockingIslands(profile));
         }
         if (IsEditorTest) { return BuildOrigins(shape); }
         if (shape.Vessel is Submarine vessel)
@@ -132,11 +138,7 @@ internal sealed partial class NavigationWorld
                 if (other == vessel || vessel.IsConnectedTo(other)) { continue; }
                 stamp.Add(other.ID); stamp.Add(other.Position.ToPoint());
             }
-            foreach (var wall in level.ExtraWalls)
-            {
-                stamp.Add(wall); stamp.Add(wall.Body?.Position); stamp.Add(wall.Body?.Enabled);
-                stamp.Add(wall is DestructibleLevelWall dw && dw.Destroyed);
-            }
+            AddWallState(ref stamp);
             int value = stamp.ToHashCode();
             var exterior = cached && entry.Stamp == value ? entry.Map : BuildOrigins(shape);
             vesselReach[shape] = (Timing.TotalTime,value,exterior);
@@ -151,11 +153,11 @@ internal sealed partial class NavigationWorld
     }
 
     internal ReachMap BuildOrigins(AgentShape shape) => BuildOriginsForProfile(shape,
-        frozen ? Reachability(shape).Known.ContainsKey : null);
+        frozen ? Reachability(shape).Known.GetValueOrDefault : null);
 
     private ReachMap BuildOriginsForProfile(AgentShape shape, Func<FaceIsland,bool>? vesselReachable)
     {
-        var map = new ReachMap();
+        var map = new ReachMap(shape);
 #if DEBUG
         map.Revision = ++nextReachRevision;
 #endif
@@ -227,11 +229,11 @@ internal sealed partial class NavigationWorld
 
     // Walk incoming portals to prove that the origin can reach this island. This
     // lazy reverse search avoids meshing the entire level to reject a sealed room.
-    private bool ReachedFromStart(FaceIsland island, AgentShape shape, ReachMap map)
+    private bool ReachedFromStart(FaceIsland island, ReachMap map)
     {
         if (map.Known.TryGetValue(island, out bool known)) { return known; }
         if (map.Complete) { return false; }
-        foreach (var _ in TraceToStart(island, shape, map)) { }
+        foreach (var _ in TraceToStart(island, map.Profile, map)) { }
         return map.Known[island];
     }
 
@@ -285,7 +287,7 @@ internal sealed partial class NavigationWorld
         if (previewSource != source)
         {
             previewSource = source;
-            previewMap = new ReachMap { Origin = source.Origin, Complete = source.Complete };
+            previewMap = new ReachMap(source.Profile) { Origin = source.Origin, Complete = source.Complete };
             foreach (var entry in source.Known) { previewMap.Known.Add(entry.Key, entry.Value); }
         }
         return previewMap;

@@ -33,7 +33,7 @@ internal sealed class EnvironmentReview
     }
 
     internal static void TryImprove(IndoorsSteeringManager manager, SteeringPath path, Vector2 goal, float width,
-        Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool visible, float outside)
+        Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool visible, float outside, bool crouching)
     {
         var actor = manager.character;
         if (actor?.AIController is not HumanAIController || actor.CurrentHull == null || actor.IsClimbing ||
@@ -44,8 +44,7 @@ internal sealed class EnvironmentReview
         if (Timing.TotalTime < review.next) { return; }
         using var timing = new SimulationTime.Section();
         review.next = Timing.TotalTime + 0.5;
-        var policy = new QueryPolicy(manager.PathFinder, actor.Submarine, width, outside, start, end, filter,
-            Navigator.Routes.TryGetValue(path, out var route) && route.Shape.Crouches);
+        var policy = new QueryPolicy(manager.PathFinder, actor.Submarine, width, outside, start, end, filter, crouching);
         if (policy.Environment is not { } env) { return; }
         bool initial = review.profile.Actor == null;
         bool changed = review.profile != env.Profile || review.combat != env.Combat.Version;
@@ -80,7 +79,7 @@ internal sealed class EnvironmentReview
             start, end, filter, outside, actor.CurrentHull, visible, "Environment", currentStairs: actor.AnimController.Stairs, currentPath: path);
         if (alternative.Unreachable || alternative.CurrentNode == null ||
             !Navigator.Routes.TryGetValue(alternative, out var record) || record.BlockedDoor != null) { return; }
-        var alternativePolicy = record.Shape.Crouches == route?.Shape.Crouches ? policy :
+        var alternativePolicy = record.Shape.Crouches == crouching ? policy :
             new QueryPolicy(manager.PathFinder, actor.Submarine, width, outside, start, end, filter, record.Shape.Crouches);
         if (old.Total > 0 && alternativePolicy.Remaining(actor, alternative).Total <= old.Total * 0.85f)
         {

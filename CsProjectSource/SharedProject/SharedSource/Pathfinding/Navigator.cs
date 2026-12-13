@@ -277,44 +277,35 @@ internal static class Navigator
                 var station = WeldingPosition.Select(leak, room, shape, aimOffset, approach.CloseEnough, policy, visibility);
                 if (!needsTrigger && station is { } spot &&
                     policy.MinimumTravelCost(a, spot.Point) + spot.Penalty >= bestScore) { continue; }
-                var candidate = Search(a, station?.Point ?? workPosition, shape, startHull, policy, visibility, description,
-                    currentStairs, currentPath, false, out _, room, approach.CloseEnough, welding: station);
+                SteeringPath SearchRoom(Vector2 target, float reach, WeldingPosition? welding = null) =>
+                    Search(a,target,shape,startHull,policy,visibility,description,currentStairs,currentPath,
+                        false,out _,room,reach,welding:welding);
+
+                var candidate = SearchRoom(station?.Point ?? workPosition,approach.CloseEnough,station);
                 if (station != null && candidate.Unreachable)
                 {
                     station = null;
-                    candidate = Search(a, workPosition, shape, startHull, policy, visibility, description, currentStairs,
-                        currentPath, false, out _, room, approach.CloseEnough);
+                    candidate = SearchRoom(workPosition,approach.CloseEnough);
                 }
                 if (candidate.Unreachable && room.WaterVolume > 0)
                 {
-                    // The swimmer can turn before welding. The current shoulder
-                    // offset can point away from the opening, so also try the
-                    // actual tool radius around the leak, in the same room.
-                    candidate = Search(a, b, shape, startHull, policy, visibility, description, currentStairs,
-                        currentPath, false, out _, room, approach.CloseEnough);
-                }
-                if (candidate.Unreachable && room.WaterVolume > 0)
-                {
-                    // A swimmer's aim can face away from the wall, placing the
-                    // projected point beyond a corner. Try the room side of the
-                    // opening and keep the entire projection within tool reach.
-                    var inward = room.WorldPosition - b;
-                    float inset = Math.Min(inward.Length(), approach.CloseEnough * 0.6f);
-                    if (inset > 0)
+                    // A swimmer can turn. Try the full tool radius, then inset toward the room
+                    // so a projection beyond a corner still stays within reach.
+                    candidate = SearchRoom(b,approach.CloseEnough);
+                    if (candidate.Unreachable)
                     {
-                        var inside = b + Vector2.Normalize(inward) * inset;
-                        candidate = Search(a, inside, shape, startHull, policy, visibility, description, currentStairs,
-                            currentPath, false, out _, room, approach.CloseEnough - inset);
+                        var inward = room.WorldPosition - b;
+                        float inset = Math.Min(inward.Length(),approach.CloseEnough * 0.6f);
+                        if (inset > 0)
+                        { candidate = SearchRoom(b + Vector2.Normalize(inward) * inset,approach.CloseEnough - inset); }
                     }
-                }
-                if (candidate.Unreachable && room.WaterVolume > 0 && NavigationWorld.Instance.Frozen)
-                {
-                    // The dry mesh may end below a ceiling leak. Its closest
-                    // reachable point is only an anchor, never a welding position.
-                    var anchor = Search(a, b, shape, startHull, policy, visibility, description, currentStairs,
-                        currentPath, false, out _, room);
-                    if (TryFinishSwim(anchor,room,b,approach.CloseEnough,Vector2.Distance(b,workPosition),policy,visibility))
-                    { candidate = anchor; }
+                    if (candidate.Unreachable && NavigationWorld.Instance.Frozen)
+                    {
+                        // A dry anchor below a ceiling leak still needs a valid final swim.
+                        var anchor = SearchRoom(b,float.PositiveInfinity);
+                        if (TryFinishSwim(anchor,room,b,approach.CloseEnough,Vector2.Distance(b,workPosition),policy,visibility))
+                        { candidate = anchor; }
+                    }
                 }
                 if (candidate.Unreachable) { continue; }
                 if (Routes.TryGetValue(candidate,out var route) && route.BlockedDoor != null)

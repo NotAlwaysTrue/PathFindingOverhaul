@@ -1,4 +1,8 @@
-﻿using Clipper2Lib;
+﻿using Barotrauma;
+using Clipper2Lib;
+using FarseerPhysics;
+using FarseerPhysics.Collision.Shapes;
+using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
@@ -102,6 +106,27 @@ internal sealed class FaceIsland
 
 internal static class MeshMath
 {
+    internal static IEnumerable<(Body Body, PolygonShape Polygon)> SolidPolygons(Structure structure)
+    {
+        if (structure.Bodies == null) { yield break; }
+        foreach (var body in structure.Bodies)
+        {
+            if (!body.Enabled) { continue; }
+            foreach (var fixture in body.FixtureList)
+            {
+                if (!fixture.IsSensor && fixture.Shape is PolygonShape polygon) { yield return (body,polygon); }
+            }
+        }
+    }
+
+    internal static Vector2[] WorldVertices(Body body, PolygonShape polygon)
+    {
+        var vertices = new Vector2[polygon.Vertices.Count];
+        for (int i = 0; i < vertices.Length; i++)
+        { vertices[i] = ConvertUnits.ToDisplayUnits(body.GetWorldPoint(polygon.Vertices[i])); }
+        return vertices;
+    }
+
     // Only endpoints may need extra tolerance for rounded waypoints.
     internal static bool CoversSegment(List<(float Start, float End)> intervals, float endpointTolerance = 0.00001f)
     {

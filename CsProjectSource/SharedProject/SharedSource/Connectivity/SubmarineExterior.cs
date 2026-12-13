@@ -60,8 +60,13 @@ internal sealed partial class NavigationWorld
         {
             var region = Geometry(frame,shape);
             if (region.Boundary.Count == 0) { continue; }
-            var points = region.Boundary.SelectMany(e => new[]{e.Edge.A,e.Edge.B}).ToArray();
-            float left=points.Min(p=>p.X),right=points.Max(p=>p.X),bottom=points.Min(p=>p.Y),top=points.Max(p=>p.Y);
+            var lo = region.Boundary[0].Edge.A; var hi = lo;
+            foreach (var (_,edge) in region.Boundary)
+            {
+                lo = Vector2.Min(lo,Vector2.Min(edge.A,edge.B));
+                hi = Vector2.Max(hi,Vector2.Max(edge.A,edge.B));
+            }
+            float left = lo.X, right = hi.X, bottom = lo.Y, top = hi.Y;
             var contacts = new List<SeaContact>();
             foreach (var (face,edge) in region.Boundary)
             {
@@ -79,9 +84,9 @@ internal sealed partial class NavigationWorld
     {
         if (ExteriorObstacles.IsFixedScene(preferred)) { return RegionKey.Ocean(point); }
         var index = GetShellIndex(shape);
+        float margin = ExteriorObstacles.ShellMargin + Math.Max(shape.High.Length(),shape.Low.Length());
         foreach (var region in index.Shells.Keys)
         {
-            float margin=ExteriorObstacles.ShellMargin+Math.Max(shape.High.Length(),shape.Low.Length());
             if (region.Key.Surface is MovingSurface surface)
             {
                 if (preferred != null || !surface.Active || !surface.Near(point,margin)) { continue; }
