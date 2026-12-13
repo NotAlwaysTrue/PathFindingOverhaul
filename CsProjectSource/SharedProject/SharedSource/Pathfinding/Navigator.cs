@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using FarseerPhysics;
@@ -91,23 +92,30 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
 
     private bool CanStand(WayPoint? from, WayPoint to)
     {
-        if (to.CurrentHull == null || !byKey.TryGetValue(RegionKey.Room(to.CurrentHull),out var destination)) { return false; }
+        if (to.CurrentHull == null) { return false; }
+        var standing = shape with { Crouches = false };
+        var world = NavigationWorld.Instance;
+        var destination = world.Geometry(RegionKey.Room(to.CurrentHull),standing);
+        Vector2 Raised(WayPoint point) => point.Ladders != null || point.IsInWater ? point.WorldPosition :
+            point.WorldPosition + Vector2.UnitY * (standing.WalkOffset - shape.WalkOffset);
         if (from == null) { return HasStandingPoint(destination,to); }
         if (from.CurrentHull == to.CurrentHull)
         {
-            return !destination.Blocked(from.WorldPosition,to.WorldPosition,shape with { Crouches = false }) &&
-                destination.CoversWalkingSegment(from.WorldPosition,to.WorldPosition,
-                useLadder: from.Ladders != null && from.Ladders == to.Ladders);
+            var a = Raised(from);
+            var b = Raised(to);
+            return !destination.Blocked(a,b,standing) &&
+                destination.CoversWalkingSegment(a,b,useLadder: from.Ladders != null && from.Ladders == to.Ladders);
         }
         return from.CurrentHull != null && (from.ConnectedGap ?? to.ConnectedGap) is Gap passage &&
-            NavigationWorld.Usable(passage,0,shape with { Crouches = false }) &&
-            byKey.TryGetValue(RegionKey.Room(from.CurrentHull),out var source) &&
-            HasStandingPoint(source,from) && HasStandingPoint(destination,to);
+            NavigationWorld.Usable(passage,0,standing) &&
+            HasStandingPoint(world.Geometry(RegionKey.Room(from.CurrentHull),standing),from) && HasStandingPoint(destination,to);
 
-        bool HasStandingPoint(Region region, WayPoint point) =>
-            !region.Blocked(point.WorldPosition,point.WorldPosition,shape with { Crouches = false }) &&
-            region.Project(point.WorldPosition,1,
-            (face,_) => face.Mode == NavAction.Walk || point.Ladders != null && face.Mode == NavAction.Climb).Face != null;
+        bool HasStandingPoint(Region region, WayPoint point)
+        {
+            var at = Raised(point);
+            return !region.Blocked(at,at,standing) && region.Project(at,1,
+                (face,_) => face.Mode == NavAction.Walk || point.Ladders != null && face.Mode == NavAction.Climb).Face != null;
+        }
     }
 
     private bool IsDirectAscent(WayPoint from, WayPoint to) =>
@@ -155,6 +163,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         using var timing = new SimulationTime.Section();
         if (dockingOrigin is { } origin && !NavigationWorld.Instance.IsDockingPassage(origin)) { return false; }
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
+        if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor &&
+            AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
         if (shape.Vessel is Submarine sub)
         {
             var current = AgentShape.ForVessel(sub);
@@ -183,22 +193,17 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 if (swimPassages != null && swimPassages.TryGetValue(n,out var span) &&
                     !NavigationWorld.CanSwimAcross(r,span,shape)) { return false; }
                 if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current &&
-                    !NavigationWorld.Instance.Reachable(current, shape))
+                    !NavigationWorld.Instance.Reachable(current, shape) &&
+                    !(platformDrops != null && shape.Actor is { } actorOnPlatform &&
+                      NavigationWorld.Instance.CanLeavePlatform(current,shape,actorOnPlatform.WorldPosition)))
                 {
-                    // PathViews rounds each coordinate to an integer. At a breach
-                    // this can move a standing waypoint onto a crouch-only face.
-                    // Recover only within the rounding error, never by snapping
-                    // away from an allowed but disconnected face.
-                    if (current.Mode != NavAction.Crouch || current.Allows(shape) ||
-                        r.Project(n.WorldPosition, 0.72f, ReachableNearCorner).Face == null)
-                    { return false; }
+                    return false;
                 }
             }
         }
         cursor = (cursor + 1) % regions.Length;
         return Current(regions[cursor]);
 
-        bool ReachableNearCorner(Face face, Vector2 _) => NavigationWorld.Instance.Reachable(face, shape);
     }
 }
 
@@ -218,7 +223,9 @@ internal static class Navigator
         using var buffers = SearchBuffers.Rent();
         buffers.Open.EnsureCapacity(128);
         buffers.Alternatives.EnsureCapacity(64);
+        buffers.Labels.EnsureCapacity(512);
         buffers.Best.EnsureCapacity(512);
+        buffers.Bounds.EnsureCapacity(512);
         buffers.Visits.EnsureCapacity(512);
         buffers.Ranges.EnsureCapacity(128);
         buffers.Exits.EnsureCapacity(512);
@@ -261,11 +268,23 @@ internal static class Navigator
             // A breach is centered in the wall. Its position can be outside every Hull.
             // Approach it from a linked room without requiring a passage through the breach.
             SteeringPath? repairPath = null, doorApproach = null;
-            Vector2 workPosition = b - (shape.Actor.AnimController.AimSourceWorldPos - shape.Actor.WorldPosition);
+            float bestScore = float.PositiveInfinity;
+            bool needsTrigger = false;
+            var aimOffset = shape.Actor.AnimController.AimSourceWorldPos - shape.Actor.WorldPosition;
+            Vector2 workPosition = b - aimOffset;
             foreach (Hull room in leak.linkedTo.OfType<Hull>().OrderByDescending(h => h == shape.Actor.CurrentHull))
             {
-                var candidate = Search(a, workPosition, shape, startHull, policy, visibility, description, currentStairs,
-                    currentPath, false, out _, room, approach.CloseEnough);
+                var station = WeldingPosition.Select(leak, room, shape, aimOffset, approach.CloseEnough, policy, visibility);
+                if (!needsTrigger && station is { } spot &&
+                    policy.MinimumTravelCost(a, spot.Point) + spot.Penalty >= bestScore) { continue; }
+                var candidate = Search(a, station?.Point ?? workPosition, shape, startHull, policy, visibility, description,
+                    currentStairs, currentPath, false, out _, room, approach.CloseEnough, welding: station);
+                if (station != null && candidate.Unreachable)
+                {
+                    station = null;
+                    candidate = Search(a, workPosition, shape, startHull, policy, visibility, description, currentStairs,
+                        currentPath, false, out _, room, approach.CloseEnough);
+                }
                 if (candidate.Unreachable && room.WaterVolume > 0)
                 {
                     // The swimmer can turn before welding. The current shoulder
@@ -303,8 +322,12 @@ internal static class Navigator
                     if (doorApproach == null || candidate.Cost < doorApproach.Cost) { doorApproach = candidate; }
                     continue;
                 }
+                float score = candidate.Cost + (station?.Penalty ?? 2f);
+                bool trigger = leak.linkedTo.Count > 1 && WeldingPosition.NeedsHatchTrigger(candidate, a);
+                if (repairPath != null && (trigger == needsTrigger ? score >= bestScore : trigger)) { continue; }
+                needsTrigger = trigger;
+                bestScore = score;
                 repairPath = candidate;
-                break;
             }
             path = repairPath ?? doorApproach ?? NoPath("No reachable welding position in a room adjoining the leak");
         }
@@ -463,22 +486,28 @@ internal static class Navigator
                 return penalty;
             }
             float range = h == null ? Math.Max(140, (shape.High - shape.Low).Length()) : Math.Max(180, h.Rect.Height);
-            bool Allowed(Face face,Vector2 point) => face.Allows(shape) && access.Allows(face) &&
+            FaceIsland? departure = null;
+            bool Allowed(Face face,Vector2 point) => face.Allows(shape) &&
+                (departure != null ? face.Island == departure : access.Allows(face)) &&
                 !ExteriorObstacles.SegmentBlocked(key,point,point,shape) &&
                 policy.Endpoint(face, point, first) && (!visibility || Visible(p, point, region));
             // Points inside an excluded island must never snap through its wall.
             var occupied = region.Project(p,0.04f).Face;
             if (occupied?.Allows(shape) == true && (!access.Allows(occupied) ||
-                requireReachability && workRoom == null && !world.Reachable(occupied,shape))) { return (null,default); }
+                requireReachability && workRoom == null && !world.Reachable(occupied,shape)))
+            {
+                if (!first || !world.CanLeavePlatform(occupied,shape,p)) { return (null,default); }
+                departure = occupied.Island;
+            }
             range = Math.Min(range, reach);
             var best = region.ProjectFor(shape,p,range,Allowed,stairs != null || current != null ? Preference : null);
-            if (!requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
+            if (departure != null || !requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
             return region.ProjectFor(shape,p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
                 stairs != null || current != null ? Preference : null);
         }
     }
 
-    private static bool Visible(Vector2 a, Vector2 b, Region r)
+    internal static bool Visible(Vector2 a, Vector2 b, Region r)
     {
         if (Vector2.DistanceSquared(a, b) < 16) { return true; }
         var offset = r.Key.Hull?.Submarine?.Position ?? Vector2.Zero;
@@ -492,6 +521,9 @@ internal static class Navigator
     // A cheaper label must not overwrite a parent already used by another path.
     private readonly record struct Visit(Face Face, RoutePoint Node, float G, int Parent, int Exit, Door? BlockedDoor = null);
 
+    private readonly record struct ExitBounds(int Label, float Crossing, float Remaining);
+    private readonly record struct ExitRange(int Start, int End, Region.ClearBox Clear);
+
     // The queues, labels and exit slices live only until the path is materialized.
     // A nested search from a callback must never see its caller's buffers.
     private sealed class SearchBuffers : IDisposable
@@ -502,11 +534,14 @@ internal static class Navigator
         internal readonly PriorityQueue<int, float> Open = new(), Alternatives = new();
         internal readonly List<Visit> Visits = [];
         internal readonly List<int> Trail = [];
-        internal readonly Dictionary<(Face, RoutePoint), float> Best = new();
-        internal readonly Dictionary<Face, (int Start, int End)> Ranges = new();
+        internal readonly Dictionary<(Face, Vector2, Gap?), int> Labels = new();
+        internal readonly List<float> Best = [];
+        internal readonly List<ExitBounds> Bounds = [];
+        internal readonly Dictionary<Face, ExitRange> Ranges = new();
         internal readonly List<Crossing> Exits = [], Clipped = [];
         internal readonly List<Portal> Parts = [];
-        internal readonly Dictionary<Region, Portal[]> Lines = new();
+        internal readonly Dictionary<Region, (int Start, int Count)> Lines = new();
+        internal readonly List<Portal> Samples = [];
 
         internal static SearchBuffers Rent()
         {
@@ -521,12 +556,15 @@ internal static class Navigator
             Alternatives.Clear();
             Visits.Clear();
             Trail.Clear();
+            Labels.Clear();
             Best.Clear();
+            Bounds.Clear();
             Ranges.Clear();
             Exits.Clear();
             Clipped.Clear();
             Parts.Clear();
             Lines.Clear();
+            Samples.Clear();
             Interlocked.CompareExchange(ref idle, this, null);
         }
     }
@@ -604,7 +642,8 @@ internal static class Navigator
 
     private static SteeringPath Search(Vector2 start, Vector2 end, AgentShape shape, Hull? startHull, QueryPolicy policy, bool visibility, string reason,
         Structure? currentStairs, SteeringPath? currentPath, bool directSwim, out DoorRetry? retry, Hull? workRoom = null,
-        float reach = float.PositiveInfinity, (Face Face, Vector2 Point)? dockingSource = null, bool deferDoors = false)
+        float reach = float.PositiveInfinity, (Face Face, Vector2 Point)? dockingSource = null, bool deferDoors = false,
+        WeldingPosition? welding = null)
     {
         retry = null;
         var home = shape.Actor?.CurrentHull?.Submarine ?? shape.Actor?.Submarine;
@@ -613,7 +652,8 @@ internal static class Navigator
             NavigationWorld.Instance.IsDockingPassage(origin))
         { return SearchDockingExit(origin); }
         var source = dockingSource ?? Endpoint(start, shape, hint, policy, true, visibility, currentStairs, currentPath,home);
-        var target = Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
+        var target = welding is { } spot ? (Face: (Face?)spot.Face, Point: spot.Point) :
+            Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
         if (source.Face == null) { return NoPath("No visible traversable start for this agent or start filter"); }
         // An exterior door's center can be just beyond the room and inside the
         // hull plating. Repair from the adjoining room, without routing through
@@ -668,7 +708,7 @@ internal static class Navigator
                 if (blocked && (!policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false })) { continue; }
                 var path = blocked ? new SteeringPath() :
                     Search(landing, end, shape, region.Key.Hull, policy, visibility, reason, null, null,
-                        directSwim, out _, workRoom, reach, (anchor.Face, landing));
+                        directSwim, out _, workRoom, reach, (anchor.Face, landing), welding: welding);
                 if (path.Unreachable) { continue; }
                 path.Cost += extra;
                 Routes.TryGetValue(path, out var route);
@@ -713,7 +753,7 @@ internal static class Navigator
                 float cost = policy.DirectCost(src,dst);
                 if (float.IsFinite(cost))
                 {
-                    direct = Straight(cost,[src.Region],shape);
+                    direct = Straight(cost,[src.Region],shape,src,dst);
                     if (cost <= policy.MinimumTravelCost(src.World,dst.World)) { return direct; }
                 }
             }
@@ -723,11 +763,26 @@ internal static class Navigator
             else if (!shape.Crouches && shape.Actor is { AnimController.InWater: false } &&
                 room.WaterVolume <= 0 && room.Submarine != null && NavigationWorld.Instance.Frozen &&
                 source.Face.Mode == NavAction.Walk && target.Face.Mode == NavAction.Walk &&
-                shape.Crouching() is AgentShape low && !src.Region.Blocked(src.World,dst.World,low) &&
-                NavigationWorld.Instance.Reachable(source.Face,low) && NavigationWorld.Instance.Reachable(target.Face,low))
+                shape.Crouching() is AgentShape low)
             {
-                float cost = policy.DirectCrouchCost(src,dst);
-                if (float.IsFinite(cost)) { direct = Straight(cost,[src.Region],low); }
+                var world = NavigationWorld.Instance;
+                var layer = world.Geometry(src.Region.Key,low);
+                // With an explicit end predicate only try the original points.
+                // If either needs projection, defer to the full crouched search.
+                var shift = policy.HasEndFilter ? Vector2.Zero : Vector2.UnitY * (low.WalkOffset - shape.WalkOffset);
+                float tolerance = policy.HasEndFilter ? 0 : 1;
+                RoutePoint a = new(layer,src.World + shift), b = new(layer,dst.World + shift);
+                var access = world.DockingAccess(low);
+                if ((!policy.HasEndFilter || src.World == start && dst.World == end) &&
+                    !layer.Blocked(a.World,b.World,low) &&
+                    layer.Project(a.World,tolerance).Face is { Mode: NavAction.Walk } first &&
+                    layer.Project(b.World,tolerance).Face is { Mode: NavAction.Walk } last &&
+                    access.Allows(first) && access.Allows(last) &&
+                    world.Reachable(first,low) && world.Reachable(last,low))
+                {
+                    float cost = policy.DirectCrouchCost(a,b);
+                    if (float.IsFinite(cost)) { direct = Straight(cost,[layer],low,a,b); }
+                }
             }
         }
         if ((directSwim || policy.DistanceOnly) && src.Region.Key.IsOcean && dst.Region.Key.IsOcean)
@@ -736,16 +791,16 @@ internal static class Navigator
             if (NavigationWorld.Instance.SegmentFits(src.World,dst.World,shape,tiles))
             {
                 float cost = policy.Step(src,dst);
-                if (float.IsFinite(cost)) { return Straight(cost, tiles.Append(dst.Region).Distinct().ToArray(),shape); }
+                if (float.IsFinite(cost)) { return Straight(cost, tiles.Append(dst.Region).Distinct().ToArray(),shape,src,dst); }
             }
         }
         return SearchCorridor(start, end, shape, policy, reason, home, source, target, direct:direct);
 
-        SteeringPath Straight(float length, Region[] regions, AgentShape posture)
+        SteeringPath Straight(float length, Region[] regions, AgentShape posture, RoutePoint first, RoutePoint last)
         {
             var path = new SteeringPath { Cost = length };
-            Add(path,src.Region,src.World);
-            AddDescent(path,dst.Region,dst.World,posture);
+            Add(path,first.Region,first.World);
+            AddDescent(path,last.Region,last.World,posture);
             string label = posture.Crouches && !shape.Crouches ? $"[Crouch] {reason}" : reason;
             Routes.Add(path,new(posture,regions,[],$"[Direct] {label}"));
             return path;
@@ -770,14 +825,15 @@ internal static class Navigator
         var best = buffers.Best;
         var visits = buffers.Visits;
         visits.Add(new(source.Face, src, 0, -1, -1));
-        best.Add((source.Face, src), 0);
+        buffers.Labels.Add((source.Face,src.World,src.Gap),0);
+        best.Add(0);
         var crossings = buffers.Ranges;
         // Exits are fully materialized for one face before the next expansion.
         var parts = buffers.Parts;
         var equipment = buffers.Lines;
         var access = NavigationWorld.Instance.DockingAccess(shape);
         var incoming = dst.Region.IncomingFaces;
-        bool checkEntries = incoming != null && src.Region == dst.Region && policy.PlainInterior &&
+        bool checkEntries = incoming != null && src.Region == dst.Region && policy.CanBoundEntries &&
             NavigationWorld.Instance.HasOnlyBakedEntrances(dst.Region);
         float entryBound = float.PositiveInfinity;
         // Alternate swim targets are disposable. Share the work limit between
@@ -788,21 +844,30 @@ internal static class Navigator
         // Resume at the exits from the proposed corridor while they can improve the route.
         Explore(alternatives, false);
 
-        void ClearCrossings(Face face)
+        void ClearCrossings(Face face, Region.ClearBox clear)
         {
             buffers.Clipped.Clear();
             var world = NavigationWorld.Instance;
             if (face.Region.Platforms != null) { world.AddSwimCrossings(face,shape,buffers.Clipped); }
             int overhang = shape.GroundedHalfSize.X - shape.GroundedHalfSize.Y;
-            // Most interior triangles have only ordinary neighbours. Avoid the
-            // general crossing iterator, but still clip every portal for this actor.
+            // Resolve baked interior exits directly into search-local scratch
+            // space. Dynamic links and platform drops still use the full iterator.
             if (world.HasOnlyBakedEntrances(face.Region) && !face.Region.Obsolete &&
-                !face.Region.Drops.ContainsKey(face) && face.StaticExits is { } local &&
-                local.Length == face.Neighbors.Count)
+                !face.Region.Drops.ContainsKey(face) && face.StaticExits is { } local)
             {
                 foreach (var c in local)
                 {
-                    Clip(c with { Edge = c.Edge.Offset(face.Region.Offset), Landing = face.Region.ToWorld(c.Landing) });
+                    if (!NavigationWorld.ResolveExit(face,c,shape,policy.GapWidth,approachBlockedDoors,out var exit)) { continue; }
+                    if (exit.IsPassageSpan)
+                    {
+                        if (!NavigationWorld.PassageParts(face,exit,shape,parts,out var delta)) { continue; }
+                        foreach (var part in parts)
+                        {
+                            if (NavigationWorld.PassagePoint(face,exit,shape,part,delta,out var point))
+                            { buffers.Clipped.Add(point); }
+                        }
+                    }
+                    else { Clip(exit); }
                 }
                 return;
             }
@@ -818,9 +883,15 @@ internal static class Navigator
                     buffers.Clipped.Add(crossing);
                     return;
                 }
-                face.Region.ClearParts(crossing.Edge,shape,face.Mode,parts,crossing.To);
-                foreach (var part in parts)
-                { buffers.Clipped.Add(crossing with { Edge = part, Landing = part.Middle }); }
+                if (crossing.To.Region == face.Region && crossing.To.Mode == face.Mode &&
+                    clear.Covers(crossing.Edge.A,crossing.Edge.B))
+                { buffers.Clipped.Add(crossing with { Landing = crossing.Edge.Middle }); }
+                else
+                {
+                    face.Region.ClearParts(crossing.Edge,shape,face.Mode,parts,crossing.To);
+                    foreach (var part in parts)
+                    { buffers.Clipped.Add(crossing with { Edge = part, Landing = part.Middle }); }
+                }
 
                 // Either end of a long grounded collider can rest on a tread.
                 // Offset the center, not the baked triangles. Check the entire
@@ -841,29 +912,42 @@ internal static class Navigator
             }
         }
 
-        (int Start, int End) Exits(Face face)
+        ExitRange Exits(Face face)
         {
             var output = buffers.Exits;
             int offset = output.Count;
-            var lines = Array.Empty<Portal>();
+            ReadOnlySpan<Portal> lines = default;
             var region = face.Region;
             if (shape.Actor != null && region.Key.Hull != null)
             {
-                if (!equipment.TryGetValue(region,out lines!))
-                { equipment[region] = lines = policy.EnvironmentLines(region).ToArray(); }
+                if (!equipment.TryGetValue(region,out var slice))
+                {
+                    int startIndex = buffers.Samples.Count;
+                    policy.AddEnvironmentLines(region,buffers.Samples);
+                    equipment[region] = slice = (startIndex,buffers.Samples.Count - startIndex);
+                }
+                lines = CollectionsMarshal.AsSpan(buffers.Samples).Slice(slice.Start,slice.Count);
                 // Equipment can overlap a broad walking triangle without an edge of its own.
                 foreach (var line in lines)
                 {
                     if (!face.Clip(region.ToLocal(line.A), region.ToLocal(line.B), out float lo, out float hi)) { continue; }
-                    foreach (float t in EquipmentSamples(line,lo,hi))
-                    {
-                        var point = Vector2.Lerp(line.A,line.B,t);
-                        output.Add(new(face,new(point,point),point));
-                    }
+                    Sample(line,lo);
+                    if (hi == lo) { continue; }
+                    Sample(line,hi);
+                    float rise = line.B.Y - line.A.Y;
+                    if (Math.Abs(rise) <= 1) { continue; }
+                    float first = (src.World.Y - line.A.Y) / rise, last = (dst.World.Y - line.A.Y) / rise;
+                    if (first > lo && first < hi) { Sample(line,first); }
+                    if (last > lo && last < hi && last != first) { Sample(line,last); }
                 }
             }
-            ClearCrossings(face);
-            foreach (var crossing in buffers.Clipped)
+            var clear = region.Key.Hull != null && policy.PlainInterior ? region.ClearArea(face,shape) : default;
+            ClearCrossings(face,clear);
+            // Two near-horizontal courses through the middle of an unobstructed
+            // walking band create separate labels all along the same floor.
+            bool flat = face.Mode == NavAction.Walk && lines.Length == 0 && region.Platforms == null &&
+                clear.Max.Y - clear.Min.Y == 2 * Region.WalkBandHalfHeight && src.World.Y == dst.World.Y;
+            foreach (ref readonly var crossing in CollectionsMarshal.AsSpan(buffers.Clipped))
             {
                 // Give open portals a crossing on the direct course as well as their midpoint.
                 if (shape.Character && !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
@@ -879,7 +963,14 @@ internal static class Navigator
                     }
                     if (crossing.Edge.TryIntersect(src.World, dst.World, out var point) &&
                         Vector2.DistanceSquared(point, crossing.Via) > 1)
-                    { output.Add(crossing with { Entry = point, Landing = point }); }
+                    {
+                        bool centered = flat && crossing.To.Region == region &&
+                            Math.Abs(crossing.Edge.A.Y - crossing.Edge.B.Y) == 2 * Region.WalkBandHalfHeight &&
+                            Math.Abs(point.Y - crossing.Via.Y) <= Region.WalkBandHalfHeight / 2;
+                        var other = centered ? region.ClearArea(crossing.To,shape) : default;
+                        if (!centered || other.Min.Y != clear.Min.Y || other.Max.Y != clear.Max.Y)
+                        { output.Add(crossing with { Entry = point, Landing = point }); }
+                    }
                 }
                 if (!crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null && crossing.Via == crossing.Landing)
                 {
@@ -892,19 +983,24 @@ internal static class Navigator
                 }
                 output.Add(crossing);
             }
-            return (offset, output.Count);
-        }
+            // Different exits can land on the same label. Resolve the exact key
+            // and distance bounds once, then use indices for every incoming path.
+            for (int i = offset; i < output.Count; i++)
+            {
+                ref readonly var c = ref CollectionsMarshal.AsSpan(output)[i];
+                ref int label = ref CollectionsMarshal.GetValueRefOrAddDefault(buffers.Labels,
+                    (c.To,c.Landing,c.ArrivalGap ?? c.Gap),out bool known);
+                if (!known) { label = best.Count; best.Add(float.PositiveInfinity); }
+                buffers.Bounds.Add(new(label,policy.MinimumTravelCost(c.Via,c.Landing),
+                    policy.MinimumTravelCost(c.Landing,target.Point)));
+            }
+            return new(offset,output.Count,clear);
 
-        IEnumerable<float> EquipmentSamples(Portal line, float lo, float hi)
-        {
-            yield return lo;
-            if (hi == lo) { yield break; }
-            yield return hi;
-            float rise = line.B.Y - line.A.Y;
-            if (Math.Abs(rise) <= 1) { yield break; }
-            float first = (src.World.Y - line.A.Y) / rise, last = (dst.World.Y - line.A.Y) / rise;
-            if (first > lo && first < hi) { yield return first; }
-            if (last > lo && last < hi && last != first) { yield return last; }
+            void Sample(Portal line,float t)
+            {
+                var point = Vector2.Lerp(line.A,line.B,t);
+                output.Add(new(face,new(point,point),point));
+            }
         }
 
         // Every detour must return through one of these exact landing states.
@@ -921,9 +1017,7 @@ internal static class Navigator
                 {
                     var c = buffers.Exits[i];
                     if (c.To.Region != dst.Region) { continue; }
-                    RoutePoint point = new(dst.Region,c.Landing,c.ArrivalGap ?? c.Gap);
-                    if (!best.TryGetValue((c.To,point),out float cost)) { return float.PositiveInfinity; }
-                    bound = Math.Max(bound,cost);
+                    bound = Math.Max(bound,best[buffers.Bounds[i].Label]);
                 }
             }
             return bound;
@@ -935,7 +1029,7 @@ internal static class Navigator
             {
                 if (priority >= finalCost) { break; }
                 var v = visits[current];
-                if (v.G != best[(v.Face, v.Node)]) { continue; }
+                if (v.Exit >= 0 && v.G != best[buffers.Bounds[v.Exit].Label]) { continue; }
                 if (v.Face.Region != dst.Region && v.G >= entryBound) { continue; }
                 if (remainingExpansions == 0) { break; }
                 remainingExpansions--;
@@ -949,28 +1043,38 @@ internal static class Navigator
                 }
                 if (!crossings.TryGetValue(v.Face, out var exits))
                 { crossings[v.Face] = exits = Exits(v.Face); }
+                // Only Exits grows these lists. Visits and the queues can still grow
+                // during relaxation without invalidating the three spans below.
+                var exitSpan = CollectionsMarshal.AsSpan(buffers.Exits);
+                var boundSpan = CollectionsMarshal.AsSpan(buffers.Bounds);
+                var costs = CollectionsMarshal.AsSpan(best);
                 for (int index = exits.Start; index < exits.End; index++)
                 {
-                    var c = buffers.Exits[index];
-                    if (!c.To.Allows(shape) || !access.Allows(c.To)) { continue; }
-                    RoutePoint via = new(v.Face.Region, c.Via, c.Gap);
+                    ref readonly var bounds = ref boundSpan[index];
+                    ref float knownCost = ref costs[bounds.Label];
+                    if (knownCost <= v.G) { continue; }
+                    ref readonly var c = ref exitSpan[index];
+                    var crossingPoint = c.Via;
+                    float lowerBound = v.G + policy.ApproachBound(v.Node,crossingPoint) + bounds.Crossing;
+                    if (lowerBound + bounds.Remaining >= finalCost || knownCost <= lowerBound) { continue; }
+                    if (!c.To.Allows(shape) || !access.Allows(c.To) && c.To.Island != source.Face.Island) { continue; }
+                    RoutePoint via = new(v.Face.Region, crossingPoint, c.Gap);
                     RoutePoint landing = new(c.To.Region, c.Landing, c.ArrivalGap ?? c.Gap);
                     if (shape.Crouches)
                     {
-                        if (!policy.FitsPosture(v.Face,via.World) || !policy.FitsPosture(c.To,landing.World)) { continue; }
                         if (c.Gap is Gap opening && (QueryPolicy.BelowWater(via.Region,via.World) ||
                             QueryPolicy.BelowWater(landing.Region,landing.World)) &&
                             !NavigationWorld.Usable(opening,policy.GapWidth,shape with { Crouches = false },approachBlockedDoors)) { continue; }
                     }
-                    var state = (c.To, landing);
-                    float remaining = policy.MinimumTravelCost(c.Landing,target.Point);
-                    float lowerBound = v.G + policy.MinimumTravelCost(v.Node.World,via.World)
-                        + policy.MinimumTravelCost(via.World,landing.World);
-                    if (lowerBound + remaining >= finalCost ||
-                        best.TryGetValue(state,out float previous) && previous <= lowerBound) { continue; }
-                    if (via.Region.Blocked(v.Node.World,via.World,shape,v.Face.Mode) ||
+                    if (!exits.Clear.Covers(v.Node.World,via.World) &&
+                        via.Region.Blocked(v.Node.World,via.World,shape,v.Face.Mode)) { continue; }
+                    // The sweep already tested its endpoint with this footprint.
+                    // Leaving water can change the footprint even in the same face.
+                    if ((via.Region != landing.Region || via.World != landing.World || v.Face.Mode != c.To.Mode ||
+                        via.Region.Key.Hull == null || (v.Face.Mode != NavAction.Swim &&
+                        QueryPolicy.BelowWater(via.Region,v.Node.World) && !QueryPolicy.BelowWater(via.Region,via.World))) &&
                         landing.Region.Blocked(landing.World,landing.World,shape,c.To.Mode)) { continue; }
-                    if (ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,via.World,shape,
+                    if (via.Region.Key.Hull == null && ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,via.World,shape,
                         c.Gap != null ? c.To.Region.Key.Hull?.Submarine : null)) { continue; }
                     float step = policy.Step(v.Node, via);
                     float crossing = float.IsFinite(step) && via != landing
@@ -985,8 +1089,8 @@ internal static class Navigator
                             ? policy.Step(via,landing,v.Node,ignoreDoorAccess:true) : 0;
                     }
                     float score = v.G + step + crossing;
-                    if (!float.IsFinite(score) || best.TryGetValue(state, out previous) && previous <= score) { continue; }
-                    best[state] = score;
+                    if (!float.IsFinite(score) || knownCost <= score) { continue; }
+                    knownCost = score;
                     int next = visits.Count;
                     visits.Add(new(c.To, landing, score, current, index, blockedDoor));
                     var frame = c.To.Region.Key.Frame;
@@ -994,7 +1098,7 @@ internal static class Navigator
                         ? frame == home || targetFrame != home && frame != null && home!.IsConnectedTo(frame)
                         : corridor!.Contains(c.To.Region.Key));
                     var frontier = preferred ? queue : alternatives;
-                    frontier.Enqueue(next, score + remaining);
+                    frontier.Enqueue(next, score + bounds.Remaining);
                 }
                 if (checkEntries && incoming!.Contains(v.Face))
                 {

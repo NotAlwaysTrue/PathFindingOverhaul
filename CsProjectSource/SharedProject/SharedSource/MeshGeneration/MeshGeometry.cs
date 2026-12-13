@@ -22,25 +22,39 @@ internal readonly record struct Portal(Vector2 A, Vector2 B)
     }
 }
 
+[Flags]
+internal enum NavTag : byte
+{
+    None = 0,
+    Walk = 1,
+    Climb = 2,
+    Swim = 4,
+    Floor = 8,
+    Platform = 16,
+    Stairs = 32
+}
+
 internal sealed class Face
 {
-    internal NavAction Mode;
+    internal readonly NavTag Tags;
+    internal NavTag Movement => Tags & (NavTag.Walk | NavTag.Climb | NavTag.Swim);
+    internal bool Has(NavTag tags) => (Tags & tags) == tags;
+    // Clearance and steering still need one posture. Keep the underlying
+    // supports even where the waterline or a ladder crosses a walking band.
+    internal NavAction Mode => Has(NavTag.Swim) ? NavAction.Swim :
+        Has(NavTag.Walk) ? NavAction.Walk : NavAction.Climb;
     internal Crossing[]? StaticExits;
-    internal bool Allows(AgentShape shape) => Mode switch
-    {
-        NavAction.Swim => true,
-        NavAction.Climb => shape.Climb,
-        NavAction.Crouch => shape.Walk && shape.Crouches,
-        _ => shape.Walk
-    };
+    internal bool Allows(in AgentShape shape) => Has(NavTag.Swim) ||
+        shape.Walk && Has(NavTag.Walk) || shape.Climb && Has(NavTag.Climb);
     internal FaceIsland Island = null!;
     internal readonly Region Region;
     internal readonly Vector2[] Vertices;
     internal readonly Vector2 Center;
     internal readonly List<(Face Face, Portal Edge)> Neighbors = new(3);
 
-    internal Face(Region region, Vector2 a, Vector2 b, Vector2 c)
+    internal Face(Region region, Vector2 a, Vector2 b, Vector2 c, NavTag tags)
     {
+        Tags = tags;
         Region = region;
         Vertices = MeshMath.Cross(b - a, c - a) > 0 ? [a, b, c] : [a, c, b];
         Center = (a + b + c) / 3;

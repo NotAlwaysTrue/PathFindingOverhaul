@@ -72,6 +72,7 @@ internal sealed partial class MeshPreview(bool ocean)
         if (markerRevision != NavigationMarkers.Revision) { Clear(); markerRevision = NavigationMarkers.Revision; }
         var world = NavigationWorld.Instance;
         if (!world.Frozen && Screen.Selected is not SubEditorScreen) { Clear(); return; }
+        // Unselected NavMesh Draw uses the human prefab's standing collider.
         var shape = selected is { IsDead: false, AIController: { } ai } ? AgentShape.ForCharacter(ai) : world.CrewShape;
         bool hasSea = world.SeaBounds.HasValue;
         primary.UpdateLayer(cam, shape, hasSea ? 1 : 1.5);
@@ -211,11 +212,7 @@ internal sealed partial class MeshPreview(bool ocean)
                 if (indoors)
                 {
                     var face = island.Faces[0];
-                    // Draw the same dock-reachable faces for every posture, including
-                    // ordinary faces reached through a crouch-only passage.
-                    if (VisibleForPreview(face,shape,editorDockingIslands) ||
-                        crouch is AgentShape crouched && VisibleForPreview(face,crouched,editorCrouchIslands))
-                    { reached.Add(island); }
+                    if (VisibleForPreview(face,shape,editorDockingIslands)) { reached.Add(island); }
                     continue;
                 }
                 if (world.Frozen && key.IsShell)
@@ -229,6 +226,14 @@ internal sealed partial class MeshPreview(bool ocean)
                 }
                 reached.Add(island);
             }
+            int standingCount = reached.Count;
+            if (indoors && crouch is AgentShape crouched)
+            {
+                foreach (var island in world.Geometry(key,crouched).Islands)
+                {
+                    if (VisibleForPreview(island.Faces[0],crouched,editorCrouchIslands)) { reached.Add(island); }
+                }
+            }
             if (region.Obsolete || !indoors && origins != null && !world.PreviewCurrent(origins)) { continue; }
             long breachRevision = world.BreachRevision;
             float waterline = NavigationHeatmap.Waterline(region);
@@ -238,28 +243,28 @@ internal sealed partial class MeshPreview(bool ocean)
             bool reuse = indoors && previous != null && previous.Region == region &&
                 !NavigationMarkers.HasRules && region.Switches.Count == 0 &&
                 waterline == previous.Waterline && reached.SequenceEqual(previous.Islands);
-            var vertices = reuse ? previous!.Vertices : NavigationHeatmap.Build(region, reached, shape,
+            var vertices = reuse ? previous!.Vertices : NavigationHeatmap.Build(region, reached, standingCount, shape,
                 indoors ? crouch : null, indoors ? null : connectivity, waterline);
             yield return true;
             var links = new Dictionary<Gap, Connection>();
             if (indoors)
             {
-                foreach (var island in reached)
+                for (int i = 0; i < reached.Count; i++)
                 {
-                    if (VisibleForPreview(island.Faces[0], shape, editorDockingIslands))
-                    { CollectConnections(island, shape, editorDockingIslands, links); }
-                    if (crouch is AgentShape low && VisibleForPreview(island.Faces[0], low, editorCrouchIslands))
-                    { CollectConnections(island, low, editorCrouchIslands, links); }
+                    if (i < standingCount) { CollectConnections(reached[i],shape,editorDockingIslands,links); }
+                    else if (crouch is AgentShape low) { CollectConnections(reached[i],low,editorCrouchIslands,links); }
                     yield return true;
                 }
             }
             if (region.Obsolete || key.Frame?.Removed == true) { continue; }
+            var visibleIslands = reuse ? previous!.Islands : indoors ? reached.ToArray() : [];
+            if (reached.Count > standingCount) { reached.RemoveRange(standingCount,reached.Count-standingCount); }
             var vertical = indoors ? CollectVerticalMarkers(region, reached, shape).ToArray() : [];
             if (previous == null || previous.Region != region ||
                 !vertices.AsSpan().SequenceEqual(previous.Vertices)) { refreshMeshes = true; }
             else { vertices = previous.Vertices; }
             snapshots[key] = new(region, vertices, links.Values.ToArray(), vertical, breachRevision,
-                reuse ? previous!.Islands : indoors ? reached.ToArray() : [], waterline);
+                visibleIslands, waterline);
         }
     }
 

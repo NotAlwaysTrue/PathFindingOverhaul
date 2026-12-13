@@ -21,7 +21,7 @@ internal static class NavigationHeatmap
         return MathF.Round(Math.Clamp(y, bottom, rect.Y) + region.BakeOffset.Y);
     }
 
-    internal static VertexPositionColor[] Build(Region region, List<FaceIsland> islands,
+    internal static VertexPositionColor[] Build(Region region, List<FaceIsland> islands, int standingCount,
         AgentShape standing, AgentShape? crouch, PreviewConnectivity? connectivity, float waterline)
     {
         if (islands.Count == 0) { return []; }
@@ -52,20 +52,20 @@ internal static class NavigationHeatmap
         try
         {
             Array.Clear(cells, 0, width * height);
-            foreach (var island in islands)
-            foreach (var face in island.Faces)
+            for (int i = 0; i < islands.Count; i++)
+            foreach (var face in islands[i].Faces)
             {
                 if (key.Hull == null && connectivity != null)
                 {
                     foreach (var (a, b, c) in connectivity.ReachableTriangles(face))
-                    { PaintTriangle(face, a, b, c); }
+                    { PaintTriangle(face, a, b, c, false); }
                 }
-                else { PaintTriangle(face, face.Vertices[0], face.Vertices[1], face.Vertices[2]); }
+                else { PaintTriangle(face, face.Vertices[0], face.Vertices[1], face.Vertices[2], i >= standingCount); }
             }
             if (editorWater && key.Hull != null)
             {
                 for (int y = 0; y < height && CenterY(y) < waterline; y++)
-                { PaintSpan(y, min.X, max.X, standing, NavAction.Swim); }
+                { PaintSpan(region, y, min.X, max.X, standing, NavAction.Swim); }
             }
             return Compress();
         }
@@ -74,7 +74,7 @@ internal static class NavigationHeatmap
         float CenterY(int y) => Math.Min(min.Y + (y + 0.5f) * size, (min.Y + y * size + max.Y) * 0.5f);
         float CenterX(int x) => Math.Min(min.X + (x + 0.5f) * size, (min.X + x * size + max.X) * 0.5f);
 
-        void PaintTriangle(Face face, Vector2 a, Vector2 b, Vector2 c)
+        void PaintTriangle(Face face, Vector2 a, Vector2 b, Vector2 c, bool lowLayer)
         {
             int first = Math.Max(0, (int)((Math.Min(a.Y, Math.Min(b.Y, c.Y)) - min.Y) / size));
             float top = Math.Max(a.Y, Math.Max(b.Y, c.Y));
@@ -88,12 +88,12 @@ internal static class NavigationHeatmap
                 if (at < waterline)
                 {
                     // A live flood changes the marker only on the reachable baked surface.
-                    PaintSpan(y, left, right, standing, NavAction.Swim);
+                    if (!lowLayer) { PaintSpan(face.Region, y, left, right, standing, NavAction.Swim); }
                     continue;
                 }
-                if (face.Allows(standing)) { PaintSpan(y, left, right, standing, face.Mode); }
-                if (crouch is AgentShape low && face.Allows(low) && face.Mode is NavAction.Walk or NavAction.Crouch)
-                { PaintSpan(y, left, right, low, NavAction.Crouch); }
+                if (!lowLayer && face.Allows(standing)) { PaintSpan(face.Region, y, left, right, standing, face.Mode); }
+                if (lowLayer && crouch is AgentShape low && face.Mode is NavAction.Walk or NavAction.Swim)
+                { PaintSpan(face.Region, y, left, right, low, NavAction.Crouch, face.Mode == NavAction.Swim); }
 
                 void Edge(Vector2 p, Vector2 q)
                 {
@@ -105,11 +105,11 @@ internal static class NavigationHeatmap
             }
         }
 
-        void PaintSpan(int y, float left, float right, AgentShape shape, NavAction mode)
+        void PaintSpan(Region layer, int y, float left, float right, AgentShape shape, NavAction mode, bool drained = false)
         {
             float at = CenterY(y);
             var line = new Portal(region.ToWorld(new(left, at)), region.ToWorld(new(right, at)));
-            region.ClearParts(line, shape, mode, clear);
+            layer.ClearParts(line, shape, mode, clear);
             foreach (var part in clear)
             {
                 float lo = region.ToLocal(part.A).X, hi = region.ToLocal(part.B).X;
@@ -123,12 +123,11 @@ internal static class NavigationHeatmap
                     var mark = key.IsOcean ? NavigationMark.Sea : key.Surface != null ? NavigationMark.Terrain :
                         key.Exterior != null ? NavigationMark.Exterior : NavigationMarkers.Action(mode);
                     // Recover dry support when a room that was wet at bake time drains.
-                    if (mode == NavAction.Swim && at >= waterline && region.DryPreview is { } dry)
+                    if ((drained || mode == NavAction.Swim) && at >= waterline && layer.DryPreview is { } dry)
                     {
-                        var q = MeshMath.Pt(p - region.BakeOffset);
-                        if (Inside(dry.Walk, q)) { mark = NavigationMark.Walk; }
-                        else if (Inside(dry.Climb, q)) { mark = NavigationMark.Ladder; }
-                        else if (crouch != null && Inside(dry.Crouch, q)) { mark = NavigationMark.Crouch; }
+                        var q = MeshMath.Pt(p - layer.BakeOffset);
+                        if (Inside(dry.Walk, q)) { mark = drained ? NavigationMark.Crouch : NavigationMark.Walk; }
+                        else if (!drained && Inside(dry.Climb, q)) { mark = NavigationMark.Ladder; }
                         else { continue; }
                     }
                     if (mark == NavigationMark.Walk && region.StairsAt(p) != null) { mark = NavigationMark.Stairs; }

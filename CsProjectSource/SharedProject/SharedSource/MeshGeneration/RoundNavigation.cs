@@ -33,7 +33,7 @@ internal sealed partial class NavigationWorld
     // docking and breach connections can acquire new entry points at runtime.
     internal bool HasOnlyBakedEntrances(Region room)
     {
-        if (!frozen || breachedWalls.Count != 0 || room.Key.Hull is not Hull hull ||
+        if (!frozen || room.HeightVariant && !room.PassagesPrepared || breachedWalls.Count != 0 || room.Key.Hull is not Hull hull ||
             dockingRooms.ContainsKey(hull) || !bakedPassages.ContainsKey(hull)) { return false; }
         foreach (var gap in room.Openings.Keys)
         {
@@ -65,12 +65,11 @@ internal sealed partial class NavigationWorld
     private static AgentShape LoadCrewShape()
     {
         if (LoadCrewRagdoll() is not { } crew || crew.Colliders.FirstOrDefault() is not { } standing)
-        { return AgentShape.Swimmer(32,64); }
+        { return AgentShape.Swimmer(32,64) with { StandingOffset = (int)WayPoint.WayPointHeightFromFloor }; }
         var shape = AgentShape.ForCollider(standing) with { Species = CharacterPrefab.HumanPrefab!.Identifier };
         if (crew.Colliders.Skip(1).FirstOrDefault() is not { } crouch) { return shape; }
         var collider = AgentShape.ForCollider(crouch);
-        return shape with { Crouch = CrouchClearance.FromSize(collider.Right - collider.Left, collider.Top - collider.Bottom,
-            crew.ColliderHeightFromFloor * crew.JointScale) };
+        return shape with { Crouch = new(collider.Right,collider.Top,collider.StandingOffset) };
     }
     private static readonly Region EmptyRegion = new(default,default,empty:true);
     internal double PreparationMilliseconds { get; private set; }
@@ -86,6 +85,13 @@ internal sealed partial class NavigationWorld
     // Its current footprint is still checked at query time.
     private AgentShape MeshShape(AgentShape shape) =>
         shape.Character || frozen && !bakedHelms.Contains(shape) ? MinimumCharacterShape : shape;
+
+    // Point topology depends only on the center height. Keep collider width, species and
+    // selective passability in the query. Hull-less tiles keep sharing the ocean mesh.
+    private AgentShape RoomLayer(AgentShape shape) => MinimumCharacterShape with
+    {
+        StandingOffset = shape.WalkOffset > 0 ? shape.WalkOffset : CrewShape.StandingOffset
+    };
 
     internal void PrepareRound()
     {
@@ -147,7 +153,7 @@ internal sealed partial class NavigationWorld
                 (RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
         }
         var timer = Stopwatch.StartNew();
-        // One point mesh per region for every species, size and posture.
+        // Bake the human layer and retain the underlying room geometry for other heights.
         PrepareProfile(bounds,MinimumCharacterShape);
         foreach (var sub in Submarine.Loaded)
         {
@@ -164,8 +170,7 @@ internal sealed partial class NavigationWorld
         }
         preparing = false;
         frozen = true;
-        // Reachability must see the frozen point mesh. No new geometry is built
-        // for a larger, crouching or species-specific collider.
+        // Height layers may only reference the frozen support and obstacle snapshot.
         long began = Stopwatch.GetTimestamp();
         PrepareRoundIndexes();
         IndexMilliseconds = Stopwatch.GetElapsedTime(began).TotalMilliseconds;
@@ -289,7 +294,7 @@ internal sealed partial class NavigationWorld
             if (!region.RequiresDockingAccess) { continue; }
             var face = GetPassageAnchors(region).TryGetValue(gap,out var anchor)
                 ? anchor.Face
-                : region.Project(GapEntry(gap,room),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape)).Face;
+                : region.Project(GapEntry(gap,room,region.WalkOffset),Math.Max(48,shape.Top + 20),(f,_) => f.Allows(shape)).Face;
             if (face != null && face.Allows(shape) && reached.Add(face.Island)) { frontier.Enqueue(face.Island); }
         }
         while (frontier.TryDequeue(out var island))

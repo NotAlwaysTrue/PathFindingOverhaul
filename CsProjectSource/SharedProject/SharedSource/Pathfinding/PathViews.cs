@@ -75,6 +75,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private static readonly MethodInfo Traversable = AccessTools.PropertyGetter(typeof(WayPoint), nameof(WayPoint.IsTraversable));
     private static readonly MethodInfo DoorAccess = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.CanAccessDoor));
     private static readonly MethodInfo StartSide = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.IsStartNodeOnCharactersSide));
+    private static readonly MethodInfo Interactable = AccessTools.DeclaredMethod(typeof(Item), nameof(Item.IsInteractable),
+        [typeof(Character), typeof(bool)]);
     private readonly bool vanillaHelm = UsesNativePenalty(finder.GetNodePenalty, HelmPenalty);
     private readonly bool vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
     private readonly MovementRates? movement = GetMovementRates(finder, crouching);
@@ -112,6 +114,20 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal float MinimumTravelCost(Vector2 a, Vector2 b) =>
         ConvertUnits.ToSimUnits(Vector2.Distance(a,b)) / (movement?.Fastest ?? 1);
 
+    // The approach stays within one room. It cannot use the fast ladder
+    // descent rate without a descending segment and a ladder in that room.
+    internal float ApproachBound(RoutePoint from, Vector2 to)
+    {
+        float distance = ConvertUnits.ToSimUnits(Vector2.Distance(from.World,to));
+        if (movement is not { } rates) { return distance; }
+        if (from.Region.Key.Hull == null || !PlainInterior) { return distance / rates.Fastest; }
+        float speed = Math.Max(rates.Walk,rates.Swim);
+        if (from.Region.Ladders.Count != 0 && Math.Abs(to.Y - from.World.Y) > 0.01f)
+        { speed = Math.Max(speed, to.Y < from.World.Y ? rates.Descend : rates.Climb); }
+        // Integration may multiply by the reciprocal instead of dividing.
+        return speed < rates.Fastest ? distance / speed * 0.999999f : distance / rates.Fastest;
+    }
+
     private PathNode View(RoutePoint key)
     {
         views ??= new();
@@ -122,7 +138,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     }
 
     internal bool Endpoint(Face f, Vector2 p, bool first) =>
-        FitsPosture(f,p) && Endpoint(f.Region,p,first);
+        Endpoint(f.Region,p,first);
 
     internal bool Endpoint(Region region, Vector2 p, bool first)
     {
@@ -131,9 +147,6 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return (endpointFilter == null || endpointFilter(View(point))) &&
             (region.Key.Hull?.Submarine != null && PlainInterior || Allowed(point));
     }
-
-    internal bool FitsPosture(Face face, Vector2 point) => !crouching || face.Mode != NavAction.Crouch ||
-        !BelowWater(face.Region,point);
 
     internal static bool BelowWater(Region region, Vector2 point) =>
         region.Key.Hull is Hull { WaterVolume: > 0 } hull && point.Y < hull.WorldSurface;
@@ -147,7 +160,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     private Character? NativeActor => vanillaCharacter ? (finder.GetNodePenalty?.Target as IndoorsSteeringManager)?.character : null;
 
-    private bool? nativeNodes, plainInterior, nativeDoors;
+    private bool? nativeNodes, nativeInterior, nativeDoors;
     private Dictionary<(Gap Gap, int Side), float?>? doorCosts;
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
@@ -155,11 +168,17 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     internal bool CanApproachBlockedDoors => NativeActor?.AIController is HumanAIController && NativeNodes;
 
+    // A filter can remove an entry, but cannot make an already cheaper, identical
+    // landing more expensive. Only use this bound after all return labels exist.
+    internal bool CanBoundEntries => NativeInterior;
+
     // A fresh waypoint in a submarine cannot be blocked by a cave. The native
     // edge callback can additionally veto a climb. Use the full checks for
     // tall ascents, frame transitions, filters and patched predicates.
-    // AIObjectiveGoTo's side check runs in Endpoint, never on interior edges.
-    internal bool PlainInterior => plainInterior ??= end == null && CanUseShortcut && Environment != null &&
+    // An end predicate must see the actual endpoint in each posture.
+    internal bool HasEndFilter => end != null;
+    internal bool PlainInterior => end == null && filter == null && NativeInterior;
+    private bool NativeInterior => nativeInterior ??= NativeActor != null && NativeNodes && Environment != null &&
         (start == null || start.Target == finder.GetNodePenalty?.Target && UsesNativePenalty(start, StartSide)) &&
         Harmony.GetPatchInfo(BlockTest)?.Owners.Any() != true &&
         Harmony.GetPatchInfo(Traversable)?.Owners.Any() != true;
@@ -181,50 +200,71 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return penalty;
     }
 
+    private Ladder? lastLadder;
+    private bool lastInteraction;
+    private bool? nativeInteraction;
+
+    // IsInteractable enumerates held components. Nearby edges often sample
+    // the same ladder. Never share this result with a nested or later query.
+    private bool CanUseLadder(Ladder ladder, Character actor)
+    {
+        if (!PlainInterior || actor != NativeActor ||
+            !(nativeInteraction ??= Interactable != null && Harmony.GetPatchInfo(Interactable)?.Owners.Any() != true))
+        { return ladder.Item.IsInteractable(actor); }
+        if (lastLadder != ladder)
+        {
+            lastInteraction = ladder.Item.IsInteractable(actor);
+            lastLadder = ladder;
+        }
+        return lastInteraction;
+    }
+
     internal NavAction? EnvironmentAction(RoutePoint from, RoutePoint to)
     {
         if (NativeActor is not { } actor || Math.Abs(to.World.Y - from.World.Y) <= 0.01f ||
             from.Region.Key.Hull == null || to.Region.Key.Hull == null) { return null; }
         var a = from.Region.ToLocal(from.World);
         var b = to.Region.ToLocal(to.World);
-        if (actor.CanClimb && from.Region.LadderAt(a) is Ladder ladder &&
-            ladder == to.Region.LadderAt(b) && ladder.Item.IsInteractable(actor)) { return NavAction.Climb; }
+        if (from.Region.LadderAt(a) is Ladder ladder && ladder == to.Region.LadderAt(b) &&
+            actor.CanClimb && CanUseLadder(ladder,actor)) { return NavAction.Climb; }
         if (actor.AnimController.CanWalk && from.Region.StairsAt(a) is Structure stairs &&
             stairs == to.Region.StairsAt(b) && !stairs.IsDisabled) { return NavAction.Stairs; }
         return null;
     }
 
-    internal IEnumerable<Portal> EnvironmentLines(Region region)
+    internal void AddEnvironmentLines(Region region, List<Portal> lines)
     {
-        if (region.Key.Hull == null || NativeActor is not { } actor) { yield break; }
-        if (Environment is { } env) { foreach (var line in env.Lines(region.Key.Hull)) { yield return line; } }
+        if (region.Key.Hull == null || NativeActor is not { } actor) { return; }
+        Environment?.AddLines(region.Key.Hull,lines);
         if (actor.CanClimb)
         {
             foreach (var ladder in region.Ladders)
             {
-                if (ladder.Item.IsHidden || !ladder.Item.IsInteractable(actor)) { continue; }
+                if (ladder.Item.IsHidden || !CanUseLadder(ladder,actor)) { continue; }
                 var bounds = ladder.Item.WorldRect;
                 float x = ladder.Item.WorldPosition.X;
-                yield return new(new(x, bounds.Y - bounds.Height), new(x, bounds.Y));
+                lines.Add(new(new(x, bounds.Y - bounds.Height), new(x, bounds.Y)));
             }
         }
         if (actor.AnimController.CanWalk)
         {
             foreach (var (stairs, line) in region.StairRuns)
             {
-                if (!stairs.IsDisabled) { yield return new(region.ToWorld(line.A), region.ToWorld(line.B)); }
+                if (!stairs.IsDisabled) { lines.Add(new(region.ToWorld(line.A), region.ToWorld(line.B))); }
             }
         }
     }
 
     internal float DirectCrouchCost(RoutePoint from, RoutePoint to)
     {
-        // Reuse the standing endpoints only for native walking queries. The
+        // Both endpoints are on the crouched support layer. The
         // environment review must see hazards encountered in either posture.
         var delta = to.World - from.World;
-        if (!PlainInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
+        if (filter != null || !NativeInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
         { return float.PositiveInfinity; }
         var low = new QueryPolicy(finder,frame,width,outside,start,end,filter,crouching:true) { evaluator = Environment };
+        if (end != null && (!low.Endpoint(from.Region,from.World,true) || !low.Endpoint(to.Region,to.World,false)))
+        { return float.PositiveInfinity; }
         float cost = low.DirectCost(from,to);
         // A penalized segment may have a safer crouching detour. Leave that
         // choice to the full posture search instead of accepting the shortcut.
@@ -244,10 +284,35 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         if (!action.HasValue && -delta.Y > Math.Abs(delta.X) && ConvertUnits.ToSimUnits(-delta.Y) > actor.AnimController.ImpactTolerance / 2)
         { return float.PositiveInfinity; }
         var region = from.Region;
-        bool dryCrouch = crouching && !BelowWater(region,from.World) && !BelowWater(region,to.World);
-        return region.CoversWalkingSegment(from.World,to.World,useLadder: action == NavAction.Climb,useCrouch: dryCrouch)
+        return region.CoversWalkingSegment(from.World,to.World,useLadder: action == NavAction.Climb)
             ? Step(from,to) : float.PositiveInfinity;
     }
+
+    // For the unmodified native edge predicate the only extra veto inside
+    // one submarine is an unsupported ascent. Preserve the callback whenever
+    // rounding to integer waypoint positions could change that decision.
+    private bool NeedsClimbCheck(RoutePoint a, RoutePoint b)
+    {
+        float rise = b.World.Y - a.World.Y;
+        if (rise < WayPoint.LadderWaypointInterval * 0.8f - 2 ||
+            rise < Math.Abs(b.World.X - a.World.X) - 2 ||
+            b.World.Y < b.Region.Key.Hull!.WorldSurface - 2) { return false; }
+        Vector2 from = a.World - a.Region.Offset, to = b.World - b.Region.Offset;
+        if (a.Region.StairsAt(from) != null || b.Region.StairsAt(to) != null) { return false; }
+        var ladder = b.Region.LadderAt(to) ?? a.Region.LadderAt(from);
+        if (ladder != null && NativeActor is { CanClimb: true } actor && CanUseLadder(ladder,actor)) { return false; }
+        // DirectAscentPenalty would split a proven, gap-free walking segment
+        // into short steps. None can trigger the native climb veto, even rounded.
+        return AscentStep + 2 >= WayPoint.LadderWaypointInterval * 0.8f ||
+            !CanWalkDirectlyUp || !Region.IsDirectAscent(a,b);
+    }
+
+    private bool Climbs(RoutePoint a, RoutePoint b) =>
+        a.Region.Ladders.Count != 0 && b.Region.Ladders.Count != 0 &&
+        Math.Abs(b.World.Y - a.World.Y) > 0.01f &&
+        a.Region.LadderAt(a.Region.ToLocal(a.World)) is Ladder ladder &&
+        b.Region.LadderAt(b.Region.ToLocal(b.World)) == ladder &&
+        NativeActor is { CanClimb: true } actor && CanUseLadder(ladder,actor);
 
     internal float Step(RoutePoint a, RoutePoint b, RoutePoint? passageApproach = null, bool ignoreDoorAccess = false)
     {
@@ -255,19 +320,25 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         { return float.PositiveInfinity; }
         float exposure = ConvertUnits.ToSimUnits(Vector2.Distance(a.World,b.World));
         if (DistanceOnly) { return exposure; }
-        // Allow for one display unit of rounding at each waypoint.
         var origin = a.Region.Key.Hull;
         bool nativeStep = origin?.Submarine != null && origin.Submarine == b.Region.Key.Hull?.Submarine &&
-            b.World.Y - a.World.Y < WayPoint.LadderWaypointInterval * 0.8f - 2 && PlainInterior;
+            PlainInterior && !NeedsClimbCheck(a,b);
         if (nativeStep && a.Region == b.Region && b.Gap == null)
         {
             if (exposure == 0) { return 0; }
             var cost = new RouteCost();
             var rates = movement!.Value;
-            bool climb = EnvironmentAction(a,b) == NavAction.Climb;
+            bool climb = Climbs(a,b);
             IntegrateRoom(origin!,a.World,b.World,exposure,rates,climb,ref cost);
             return cost.Total;
         }
+        return PassageStep(a,b,passageApproach,ignoreDoorAccess,nativeStep,exposure);
+    }
+
+    private float PassageStep(RoutePoint a, RoutePoint b, RoutePoint? passageApproach, bool ignoreDoorAccess,
+        bool nativeStep, float exposure)
+    {
+        var origin = a.Region.Key.Hull;
         Vector2? approach = null;
         if (b.Gap?.ConnectedDoor is Door door)
         {
@@ -297,7 +368,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         {
             var cost = new RouteCost();
             var rates = movement!.Value;
-            bool climb = EnvironmentAction(a,b) == NavAction.Climb;
+            bool climb = Climbs(a,b);
             IntegratePassage(origin, b.Region.Key.Hull, a.World,b.World,exposure,rates,climb,ref cost);
             AddDoorTime(a.Gap?.ConnectedDoor,destination.Gap?.ConnectedDoor,ref cost);
             return cost.Total + Math.Max(0,singleCost.Value) / rates.Fastest;
@@ -354,7 +425,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         if (movement is { } rates)
         {
             bool climb = Math.Abs(b.Y-a.Y)>0.01f && from?.Ladders is { } ladder && ladder == to?.Ladders &&
-                NativeActor is { CanClimb: true } actor && ladder.Item.IsInteractable(actor);
+                NativeActor is { CanClimb: true } actor && CanUseLadder(ladder,actor);
             if (Environment != null && (origin != null || endRoom != null))
             {
                 IntegratePassage(origin,endRoom,a,b,distance,rates,climb,ref result);
@@ -387,11 +458,13 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return result;
     }
 
+    private const float AscentStep = 32;
+
     private float? DirectAscentPenalty(RoutePoint from, RoutePoint to)
     {
         var previous = from;
         float penalty = 0;
-        int segments = (int)Math.Ceiling((to.World.Y - from.World.Y) / 32);
+        int segments = (int)Math.Ceiling((to.World.Y - from.World.Y) / AscentStep);
         for (int i = 1; i <= segments; i++)
         {
             Vector2 point = Vector2.Lerp(from.World, to.World, (float)i / segments);

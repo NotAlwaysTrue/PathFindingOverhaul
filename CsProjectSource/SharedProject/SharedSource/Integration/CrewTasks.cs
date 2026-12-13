@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using HarmonyLib;
@@ -13,6 +14,15 @@ internal static class ExteriorTaskRoutes
 {
     static void Prefix(AIObjectiveGoTo __instance)
     {
+        // HumanAIController takes the speed from the root order. Honor
+        // walking on a short repair approach only while that leg is active.
+        if (__instance is { ForceWalkPermanently: true, Target: OrderTarget,
+                SourceObjective: AIObjectiveOperateItem { OperateTarget: Gap } } &&
+            __instance.objectiveManager.CurrentObjective is AIObjectiveFixLeaks order)
+        {
+            order.ForceWalkTemporarily = true;
+        }
+
         // HasOutdoorsNodes includes the part already swum. On re-entry or
         // when a follow target comes aboard, replan indoors before vanilla
         // mistakes the previous route for a forbidden departure and abandons.
@@ -121,6 +131,19 @@ internal static class DockedLeakTargets
 [HarmonyPatch(typeof(RepairTool), nameof(RepairTool.CrewAIOperate))]
 internal static class LeakRepairProgress
 {
+    // A tool may change hands or move to another section. Keep the working
+    // position only for this operation, in the submarine's local coordinates.
+    private sealed class WeldingState
+    {
+        internal Hull? WorkingRoom;
+        internal Vector2 WorkingPosition;
+        internal float Stalled;
+        internal int Attempts;
+        internal Vector2? LastTarget;
+    }
+
+    private static readonly ConditionalWeakTable<AIObjectiveOperateItem, WeldingState> welding = new();
+
     static bool Prefix(RepairTool __instance, Character character, AIObjectiveOperateItem objective, out float __state)
     {
         __state = 0;
@@ -149,12 +172,23 @@ internal static class LeakRepairProgress
         if (__state <= 0 || __result || objective.OperateTarget is not Gap { Removed: false, Open: > 0 } leak) { return; }
         // A high-health wall may need much longer than the native timeout.
         // Only a successful weld on the requested section buys more time.
-        if (leak.Open < __state) { __instance.repairTimer = 0; }
+        bool progressing = leak.Open < __state;
+        if (progressing) { __instance.repairTimer = 0; }
+        if (character.AIController is not HumanAIController ai) { return; }
+        var room = character.CurrentHull;
+        if (!character.AnimController.InWater)
+        {
+            if (!character.IsClimbing && room?.Submarine != null && room.Submarine == character.Submarine &&
+                leak.linkedTo.Contains(room) && objective.SourceObjective is AIObjectiveFixLeak)
+            {
+                MaintainFooting(ai, objective, __instance, leak, room, deltaTime, progressing);
+            }
+            return;
+        }
 
         // Swimming past the breach can push the nozzle through the wall.
         // Hold a working distance on the inside and keep the native aim and tool checks.
-        if (!character.AnimController.InWater || character.AIController is not HumanAIController ai) { return; }
-        var room = character.CurrentHull;
+        if (progressing) { welding.Remove(objective); }
         if (room == null && !leak.IsRoomToRoom && NavigationWorld.OpenBreach(leak))
         { room = leak.linkedTo.OfType<Hull>().FirstOrDefault(); }
         if (room == null || room.Submarine != character.Submarine || !leak.linkedTo.Contains(room)) { return; }
@@ -174,5 +208,79 @@ internal static class LeakRepairProgress
         var offset = target - character.Position;
         ai.SteeringManager.Reset();
         ai.SteeringManager.SteeringManual(deltaTime, offset / Math.Max(40, offset.Length()));
+    }
+
+    private static void MaintainFooting(HumanAIController ai, AIObjectiveOperateItem objective, RepairTool tool,
+        Gap leak, Hull room, float deltaTime, bool progressing)
+    {
+        var actor = ai.Character;
+        var state = welding.GetOrCreateValue(objective);
+        if (progressing)
+        {
+            state.WorkingRoom = room;
+            state.WorkingPosition = actor.Position;
+            state.Stalled = 0;
+            state.Attempts = 0;
+            state.LastTarget = null;
+        }
+        else { state.Stalled += deltaTime; }
+
+        // Vanilla keeps walking toward the wall even while welding it. At
+        // a step this can lift the aim source above the reach of the tool.
+        if (state.WorkingRoom == room && state.Stalled < 0.35f)
+        {
+            ai.SteeringManager.Reset();
+            return;
+        }
+        // The native timer is reset every frame outside tool reach. Give
+        // FixLeaks a chance to pick another target if neither approach worked.
+        if (state.Stalled > tool.repairTimeOut)
+        {
+            objective.Abandon = true;
+            return;
+        }
+        if (state.Attempts >= 2 || state.Stalled < state.Attempts + 1) { return; }
+        state.Attempts++;
+        Reposition(ai, objective, tool, leak, room, state);
+    }
+
+    private static void Reposition(HumanAIController ai, AIObjectiveOperateItem objective, RepairTool tool,
+        Gap leak, Hull room, WeldingState state)
+    {
+        var actor = ai.Character;
+        var shape = AgentShape.ForCharacter(ai);
+        float reach = tool.CalculateReach(actor);
+        var aim = actor.AnimController.AimSourceWorldPos - actor.WorldPosition;
+
+        // Use the normal movement objective so the recovery follows the
+        // mesh, including platform drops, instead of pushing through a wall.
+        if (TryMove(room) || state.Attempts == 1) { return; }
+        foreach (var entity in leak.linkedTo)
+        {
+            if (entity is Hull other && other != room && other.Submarine == actor.Submarine && TryMove(other)) { return; }
+        }
+
+        bool TryMove(Hull destination)
+        {
+            // Prefer a spot that has already worked. Exclude the current
+            // and failed spots within GoTo's minimum arrival radius.
+            if (WeldingPosition.Select(leak, destination, shape, aim, reach,
+                working: state.WorkingRoom == destination ? state.WorkingPosition : null,
+                failed: state.LastTarget) is not { } point) { return false; }
+            var target = new OrderTarget(point.Point, destination);
+            state.LastTarget = target.Position;
+            double deadline = Timing.TotalTimeUnpaused + (room == destination ? 5 : 20);
+            ai.SteeringManager.Reset();
+            objective.AddSubObjective(new AIObjectiveGoTo(target, actor, ai.ObjectiveManager)
+            {
+                // Running off a short ledge can overshoot the landing.
+                ForceWalkPermanently = destination == room,
+                SpeakIfFails = false,
+                requiredCondition = () => actor.CurrentHull == destination,
+                AbortCondition = _ => leak.Removed || leak.Open <= 0 || destination.Removed ||
+                    Timing.TotalTimeUnpaused > deadline
+            });
+            return true;
+        }
     }
 }

@@ -62,33 +62,43 @@ internal sealed partial class NavigationWorld
 
     private static IEnumerable<Crossing> PassagePoints(Face from, Crossing exit, AgentShape shape)
     {
-        var gap = exit.Gap!;
-        if (!exit.To.Allows(shape) || !ClipOpening(exit.Edge,gap,shape,out var span)) { yield break; }
-        var delta = exit.Landing - exit.Edge.Middle;
-        if (exit.ArrivalGap is Gap peer)
-        {
-            if (!ClipOpening(span.Offset(delta),peer,shape,out var remote)) { yield break; }
-            span = remote.Offset(-delta);
-        }
         var parts = new List<Portal>();
-        from.Region.ClearParts(span,shape,from.Mode,parts,exit.To,delta);
+        if (!PassageParts(from,exit,shape,parts,out var delta)) { yield break; }
         foreach (var part in parts)
         {
-            var at = CrossingPoint(part,gap,shape);
-            var landing = at + delta;
-            if (exit.ArrivalGap == null && (from.Region.Blocked(at,landing,shape,from.Mode) ||
-                exit.To.Region.Blocked(at,landing,shape,exit.To.Mode))) { continue; }
-            yield return exit with { Edge = new(at,at), Landing = landing };
+            if (PassagePoint(from,exit,shape,part,delta,out var point)) { yield return point; }
         }
+    }
+
+    internal static bool PassageParts(Face from, Crossing exit, AgentShape shape, List<Portal> parts, out Vector2 delta)
+    {
+        delta = exit.Landing - exit.Edge.Middle;
+        if (!exit.To.Allows(shape) || !ClipOpening(exit.Edge,exit.Gap!,shape,out var span)) { return false; }
+        if (exit.ArrivalGap is Gap peer)
+        {
+            if (!ClipOpening(span.Offset(delta),peer,shape,out var remote)) { return false; }
+            span = remote.Offset(-delta);
+        }
+        from.Region.ClearParts(span,shape,from.Mode,parts,exit.To,delta);
+        return parts.Count != 0;
+    }
+
+    internal static bool PassagePoint(Face from, Crossing exit, AgentShape shape, Portal part, Vector2 delta, out Crossing point)
+    {
+        var at = CrossingPoint(part,exit.Gap!,shape);
+        var landing = at + delta;
+        point = exit with { Edge = new(at,at), Landing = landing };
+        return exit.ArrivalGap != null || !from.Region.Blocked(at,landing,shape,from.Mode) &&
+            !exit.To.Region.Blocked(at,landing,shape,exit.To.Mode);
     }
 
     private static Vector2 CrossingPoint(Portal span, Gap gap, AgentShape shape)
     {
-        if (!gap.IsHorizontal || !shape.Crouches) { return span.Middle; }
-        // Approach at the collider's natural crouched height where possible.
+        if (!shape.UsesGroundedOpening(gap)) { return span.Middle; }
+        // Approach at the collider's resting height where possible.
         // Stay inside the clear interval even after waypoint rounding.
         if (span.B.Y-span.A.Y <= 2) { return span.Middle; }
-        float y = gap.WorldPosition.Y - gap.Rect.Height*0.5f + shape.Crouch.HeightFromFloor;
+        float y = gap.WorldPosition.Y - gap.Rect.Height*0.5f + shape.WalkOffset;
         return new(span.Middle.X,Math.Clamp(y,span.A.Y+1,span.B.Y-1));
     }
 
@@ -103,6 +113,13 @@ internal sealed partial class NavigationWorld
     {
         var center = gap.WorldPosition;
         var size = gap.Rect;
+        if (shape.UsesGroundedOpening(gap))
+        {
+            float half = !shape.Crouches && shape.GroundedHalfSize != default ? shape.GroundedHalfSize.Y : shape.High.Y;
+            // A door sill is a support. A broad gap through a stairwell is not.
+            float low = gap.ConnectedDoor == null ? half : Math.Max(half,shape.WalkOffset - 1);
+            return (center.Y-size.Height*0.5f+low,center.Y+size.Height*0.5f-half);
+        }
         return gap.IsHorizontal
             ? (center.Y-size.Height*0.5f-shape.Low.Y,center.Y+size.Height*0.5f-shape.High.Y)
             : (center.X-size.Width*0.5f-shape.Low.X,center.X+size.Width*0.5f-shape.High.X);

@@ -165,7 +165,7 @@ internal static class CrouchRouteSteering
         {
             var standing = AgentShape.ForCharacter(__instance);
             var at = actor.WorldPosition;
-            var raised = at + Vector2.UnitY * Math.Max(0,standing.Top-standing.Crouch.HalfHeight);
+            var raised = at + Vector2.UnitY * Math.Max(0,standing.StandingOffset-standing.Crouch.HeightFromFloor);
             if (standing.CanCrouch && NavigationWorld.Instance.Geometry(RegionKey.Room(hull),standing)
                 .Blocked(at,raised,standing,NavAction.Walk))
             {
@@ -396,13 +396,12 @@ internal static class VerticalWalkSteering
             if (descending && start.Y - end.Y <= Math.Abs(end.X - start.X)) { break; }
             Vector2 diff = end - actor.WorldPosition;
             bool atHeight = descending ? diff.Y >= -8 : diff.Y <= 8;
-            // The walking band uses a fixed standing height. A shorter
-            // collider can already be supported by the landing below that band.
+            // Check the supporting floor when the collider has not settled at its resting height.
             if (!atHeight && !descending && diff.Y <= LookAhead && anim.OnGround &&
                 anim.floorFixture?.Body.UserData is Structure { IsPlatform: true } &&
                 actor.Submarine == step.Target.Submarine)
             {
-                float standingY = ConvertUnits.ToDisplayUnits(anim.standOnFloorY) + WayPoint.WayPointHeightFromFloor;
+                float standingY = ConvertUnits.ToDisplayUnits(anim.standOnFloorY) + route.Shape.WalkOffset;
                 atHeight = Math.Abs(step.Target.Position.Y - standingY) <= Region.WalkBandHalfHeight + 1;
             }
             if (atHeight && Math.Abs(diff.X) <= 12)

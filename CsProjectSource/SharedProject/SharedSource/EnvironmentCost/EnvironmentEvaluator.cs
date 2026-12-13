@@ -63,11 +63,14 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
         Vector2 a = from - h.WorldPosition, b = to - h.WorldPosition, d = b - a;
         float wet = s.Water > 0 ? FloodingCost.Fraction(a.Y, b.Y, s.Surface) : 0;
         cost.Travel += distance * ((1 - wet) / drySpeed + wet / swimSpeed);
-        // On a horizontal segment, water depth and pressure are constant.
-        if (d.Y == 0 && s.Fires.Count == 0 && !hasContacts)
+        // Outside the wading band, flood risk is constant. With no other
+        // exposure boundaries the whole segment is one integration interval.
+        if (s.Fires.Count == 0 && !hasContacts && (d.Y == 0 ||
+            s.Pressure <= 0 && (Math.Max(a.Y,b.Y) <= s.Surface - Profile.HalfHeight ||
+                                Math.Min(a.Y,b.Y) >= s.Surface + Profile.HalfHeight)))
         {
             float dt = distance / (wet > 0 ? swimSpeed : drySpeed);
-            var risk = At(h, s, a);
+            var risk = At(h, s, a + d * 0.5f);
             cost.Environment += new EnvironmentCost(risk.Flooding * dt, 0, 0, risk.Pressure * dt);
             return;
         }
@@ -113,27 +116,27 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
         return false;
     }
 
-    internal IEnumerable<Portal> Lines(Hull room)
+    internal void AddLines(Hull room, List<Portal> lines)
     {
         var s = Room(room);
         var center = room.WorldPosition;
         float x = room.Rect.Width * 0.5f, y = room.Rect.Height * 0.5f;
         Portal Horizontal(float height) => new(center + new Vector2(-x, height), center + new Vector2(x, height));
         Portal Vertical(float offset) => new(center + new Vector2(offset, -y), center + new Vector2(offset, y));
-        if (s.Water > 0 && s.Water < 1) { yield return Horizontal(s.Surface); }
+        if (s.Water > 0 && s.Water < 1) { lines.Add(Horizontal(s.Surface)); }
         foreach (var f in s.Fires)
         {
-            yield return Vertical(f.Left - f.Range - 51);
-            yield return Vertical(f.Right + f.Range + 51);
-            if (f.Bottom > -y) { yield return Horizontal(f.Bottom - 1); }
+            lines.Add(Vertical(f.Left - f.Range - 51));
+            lines.Add(Vertical(f.Right + f.Range + 51));
+            if (f.Bottom > -y) { lines.Add(Horizontal(f.Bottom - 1)); }
         }
         foreach (var c in Combat.Known)
         {
             if (c.Room != room) { continue; }
-            yield return Horizontal(c.Local.Y - CombatCost.Range);
-            yield return Horizontal(c.Local.Y + CombatCost.Range);
-            yield return Vertical(c.Local.X - CombatCost.Range);
-            yield return Vertical(c.Local.X + CombatCost.Range);
+            lines.Add(Horizontal(c.Local.Y - CombatCost.Range));
+            lines.Add(Horizontal(c.Local.Y + CombatCost.Range));
+            lines.Add(Vertical(c.Local.X - CombatCost.Range));
+            lines.Add(Vertical(c.Local.X + CombatCost.Range));
         }
     }
 }

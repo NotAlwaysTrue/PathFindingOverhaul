@@ -41,7 +41,8 @@ internal sealed partial class NavigationWorld
                 if (start.Y <= bottom || start.Y > rect.Y + origin.Y) { continue; }
                 var end = new Vector2(start.X, bottom);
                 Collect(room, start, end);
-                if (hits.Count == 0 || hits[0].Enter > 0 || hits[0].Face.Mode != NavAction.Walk) { continue; }
+                if (hits.Count == 0 || hits[0].Enter > 0 || hits[0].Face.Has(NavTag.Swim) ||
+                    !hits[0].Face.Has(NavTag.Walk | NavTag.Platform)) { continue; }
                 var from = hits[0].Face;
                 // Merge the entire continuous walking strip at the departure.
                 // Internal triangle edges in a staircase are not drop targets.
@@ -59,7 +60,7 @@ internal sealed partial class NavigationWorld
                         x > h.Rect.Left + origin.X && x < h.Rect.Right + origin.X);
                     if (below == null) { continue; }
                     end.Y -= below.Rect.Height;
-                    Collect(Geometry(RegionKey.Room(below), MinimumCharacterShape), start, end);
+                    Collect(Geometry(RegionKey.Room(below), MinimumCharacterShape with { StandingOffset = room.WalkOffset }), start, end);
                     if (hits.Count == 0) { continue; }
                     next = 0;
                 }
@@ -90,6 +91,30 @@ internal sealed partial class NavigationWorld
             }
             hits.Sort(static (a,b) => a.Enter.CompareTo(b.Enter));
         }
+    }
+
+    // A one-way platform may have no incoming path from a spawn. Only its
+    // actual occupant can use it as a departure, and only into the known mesh.
+    internal bool CanLeavePlatform(Face face, AgentShape shape, Vector2 start)
+    {
+        var room = face.Region;
+        if (!face.Has(NavTag.Walk | NavTag.Platform) || face.Has(NavTag.Swim) ||
+            shape.Actor is not { } actor || !shape.Walk || room.Obsolete ||
+            actor.CurrentHull != room.Key.Hull || Vector2.DistanceSquared(actor.WorldPosition,start) > 1)
+        { return false; }
+        var local = room.ToLocal(start);
+        if (!face.Island.Faces.Exists(f => f.Has(NavTag.Platform) &&
+            Vector2.DistanceSquared(f.Closest(local),local) < 1)) { return false; }
+        PreparePlatformDrops(room);
+        foreach (var source in room.Drops.Keys)
+        {
+            if (source.Island != face.Island) { continue; }
+            foreach (var exit in PlatformExits(source,shape))
+            {
+                if (exit.To.Island != face.Island && Reachable(exit.To,shape)) { return true; }
+            }
+        }
+        return false;
     }
 
     internal IEnumerable<Crossing> PlatformExits(Face face, AgentShape shape)
