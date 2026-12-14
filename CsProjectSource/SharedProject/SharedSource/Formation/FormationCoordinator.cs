@@ -1,4 +1,5 @@
 ﻿using Barotrauma;
+using HarmonyLib;
 using Microsoft.Xna.Framework;
 namespace PathFindingRework;
 
@@ -6,7 +7,10 @@ internal static class FormationCoordinator
 {
     private static readonly Dictionary<FormationGroup, FormationGroup.Group> groups = [];
     private static readonly Dictionary<Character, FormationSlot> slots = [];
+    private const double RefreshInterval = 0.2;
+    private const double PursuitGrace = 0.55;
     private static double next;
+    internal static bool Due => Timing.TotalTime >= next;
     internal static void Forget(Character actor)
     {
         slots.Remove(actor);
@@ -18,15 +22,42 @@ internal static class FormationCoordinator
     internal static IEnumerable<Vector2> Candidates(FormationSlot slot) =>
         groups.TryGetValue(slot.Key, out var group) ? group.Slots : Array.Empty<Vector2>();
 
+    // Keep an existing pursuit slot across brief target selection gaps. Guide
+    // still requires a live matching intent before it will steer the animal.
+    private static FormationGroup? GroupFor(Character actor)
+    {
+        if (actor.AIController is EnemyAIController { State: AIState.Idle } enemy &&
+            slots.TryGetValue(actor, out var old) && old.Key.Kind == FormationKind.Pursuit &&
+            old.PursuitUntil > Timing.TotalTime && old.Key.Team == actor.TeamID &&
+            old.Key.Target is not Character { IsDead: true } &&
+            (enemy.SelectedAiTarget == null || enemy.SelectedAiTarget.Entity == old.Key.Target))
+        { return old.Key; }
+        return FormationGroup.For(actor);
+    }
+
+    private static FormationSlot Assign(FormationGroup key, AvoidanceAgent m, int index, Vector2 position)
+    {
+        double until = 0;
+        if (key.Kind == FormationKind.Pursuit)
+        {
+            until = m.Actor.AIController is EnemyAIController { State: AIState.Idle }
+                ? slots.GetValueOrDefault(m.Actor).PursuitUntil : Timing.TotalTime + PursuitGrace;
+        }
+        return new(key, index, position, m.Radius * (key.Kind == FormationKind.Follow ? 0.5f : 2), until);
+    }
+
+    internal static bool TryActive(Character actor, out FormationSlot slot) =>
+        slots.TryGetValue(actor, out slot) && !slot.Key.Target.Removed && FormationGroup.For(actor) == slot.Key;
+
     internal static void Update(SpatialHash snapshot)
     {
         if (Timing.TotalTime < next) { return; }
         using var sample = new NavigationMetrics.Sample(NavigationMetrics.Formation);
-        next = Timing.TotalTime + 0.2;
+        next = Timing.TotalTime + RefreshInterval;
         foreach (var group in groups.Values) { group.Members.Clear(); }
         foreach (var m in snapshot.Agents.Values)
         {
-            if (!m.Active || FormationGroup.For(m.Actor) is not { } key || key.Target.Removed)
+            if (!m.Active || GroupFor(m.Actor) is not { } key || key.Target.Removed)
             { slots.Remove(m.Actor); continue; }
             if (!groups.TryGetValue(key, out var group)) { groups.Add(key, group = new()); }
             group.Members.Add(m);
@@ -46,7 +77,7 @@ internal static class FormationCoordinator
                     Reachable(m, group.Slots[old.Index]))
                 {
                     group.Used.Add(old.Index);
-                    slots[m.Actor] = old with { Position = group.Slots[old.Index] };
+                    slots[m.Actor] = Assign(key, m, old.Index, group.Slots[old.Index]);
                 }
                 else { slots.Remove(m.Actor); }
             }
@@ -55,7 +86,7 @@ internal static class FormationCoordinator
                 if (slots.ContainsKey(m.Actor)) { continue; }
                 int best = -1;
                 float score = float.PositiveInfinity;
-                var env = m.Actor.CurrentHull != null && m.Actor.AIController is HumanAIController human ?
+                var env = NavigationSettings.Environment && m.Actor.CurrentHull != null && m.Actor.AIController is HumanAIController human ?
                     new EnvironmentEvaluator(human) : null;
                 for (int i = 0; i < group.Slots.Count; i++)
                 {
@@ -70,9 +101,7 @@ internal static class FormationCoordinator
                 }
                 if (best < 0) { continue; }
                 group.Used.Add(best);
-                float approach = m.Actor.AIController is HumanAIController hAI ?
-                    hAI.ObjectiveManager.GetLastActiveObjective<AIObjectiveGoTo>()?.CloseEnough ?? 0 : m.Radius * 2;
-                slots[m.Actor] = new(key, best, group.Slots[best], approach);
+                slots[m.Actor] = Assign(key, m, best, group.Slots[best]);
             }
         }
     }
@@ -82,19 +111,44 @@ internal static class FormationCoordinator
 
     internal static Vector2 Guide(AvoidanceAgent m, Vector2 preferred)
     {
-        if (!slots.TryGetValue(m.Actor, out var slot) || slot.Key.Target.Removed ||
-            slot.Key.Kind != FormationKind.Swarm && m.Actor.AIController is EnemyAIController enemy &&
-            enemy.SelectedAiTarget?.Entity != slot.Key.Target) { return preferred; }
+        if (!TryActive(m.Actor, out var slot)) { return preferred; }
         var offset = slot.Position - m.Position;
         float dist = offset.Length();
-        if (dist <= 1) { return preferred; }
-        if (slot.Key.Kind != FormationKind.Swarm)
+        if (slot.Key.Kind == FormationKind.Follow)
         {
-            float range = Vector2.Distance(slot.Key.Target.WorldPosition, m.Position);
-            if (range <= slot.Approach || range > Math.Max(650, slot.Approach * 2) ||
-                slot.Key.Kind == FormationKind.Pursuit && dist < m.Radius) { return preferred; }
+            // Keep long-range navigation and slow down near the slot.
+            if (dist > 650) { return preferred; }
+            if (dist <= slot.Approach) { return Vector2.Zero; }
+            return offset / dist * Math.Min(preferred.Length(), dist / (float)RefreshInterval);
         }
-        if (Vector2.Dot(offset, preferred) < 0 && slot.Key.Kind != FormationKind.Swarm) { return preferred; }
-        return Vector2.Lerp(preferred, offset / dist * preferred.Length(), slot.Key.Kind == FormationKind.Swarm ? 0.35f : 0.65f);
+        if (dist <= 1) { return preferred; }
+        if (slot.Key.Kind == FormationKind.Swarm)
+        {
+            // Preserve local flocking near the slot, but let stragglers turn back.
+            float weight = MathHelper.Lerp(0.35f, 0.6f, Math.Clamp((dist / slot.Approach - 1) / 2, 0, 1));
+            return Vector2.Lerp(preferred, offset / dist * preferred.Length(), weight);
+        }
+        float range = Vector2.Distance(slot.Key.Target.WorldPosition, m.Position);
+        if (range <= slot.Approach || range > Math.Max(650, slot.Approach * 2) ||
+            dist < m.Radius || Vector2.Dot(offset, preferred) < 0)
+        {
+            return preferred;
+        }
+        return Vector2.Lerp(preferred, offset / dist * preferred.Length(), 0.65f);
+    }
+}
+
+// Native follow distance grows with crew size. Only use slot arrival for the
+// current swimming order, never while fetching equipment or crossing an airlock.
+[HarmonyPatch(typeof(AIObjectiveGoTo), nameof(AIObjectiveGoTo.IsCloseEnough), MethodType.Getter)]
+internal static class FollowArrival
+{
+    static void Postfix(AIObjectiveGoTo __instance, ref bool __result)
+    {
+        if (!NavigationSettings.Avoidance || !__instance.IsFollowOrder ||
+            __instance.objectiveManager.CurrentObjective != __instance ||
+            !FormationCoordinator.TryActive(__instance.character, out var slot) ||
+            !AvoidanceAgent.Autonomous(__instance.character)) { return; }
+        __result = Vector2.DistanceSquared(__instance.character.WorldPosition, slot.Position) <= slot.Approach * slot.Approach;
     }
 }

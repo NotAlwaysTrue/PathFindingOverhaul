@@ -47,8 +47,12 @@ internal static class AvoidanceWorld
     private static void Postfix(Character __instance, ref Vector2 __result)
     {
         var c = __instance;
-        if (__result == Vector2.Zero || GameMain.NetworkMember?.IsClient == true || !NavigationWorld.Instance.Frozen ||
+        if (!NavigationSettings.Avoidance || GameMain.NetworkMember?.IsClient == true || !NavigationWorld.Instance.Frozen ||
             !AvoidanceAgent.Autonomous(c)) { return; }
+        // A follower can already be inside vanilla's stopping radius before the
+        // first slot assignment. Refresh its slot without inventing movement.
+        if (__result == Vector2.Zero && (!FormationCoordinator.Due ||
+            c.AIController is not HumanAIController || FormationGroup.For(c) == null)) { return; }
         using var timing = new SimulationTime.Section();
         var state = states.GetOrCreateValue(c);
         var desired = ConvertUnits.ToDisplayUnits(__result);
@@ -64,7 +68,7 @@ internal static class AvoidanceWorld
             using (new NavigationMetrics.Sample(NavigationMetrics.Solving)) { hash.Capture(); }
             FormationCoordinator.Update(hash);
         }
-        if (!hash.Agents.TryGetValue(c, out var self) || !self.Active) { return; }
+        if (__result == Vector2.Zero || !hash.Agents.TryGetValue(c, out var self) || !self.Active) { return; }
         using var sample = new NavigationMetrics.Sample(NavigationMetrics.Solving);
         state.Next = Timing.TotalTime + 1.0 / 30 - 1e-6;
         state.Preferred = desired;

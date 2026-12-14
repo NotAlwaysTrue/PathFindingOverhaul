@@ -48,7 +48,7 @@ internal sealed class CombatCost
     private static void Postfix(HumanAIController __instance, Character attacker)
     {
         var c = __instance.Character;
-        if (GameMain.NetworkMember?.IsClient == true || c.CurrentHull is not Hull room ||
+        if (!NavigationSettings.Environment || GameMain.NetworkMember?.IsClient == true || c.CurrentHull is not Hull room ||
             attacker == null || __instance.IsFriendly(attacker)) { return; }
         // A hit reveals the position of the victim, not the hidden attacker.
         observers.GetOrCreateValue(c).Remember(room, c.WorldPosition, null);

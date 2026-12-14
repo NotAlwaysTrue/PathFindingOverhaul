@@ -64,7 +64,10 @@ internal sealed partial class NavigationWorld
 [HarmonyPatch(typeof(DockingPort), nameof(DockingPort.Lock))]
 internal static class DockingPassageLocked
 {
-    static void Postfix(DockingPort __instance) => NavigationWorld.Instance.ConnectDockingPassage(__instance);
+    static void Postfix(DockingPort __instance)
+    {
+        if (NavigationSettings.Core) { NavigationWorld.Instance.ConnectDockingPassage(__instance); }
+    }
 }
 
 [HarmonyPatch(typeof(Hull), nameof(Hull.Remove))]
@@ -103,6 +106,6 @@ internal static class ReturnThroughDockingPassage
     }
 
     private static Submarine? ReturnFrame(Character character, AIObjectiveReturn objective) =>
-        character.Submarine == objective.Target && NavigationWorld.Instance.IsDockingPassage(character.CurrentHull)
+        NavigationSettings.Crew && character.Submarine == objective.Target && NavigationWorld.Instance.IsDockingPassage(character.CurrentHull)
             ? null : character.Submarine;
 }

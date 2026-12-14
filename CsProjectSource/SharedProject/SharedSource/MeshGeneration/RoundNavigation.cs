@@ -116,7 +116,7 @@ internal sealed partial class NavigationWorld
 
     internal void PrepareRound()
     {
-        if (Level.Loaded is not Level loaded) { return; }
+        if (!NavigationSettings.Core || Level.Loaded is not Level loaded) { return; }
         if (frozen && level == loaded) { return; }
         PrepareMeshes(loaded,null,LevelSeaBounds(loaded));
     }
@@ -134,7 +134,7 @@ internal sealed partial class NavigationWorld
 #if CLIENT
     internal void PrepareEditorTest(Submarine main)
     {
-        if (frozen && editorTestSub == main) { return; }
+        if (!NavigationSettings.Core || frozen && editorTestSub == main) { return; }
         var low = main.WorldPosition;
         var high = low;
         foreach (var sub in Submarine.Loaded)
@@ -208,7 +208,10 @@ internal sealed partial class NavigationWorld
     {
         InvalidateOutsideGaps();
         Navigator.PrepareSearch();
-        foreach (var room in bakedPassages.Keys) { EnvironmentCostWorld.Get(room); }
+        if (NavigationSettings.Environment)
+        {
+            foreach (var room in bakedPassages.Keys) { EnvironmentCostWorld.Get(room); }
+        }
         var profiles = new HashSet<AgentShape>();
         void Include(AgentShape shape)
         {
@@ -237,7 +240,7 @@ internal sealed partial class NavigationWorld
             }
         }
         PreparedProfiles = profiles.Count;
-        AvoidanceWorld.Prepare();
+        if (NavigationSettings.Avoidance) { AvoidanceWorld.Prepare(); }
     }
 
     private void PrepareProfile(TileBounds bounds, AgentShape shape)
@@ -395,6 +398,10 @@ internal sealed partial class NavigationWorld
 [HarmonyPatch(typeof(GameSession),nameof(GameSession.StartRound),typeof(LevelData),typeof(bool))]
 internal static class RoundNavigation
 {
-    static void Prefix() => NavigationCompilation.Start();
+    static void Prefix()
+    {
+        NavigationSettings.BeginRound();
+        if (NavigationSettings.Core) { NavigationCompilation.Start(); }
+    }
     static void Postfix() => NavigationWorld.Instance.PrepareRound();
 }

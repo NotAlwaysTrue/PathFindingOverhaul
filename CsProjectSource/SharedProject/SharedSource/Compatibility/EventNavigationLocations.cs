@@ -60,7 +60,7 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Candidates(SpawnAction.SpawnLocationType location, SpawnType? type)
         {
-            if (Level.Loaded is not { Generating: false } level) { return WayPoint.WayPointList; }
+            if (!NavigationSettings.Core || Level.Loaded is not { Generating: false } level) { return WayPoint.WayPointList; }
             var result = EventMarkers();
             if (type != SpawnType.Path && result.Any(w => SpawnAction.IsValidSubmarineType(location, w.Submarine) &&
                 (!type.HasValue || w.SpawnType == type))) { return result; }
@@ -115,7 +115,7 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Candidates(MonsterEvent ev)
         {
-            if (ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return WayPoint.WayPointList; }
+            if (!NavigationSettings.Creatures || ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return WayPoint.WayPointList; }
             var result = EventMarkers();
             foreach (var tunnel in Level.Loaded.Tunnels)
             {
@@ -142,7 +142,7 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Locations(Level.Tunnel tunnel)
         {
-            if (tunnel.WayPoints.Count > 0 || tunnel.Nodes.Count == 0) { return tunnel.WayPoints; }
+            if (!NavigationSettings.Core || tunnel.WayPoints.Count > 0 || tunnel.Nodes.Count == 0) { return tunnel.WayPoints; }
             int start = Rand.Range(0, tunnel.Nodes.Count, Rand.RandSync.Unsynced);
             var nodes = tunnel.Nodes.Skip(start).Concat(tunnel.Nodes.Take(start));
             return FromTunnel(tunnel, nodes) is WayPoint point ? [point] : [];

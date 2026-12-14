@@ -33,7 +33,7 @@ internal sealed class EnvironmentReview
     }
 
     internal static void TryImprove(IndoorsSteeringManager manager, SteeringPath path, Vector2 goal, float width,
-        Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool visible, float outside, bool crouching)
+        Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool visible, float outside, RouteRecord route)
     {
         var actor = manager.character;
         if (actor?.AIController is not HumanAIController || actor.CurrentHull == null || actor.IsClimbing ||
@@ -44,6 +44,7 @@ internal sealed class EnvironmentReview
         if (Timing.TotalTime < review.next) { return; }
         using var timing = new SimulationTime.Section();
         review.next = Timing.TotalTime + 0.5;
+        bool crouching = route.Shape.Crouches;
         var policy = new QueryPolicy(manager.PathFinder, actor.Submarine, width, outside, start, end, filter, crouching);
         if (policy.Environment is not { } env) { return; }
         bool initial = review.profile.Actor == null;
@@ -71,9 +72,22 @@ internal sealed class EnvironmentReview
         review.watchAlternatives |= old.Environment.Total > 0;
         bool periodic = Timing.TotalTime >= review.checkAlternatives;
         if (initial || periodic) { review.checkAlternatives = Timing.TotalTime + 4; }
-        float delta = Math.Abs(old.Environment.Total - review.previous);
+        float delta = old.Environment.Total - review.previous;
         review.previous = old.Environment.Total;
-        if (initial || !periodic && delta < 0.15f * Math.Max(1, old.Total) || !FrameBudget.Available) { return; }
+        if (initial || !FrameBudget.Available) { return; }
+        float threshold = 0.15f * Math.Max(1, old.Total);
+        if (route.HasContinuation)
+        {
+            // A full alternative has a different destination from this leg.
+            // Replan on increased exposure instead of comparing unequal costs.
+            if (changed && delta >= threshold)
+            {
+                NavigationMetrics.Replans++;
+                RouteInvalidation.Discard(manager);
+            }
+            return;
+        }
+        if (!periodic && Math.Abs(delta) < threshold) { return; }
         NavigationMetrics.Replans++;
         var alternative = Navigator.Find(manager.PathFinder, actor.SimPosition, goal, actor.Submarine, width,
             start, end, filter, outside, actor.CurrentHull, visible, "Environment", currentStairs: actor.AnimController.Stairs, currentPath: path);

@@ -16,7 +16,7 @@ internal static class LocalDiagnostics
     {
         Vector2 origin = actor.WorldPosition;
         byte[] grid = [];
-        if (actor.AIController is HumanAIController human)
+        if (NavigationSettings.Environment && actor.AIController is HumanAIController human)
         {
             var env = new EnvironmentEvaluator(human);
             grid = new byte[Columns * Rows * 4];

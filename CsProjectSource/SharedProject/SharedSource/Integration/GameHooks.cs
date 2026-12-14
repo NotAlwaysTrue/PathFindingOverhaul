@@ -17,40 +17,45 @@ internal static class CommandObjectivePriority
     {
         var order = AccessTools.PropertyGetter(typeof(AIObjectiveManager),nameof(AIObjectiveManager.CurrentOrder));
         var priority = AccessTools.PropertyGetter(typeof(AIObjective),nameof(AIObjective.Priority));
-        var rank = AccessTools.DeclaredMethod(typeof(CommandObjectivePriority),nameof(SelectionPriority));
+        var score = AccessTools.DeclaredMethod(typeof(CommandObjectivePriority), nameof(SelectionScore));
         bool readingOrder = false, patched = false;
         foreach (var instruction in instructions)
         {
             if (!patched && readingOrder && instruction.Calls(priority))
             {
-                // Change only the order-versus-autonomy comparison. Keep
-                // manual order sorting, selection events and priority values.
+                // Substitute only the score used against the top autonomous task.
+                // Vanilla still ranks orders and handles ties, selection events and sync.
                 instruction.opcode = OpCodes.Call;
-                instruction.operand = rank;
+                instruction.operand = score;
                 patched = true;
             }
             readingOrder = instruction.Calls(order);
             yield return instruction;
         }
-        if (!patched) { PathFindingRework.Console.NewMessage("PathFindingRework could not locate the AI order priority comparison."); }
+        if (!patched) { PathFindingRework.Console.NewMessage("PathFindingRework could not locate the AI order priority comparison. Using vanilla priorities."); }
     }
 
-    private static float SelectionPriority(AIObjective order)
+    private static float SelectionScore(AIObjective order)
     {
+        if (!NavigationSettings.Core || order.objectiveManager.ForcedOrder != null || !order.character.IsOnPlayerTeam)
+        { return order.Priority; }
         if (!(order.Priority > 0) || order.Abandon || !order.IsAllowed ||
             order is AIObjectiveGoTo { Target: null or Entity { Removed: true } } or
                 AIObjectiveGoTo { IgnoreIfTargetDead: true, Target: Character { IsDead: true } } ||
             order.IsCompleted || order.Abandon || !order.CanBeCompleted)
         { return float.NegativeInfinity; }
-        return float.PositiveInfinity;
+        return NavigationSettings.OrderScore;
     }
 }
 
 [HarmonyPatch(typeof(PathFinder), MethodType.Constructor, typeof(List<WayPoint>), typeof(bool))]
 internal static class FinderConstructor
 {
-    // Let the original constructor initialize its private state without subscribing to map entities.
-    static void Prefix(ref List<WayPoint> wayPoints) => wayPoints = [];
+    // Only skip graph construction when every possible owner uses the mesh.
+    static void Prefix(ref List<WayPoint> wayPoints, bool isCharacter)
+    {
+        if (isCharacter ? NavigationSettings.Creatures : NavigationSettings.Autopilot) { wayPoints = []; }
+    }
 }
 
 [HarmonyPatch(typeof(PathFinder), nameof(PathFinder.FindPath), typeof(Vector2), typeof(Vector2), typeof(Submarine),
@@ -62,8 +67,11 @@ internal static class FinderHook
         Func<PathNode, bool> startNodeFilter, Func<PathNode, bool> endNodeFilter, Func<PathNode, bool> nodeFilter,
         bool checkVisibility, float outsideNodePenalty, Hull startHull, Structure currentStairs, SteeringPath currentPath, ref SteeringPath __result)
     {
+        if (!NavigationSettings.UseMesh(__instance)) { return true; }
+        bool steering = RouteInvalidation.TakeSteeringQuery(__instance, start, end, currentPath);
         __result = Navigator.Find(__instance, start, end, hostSub, minGapSize, startNodeFilter, endNodeFilter, nodeFilter,
-            outsideNodePenalty, startHull, checkVisibility, errorMsgStr ?? "Path query", currentStairs: currentStairs, currentPath: currentPath);
+            outsideNodePenalty, startHull, checkVisibility, errorMsgStr ?? "Path query", currentStairs: currentStairs,
+            currentPath: currentPath, allowSegments: steering);
         return false;
     }
 }
@@ -82,6 +90,7 @@ internal static class LegacyOutdoorGraph
 {
     static bool Prefix(Submarine __instance)
     {
+        if (!NavigationSettings.Creatures || !NavigationSettings.Autopilot) { return true; }
         __instance.outdoorNodes = [];
         return false;
     }
@@ -90,6 +99,32 @@ internal static class LegacyOutdoorGraph
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CalculateSteeringSeek")]
 internal static class RouteInvalidation
 {
+    // Only the movement call can consume a partial path. Task feasibility
+    // checks and nested queries from callbacks must receive complete paths.
+    [ThreadStatic] private static IndoorsSteeringManager? seeking;
+
+    internal static bool TakeSteeringQuery(PathFinder finder, Vector2 start, Vector2 end, SteeringPath? current)
+    {
+        if (seeking is not { } manager || manager.PathFinder != finder || manager.CurrentPath != current ||
+            manager.currentTargetPos != end || manager.character.SimPosition != start) { return false; }
+        seeking = null;
+        return true;
+    }
+
+    static void Finalizer(IndoorsSteeringManager? __state) => seeking = __state;
+
+    static void Postfix(IndoorsSteeringManager __instance)
+    {
+        // Native steering can advance several nodes in one update. Keep a
+        // handoff visible as pending until the next budgeted seek replaces it.
+        if (__instance.CurrentPath is { Finished: true, Unreachable: false } path &&
+            Navigator.Routes.TryGetValue(path,out var route) && route.HasContinuation)
+        {
+            path.SkipToNode(path.Nodes.Count - 1);
+            __instance.findPathTimer = -1;
+        }
+    }
+
     private sealed class Retry
     {
         internal Hull? Room;
@@ -110,8 +145,11 @@ internal static class RouteInvalidation
 
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result, Vector2 target, float minGapSize,
         Func<PathNode,bool>? startNodeFilter, Func<PathNode,bool>? endNodeFilter, Func<PathNode,bool>? nodeFilter,
-        bool checkVisibility, float outsideNodePenalty)
+        bool checkVisibility, float outsideNodePenalty, out IndoorsSteeringManager? __state)
     {
+        __state = seeking;
+        seeking = null;
+        if (!NavigationSettings.UseMesh(__instance.character)) { return true; }
         var previous = __instance.CurrentPath;
         if (previous != null && Navigator.Routes.TryGetValue(previous,out var route))
         {
@@ -120,10 +158,25 @@ internal static class RouteInvalidation
                 Discard(__instance);
                 previous = null;
             }
-            else if (route.BlockedDoor == null)
+            else if (route.HasContinuation && !previous.Unreachable &&
+                (Vector2.DistanceSquared(target,__instance.currentTargetPos) > 1 ||
+                 !route.ContinueSegment(previous,__instance.character)))
             {
-                EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
-                    checkVisibility,outsideNodePenalty,route.Shape.Crouches);
+                // At the last node vanilla always accepts the replacement.
+                // Keep the true target and use this tick's filters and origin.
+                if (!previous.IsAtEndNode) { __instance.ResetPath(); previous = null; }
+                __instance.findPathTimer = -1;
+            }
+            else
+            {
+                if (route.HasContinuation && !previous.Unreachable)
+                { __instance.findPathTimer = Math.Max(__instance.findPathTimer,0); }
+                if (NavigationSettings.Environment && route.BlockedDoor == null)
+                {
+                    EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
+                        checkVisibility,outsideNodePenalty,route);
+                    previous = __instance.CurrentPath;
+                }
             }
         }
         if (!FrameBudget.Available && __instance.findPathTimer <= 0)
@@ -149,6 +202,12 @@ internal static class RouteInvalidation
             retry.Next = Timing.TotalTime + 0.25;
             retry.Pending = false;
         }
+        // Never let a periodic cost comparison pit a short leg against an
+        // existing complete route. Only segment mandatory replacements.
+        if (__instance.character?.AIController is HumanAIController && __instance.findPathTimer < 0 &&
+            (previous == null || previous.Unreachable || previous.IsAtEndNode ||
+             __instance.character.Params.PathFinderPriority > 0.5f && Vector2.DistanceSquared(target,__instance.currentTargetPos) > 1))
+        { seeking = __instance; }
         return true;
     }
 }
@@ -534,7 +593,7 @@ internal static class GeometryQueue
 {
     static void Postfix()
     {
-        NavigationWorld.Instance.RebuildPending();
+        if (NavigationSettings.Core) { NavigationWorld.Instance.RebuildPending(); }
     }
 }
 
@@ -686,6 +745,7 @@ internal static class GeometryChanged
     static void Postfix(MapEntity __instance) => Invalidate(__instance);
     private static void Invalidate(MapEntity entity)
     {
+        if (!NavigationSettings.Core) { return; }
         if (entity is Item item && item.GetComponent<Ladder>() == null && item.GetComponent<Door>() == null &&
             item.GetComponent<SelectiveColliderComponent>() == null && item.body?.FarseerBody?.BodyType != BodyType.Static) { return; }
         NavigationWorld.Instance.Invalidate(entity);
@@ -701,6 +761,7 @@ internal static class ExploreCandidates
 
     private static List<WayPoint> Candidates(AIObjectiveExploreOutside objective)
     {
+        if (!NavigationSettings.Crew) { return WayPoint.WayPointList; }
         var c = objective.character;
         var result = new List<WayPoint>();
         var shape = AgentShape.ForCharacter(c.AIController);
@@ -722,7 +783,7 @@ internal static class RandomPathLocation
 {
     static bool Prefix(SpawnType spawnType, JobPrefab assignedJob, Submarine sub, bool useSyncedRand, string spawnPointTag, bool ignoreSubmarine, ref WayPoint? __result)
     {
-        if (spawnType != SpawnType.Path || assignedJob != null || !string.IsNullOrEmpty(spawnPointTag)) { return true; }
+        if (!NavigationSettings.Core || spawnType != SpawnType.Path || assignedJob != null || !string.IsNullOrEmpty(spawnPointTag)) { return true; }
         var faces = new List<Face>();
         var rng = useSyncedRand ? Rand.RandSync.ServerAndClient : Rand.RandSync.Unsynced;
         if (sub == null && Level.Loaded is Level l && l.Tunnels.Count > 0)

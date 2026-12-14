@@ -1,5 +1,6 @@
 ﻿using System.Runtime.CompilerServices;
 using System.Reflection;
+using System.Reflection.Emit;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using FarseerPhysics;
@@ -64,8 +65,35 @@ internal static class PathViews
 
 internal readonly record struct RoutePoint(Region Region, Vector2 World, Gap? Gap = null);
 
+// Charge once when a face's exits are built, not once per incoming label.
+// Rebuilding a face for a different posture or a door retry costs another unit.
+internal sealed class SearchBudget(bool character, bool localSwimProbe = false)
+{
+    internal const int CharacterFaceLimit = 512;
+    // Helm and level-progress queries can span the entire ocean map.
+    private readonly int faces = character ? CharacterFaceLimit : 16384;
+    private int expanded;
+    private int visits = localSwimProbe ? 128 : int.MaxValue;
+    internal bool Exhausted => expanded >= faces || visits == 0;
+    internal bool TryVisit()
+    {
+        if (visits == 0) { return false; }
+        visits--;
+        return true;
+    }
+    internal bool TryExpand()
+    {
+        if (expanded >= faces) { return false; }
+        expanded++;
+        return true;
+    }
+    internal string Failure => visits == 0 ? "Local swim probe reached its search limit" :
+        $"Search reached the limit of {faces} triangle faces";
+}
+
 internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float width, float outside,
-    Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool crouching = false)
+    Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool crouching = false,
+    SearchBudget? budget = null)
 {
     private Dictionary<RoutePoint, PathNode>? views;
     private static readonly MethodInfo HelmPenalty = AccessTools.DeclaredMethod(typeof(Steering), "GetNodePenalty");
@@ -81,7 +109,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private readonly bool vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
     private readonly MovementRates? movement = GetMovementRates(finder, crouching);
     private EnvironmentEvaluator? evaluator;
-    internal EnvironmentEvaluator? Environment => evaluator ?? (movement.HasValue && NativeActor?.AIController is HumanAIController human
+    private bool UsesCrewRates => movement.HasValue && NativeActor?.AIController is HumanAIController;
+    internal EnvironmentEvaluator? Environment => evaluator ?? (NavigationSettings.Environment && movement.HasValue && NativeActor?.AIController is HumanAIController human
         ? evaluator = new(human) : null);
     internal bool EstimatesTravelTime => movement.HasValue;
     internal bool DistanceOnly => vanillaHelm && filter == null && finder.GetSingleNodePenalty == null;
@@ -89,7 +118,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool CanWalkDirectlyUp => vanillaCharacter &&
         finder.GetNodePenalty?.Target is IndoorsSteeringManager { character.AnimController: HumanoidAnimController { CanWalk: true } };
     internal float GapWidth => width;
-    internal bool LocalSwimProbe { get; init; }
+    internal SearchBudget Budget { get; } = budget ?? new(finder.isCharacter);
+    internal bool AllowSegments { get; set; }
     internal string? BlockedReason { get; private set; }
 
     private static bool UsesNativePenalty(Delegate? callback, MethodInfo method) =>
@@ -153,7 +183,33 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     // Movement permissions are resolved before the query. A caller's explicit
     // restriction also applies to exterior nodes, including task prechecks.
-    private bool PassesFilter(RoutePoint point) => filter == null || filter(View(point));
+    private bool PassesFilter(RoutePoint point) => filter == null ||
+        (InsideOnly ? point.Region.Key.Hull != null : filter(View(point)));
+
+    // AIObjectiveGoTo often supplies only n => n.Waypoint.CurrentHull != null.
+    // Match the entire predicate, not the compiler-generated lambda number.
+    // ExtraNodeFilter, multicast delegates and patched methods keep their callbacks.
+    private static readonly MethodInfo CurrentHull = AccessTools.PropertyGetter(typeof(WayPoint),nameof(WayPoint.CurrentHull));
+    private static MethodInfo? insidePredicate;
+    private bool? insideOnly;
+    private bool InsideOnly => insideOnly ??= IsInsidePredicate(filter);
+
+    private static bool IsInsidePredicate(Func<PathNode,bool>? predicate)
+    {
+        if (predicate == null || predicate.Method.DeclaringType?.DeclaringType != typeof(AIObjectiveGoTo) ||
+            predicate.GetInvocationList().Length != 1) { return false; }
+        var method = predicate.Method;
+        if (Harmony.GetPatchInfo(method)?.Owners.Any() == true || Harmony.GetPatchInfo(CurrentHull)?.Owners.Any() == true)
+        { return false; }
+        if (method == insidePredicate) { return true; }
+        var code = PatchProcessor.GetOriginalInstructions(method);
+        if (code.Count != 6 || code[0].opcode != OpCodes.Ldarg_1 ||
+            !code[1].LoadsField(AccessTools.Field(typeof(PathNode),nameof(PathNode.Waypoint))) ||
+            !code[2].Calls(CurrentHull) || code[3].opcode != OpCodes.Ldnull ||
+            code[4].opcode != OpCodes.Cgt_Un || code[5].opcode != OpCodes.Ret) { return false; }
+        insidePredicate = method;
+        return true;
+    }
 
     private bool Allowed(RoutePoint n) => PassesFilter(n) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);
@@ -164,7 +220,11 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private Dictionary<(Gap Gap, int Side), float?>? doorCosts;
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
-    private bool CanUseShortcut => NativeActor != null && filter == null && NativeNodes;
+
+    // A direct crouch stays in one hull, satisfying GoTo's inside-only
+    // predicate. Keep other filtered queries on the full search.
+    private bool CanUseShortcut(bool forCrouch) => NativeActor != null &&
+        (filter == null || forCrouch && InsideOnly) && NativeNodes;
 
     internal bool CanApproachBlockedDoors => NativeActor?.AIController is HumanAIController && NativeNodes;
 
@@ -177,8 +237,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     // tall ascents, frame transitions, filters and patched predicates.
     // An end predicate must see the actual endpoint in each posture.
     internal bool HasEndFilter => end != null;
-    internal bool PlainInterior => end == null && filter == null && NativeInterior;
-    private bool NativeInterior => nativeInterior ??= NativeActor != null && NativeNodes && Environment != null &&
+    internal bool PlainInterior => (filter == null && end == null || InsideOnly) && NativeInterior;
+    private bool NativeInterior => nativeInterior ??= NativeActor != null && NativeNodes && UsesCrewRates &&
         (start == null || start.Target == finder.GetNodePenalty?.Target && UsesNativePenalty(start, StartSide)) &&
         Harmony.GetPatchInfo(BlockTest)?.Owners.Any() != true &&
         Harmony.GetPatchInfo(Traversable)?.Owners.Any() != true;
@@ -260,10 +320,11 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // Both endpoints are on the crouched support layer. The
         // environment review must see hazards encountered in either posture.
         var delta = to.World - from.World;
-        if (filter != null || !NativeInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
+        if (!CanUseShortcut(forCrouch:true) || !NativeInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
         { return float.PositiveInfinity; }
         var low = new QueryPolicy(finder,frame,width,outside,start,end,filter,crouching:true) { evaluator = Environment };
-        if (end != null && (!low.Endpoint(from.Region,from.World,true) || !low.Endpoint(to.Region,to.World,false)))
+        if (start != null && !low.Endpoint(from.Region,from.World,true) ||
+            end != null && !low.Endpoint(to.Region,to.World,false))
         { return float.PositiveInfinity; }
         float cost = low.DirectCost(from,to);
         // A penalized segment may have a safer crouching detour. Leave that
@@ -274,7 +335,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     internal float DirectCost(RoutePoint from, RoutePoint to)
     {
-        if (!CanUseShortcut || NativeActor is not { AnimController.CanWalk: true } actor ||
+        if (!CanUseShortcut(crouching) || NativeActor is not { AnimController.CanWalk: true } actor ||
             from.Region != to.Region || from.Region.Key.Hull == null || from.Gap != null || to.Gap != null)
         { return float.PositiveInfinity; }
         var action = EnvironmentAction(from,to);
@@ -384,7 +445,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         { BlockedReason = "Movement or edge callback rejected passage"; return float.PositiveInfinity; }
         // The vanilla edge callback has already enforced the movement veto. Its
         // water/fire charges and vertical travel are replaced by the integral.
-        if (Environment != null && a.Region.Key.Hull != null) { penalty = singleCost; }
+        if (UsesCrewRates && a.Region.Key.Hull != null) { penalty = singleCost; }
         var result = new RouteCost();
         Accumulate(sourceView?.Waypoint, destinationView?.Waypoint, a.Region.Key.Hull, b.Region.Key.Hull,
             a.World,b.World,exposure,ref result);
@@ -395,7 +456,15 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         bool climb, ref RouteCost result)
     {
         float dry = climb ? b.Y < a.Y ? rates.Descend : rates.Climb : rates.Walk;
-        Environment!.Integrate(room,a,b,distance,dry,climb ? dry : rates.Swim,ref result);
+        float swim = climb ? dry : rates.Swim;
+        if (Environment is { } env)
+        {
+            env.Integrate(room,a,b,distance,dry,swim,ref result);
+            return;
+        }
+        // Water still changes travel speed when exposure scoring is disabled.
+        float wet = room.WaterVolume > 0 ? FloodingCost.Fraction(a.Y,b.Y,room.WorldSurface) : 0;
+        result.Travel += distance * ((1 - wet) / dry + wet / swim);
     }
 
     private void IntegratePassage(Hull? origin, Hull? endRoom, Vector2 a, Vector2 b, float distance,
@@ -407,9 +476,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         float dry = climb ? b.Y < a.Y ? rates.Descend : rates.Climb : rates.Walk;
         float wet = climb ? dry : rates.Swim;
         Vector2 mid = (a+b)*0.5f;
-        if (origin != null) { Environment!.Integrate(origin,a,mid,distance/2,dry,wet,ref result); }
+        if (origin != null) { IntegrateRoom(origin,a,mid,distance/2,rates,climb,ref result); }
         else { result.Travel += distance/(2*wet); }
-        if (endRoom != null) { Environment!.Integrate(endRoom,mid,b,distance/2,dry,wet,ref result); }
+        if (endRoom != null) { IntegrateRoom(endRoom,mid,b,distance/2,rates,climb,ref result); }
         else { result.Travel += distance/(2*wet); }
     }
 
@@ -426,7 +495,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         {
             bool climb = Math.Abs(b.Y-a.Y)>0.01f && from?.Ladders is { } ladder && ladder == to?.Ladders &&
                 NativeActor is { CanClimb: true } actor && CanUseLadder(ladder,actor);
-            if (Environment != null && (origin != null || endRoom != null))
+            if (UsesCrewRates && (origin != null || endRoom != null))
             {
                 IntegratePassage(origin,endRoom,a,b,distance,rates,climb,ref result);
             }

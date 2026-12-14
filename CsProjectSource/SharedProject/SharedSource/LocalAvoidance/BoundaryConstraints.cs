@@ -33,7 +33,10 @@ internal sealed class BoundaryConstraints
         self = agent; solver = output; speed = preferred.Length(); desired = preferred;
         frame = ConvertUnits.ToDisplayUnits(agent.Actor.Submarine?.Velocity ?? Vector2.Zero);
         float reach = agent.Radius + 1.2f * (speed + frame.Length());
-        bool checkCharacters = false;
+        // Swimmers normally pass through other character colliders. Peers in
+        // the same formation should still give each other room to manoeuvre.
+        bool inFormation = FormationCoordinator.TryActive(agent.Actor, out var slot);
+        bool checkCharacters = inFormation;
         foreach (var f in agent.Body.FixtureList)
         {
             if (f.CollisionGroup > 0 || (f.CollidesWith & hash.CharacterCategories) != 0) { checkCharacters = true; break; }
@@ -43,6 +46,12 @@ internal sealed class BoundaryConstraints
         foreach (var other in candidates)
         {
             if (other.Actor == agent.Actor || other.Actor.Submarine != agent.Actor.Submarine) { continue; }
+            if (inFormation && other.Active && other.Actor.CurrentHull == agent.Actor.CurrentHull &&
+                FormationCoordinator.TryActive(other.Actor, out var peer) && peer.Key == slot.Key)
+            {
+                Add(other.Position, other.Velocity - frame, other.Radius, 0.5f, other.Actor.ID);
+                continue;
+            }
             foreach (var f in other.Body.FixtureList)
             {
                 if (!CollisionFilter.Blocks(self, f, 0, preferred.Y)) { continue; }

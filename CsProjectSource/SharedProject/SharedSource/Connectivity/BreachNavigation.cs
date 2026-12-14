@@ -215,5 +215,8 @@ internal sealed partial class NavigationWorld
 [HarmonyPatch(typeof(Structure), "UpdateSections")]
 internal static class WallBreachChanged
 {
-    static void Postfix(Structure __instance) => NavigationWorld.Instance.WallSectionsChanged(__instance);
+    static void Postfix(Structure __instance)
+    {
+        if (NavigationSettings.Core) { NavigationWorld.Instance.WallSectionsChanged(__instance); }
+    }
 }

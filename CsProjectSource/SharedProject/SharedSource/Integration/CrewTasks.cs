@@ -14,6 +14,7 @@ internal static class ExteriorTaskRoutes
 {
     static void Prefix(AIObjectiveGoTo __instance)
     {
+        if (!NavigationSettings.Crew) { return; }
         // HumanAIController takes the speed from the root order. Honor
         // walking on a short repair approach only while that leg is active.
         if (__instance is { ForceWalkPermanently: true, Target: OrderTarget,
@@ -39,6 +40,7 @@ internal static class ExteriorTaskRoutes
 
     internal static bool RequiresExterior(AIObjectiveGoTo move)
     {
+        if (!NavigationSettings.Crew) { return move.AllowGoingOutside; }
         var target = move.Target;
         if (target is null or Entity { Removed: true } || target == move.character) { return false; }
 
@@ -75,7 +77,7 @@ internal static class ExteriorTaskPriority
             AccessTools.DeclaredMethod(typeof(ExteriorTaskPriority), nameof(CanContinue)));
 
     private static bool CanContinue(AIObjective objective) =>
-        objective.AllowOutsideSubmarine || objective is AIObjectiveGoTo move && ExteriorTaskRoutes.RequiresExterior(move);
+        objective.AllowOutsideSubmarine || NavigationSettings.Crew && objective is AIObjectiveGoTo move && ExteriorTaskRoutes.RequiresExterior(move);
 }
 
 // A miniature, unwired copy can still match the reactor order and win the
@@ -86,7 +88,7 @@ internal static class ReactorOrderTargets
 {
     static void Postfix(OrderPrefab __instance, List<Item> __result)
     {
-        if (__instance.Identifier != "operatereactor" || __result.Count < 2) { return; }
+        if (!NavigationSettings.Crew || __instance.Identifier != "operatereactor" || __result.Count < 2) { return; }
         for (int i = __result.Count - 1; i >= 0; i--)
         {
             var item = __result[i];
@@ -108,7 +110,7 @@ internal static class DockedLeakTargets
 {
     static void Postfix(AIObjectiveFixLeaks __instance, Gap __0, ref bool __result)
     {
-        if (!__result || __0.Submarine is not Submarine target || __instance.character is not
+        if (!NavigationSettings.Crew || !__result || __0.Submarine is not Submarine target || __instance.character is not
             { Submarine: { } source, AIController: HumanAIController ai } || source == target) { return; }
         var shape = AgentShape.ForCharacter(ai);
         bool docked = false;
@@ -147,6 +149,7 @@ internal static class LeakRepairProgress
     static bool Prefix(RepairTool __instance, Character character, AIObjectiveOperateItem objective, out float __state)
     {
         __state = 0;
+        if (!NavigationSettings.Crew) { return true; }
         if (objective.OperateTarget is not Gap { ConnectedWall: not null, Open: > 0 } leak ||
             character.Submarine != leak.Submarine) { return true; }
         // Long repairs can exhaust a tank within a single operate objective.

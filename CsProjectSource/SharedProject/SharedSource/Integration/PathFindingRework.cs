@@ -17,13 +17,17 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
 
     public void Init()
     {
-        PluginServiceProvider.GetService<ISettingsService>().RegisterSetting(NavigationCompilation.JitWarmup);
+        NavigationSettings.Register(PluginServiceProvider.GetService<ISettingsService>());
     }
 
     public void OnContentLoaded()
     {
         // The game normally loads settings after this callback, but a live reload can prepare meshes here.
-        if (!ready && GameMain.GameSession != null) { PluginServiceProvider.GetService<ISettingsService>().Load(); }
+        if (!ready && GameMain.GameSession != null)
+        {
+            PluginServiceProvider.GetService<ISettingsService>().Load();
+            NavigationSettings.BeginRound();
+        }
         ResetRound();
         if (Level.Loaded is { Generating: false })
         {

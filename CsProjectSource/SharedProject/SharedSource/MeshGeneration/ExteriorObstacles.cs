@@ -98,6 +98,22 @@ internal sealed class ExteriorObstacles
     internal static bool BreachClear(Submarine sub,Vector2 a,Vector2 b,AgentShape shape) =>
         !QueryWalls(a-sub.Position,b-sub.Position,shape,null,WallKind.Structure,sub);
 
+    // A Hull describes a room, not necessarily a solid wall. Sweep live fixtures so
+    // that open decks and destroyed wall sections do not create phantom contacts.
+    internal static Vector2? FirstWallContact(Submarine vessel, Vector2 from, Vector2 to, AgentShape shape)
+    {
+        if (cache.TryGetValue(vessel, out var outline) &&
+            !outline.Overlaps(Vector2.Min(from, to) + shape.Low, Vector2.Max(from, to) + shape.High)) { return null; }
+        var query = wallQuery ??= new();
+        if (!query.Run(from - vessel.Position, to - vessel.Position, shape, null, null,
+            WallKind.Structure, vessel, nearest: true)) { return null; }
+        return Vector2.Lerp(from, to, query.First);
+    }
+
+    internal static bool ApproachClear(Submarine vessel, Vector2 from, Vector2 to, AgentShape shape) =>
+        !OceanBlocked(from, to, shape, vessel, null) &&
+        !NavigationWorld.Instance.OceanClearanceBlocked(from, to, shape, null);
+
 #if DEBUG
     // The diagnostic probe requests every collision interval along the segment.
     internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
@@ -245,6 +261,8 @@ internal sealed class ExteriorObstacles
         private AgentShape shape;
         private List<(float Start,float End)>? spans;
         private bool hit;
+        private bool nearest;
+        internal float First { get; private set; }
         private WallKind kind;
         private Submarine? owner;
         private Body? ignore;
@@ -252,9 +270,11 @@ internal sealed class ExteriorObstacles
         internal WallQuery() => visit = Visit;
 
         internal bool Run(Vector2 start, Vector2 end, AgentShape agent, List<(float,float)>? intervals, Body? ignored,
-            WallKind queryKind, Submarine? structureOwner)
+            WallKind queryKind, Submarine? structureOwner, bool nearest = false)
         {
             a = start; b = end; shape = agent; spans = intervals; hit = false;
+            this.nearest = nearest;
+            First = 1;
             ignore = ignored; kind = queryKind; owner = structureOwner;
             var bounds = new AABB(ConvertUnits.ToSimUnits(Vector2.Min(a,b) + shape.Low),
                                   ConvertUnits.ToSimUnits(Vector2.Max(a,b) + shape.High));
@@ -274,6 +294,7 @@ internal sealed class ExteriorObstacles
             { vertices[i] = ConvertUnits.ToDisplayUnits(fixture.Body.GetWorldPoint(polygon.Vertices[i])); }
             if (!SweptBoxIntersects(vertices,a,b,shape,out var interval)) { return true; }
             hit = true;
+            if (nearest) { First = Math.Min(First, interval.Start); return First > 0; }
             spans?.Add(interval);
             return spans != null;
         }

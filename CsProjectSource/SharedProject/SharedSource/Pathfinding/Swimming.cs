@@ -17,6 +17,17 @@ internal static class Swimming
         internal double NextQuery;
         internal Vector2? BlockedOrigin;
         internal string Mode = "";
+        internal Entity? PursuitTarget;
+        internal Submarine? PursuitVessel;
+        internal bool DirectPursuit;
+
+        internal void ResetRoute()
+        {
+            Route = null;
+            Attempt = 0;
+            NextQuery = 0;
+            BlockedOrigin = null;
+        }
     }
     private static readonly ConditionalWeakTable<Character, State> states = new();
     internal static void Clear() => states.Clear();
@@ -25,29 +36,49 @@ internal static class Swimming
     internal static bool Eligible(SteeringManager m, out EnemyAIController ai)
     {
         ai = (m.host as EnemyAIController)!;
-        return ai != null && m is not IndoorsSteeringManager && ai.Character.CurrentHull == null &&
+        return NavigationSettings.Creatures && ai != null && m is not IndoorsSteeringManager && ai.Character.CurrentHull == null &&
             ai.Character.Submarine == null && ai.Character.AnimController.InWater && GameMain.NetworkMember?.IsClient != true;
     }
 
-    internal static Vector2 Guide(EnemyAIController ai, Vector2 goal, string mode)
+    // Null lets the original seek run with its unmodified aim, weight and attack pattern.
+    internal static Vector2? Guide(EnemyAIController ai, Vector2 goal, string mode)
     {
         using var timing = new SimulationTime.Section();
         var state = states.GetOrCreateValue(ai.Character);
         var origin = ai.Character.WorldPosition;
+        var pursuit = mode == "Seek" && ai.State is (AIState.Attack or AIState.Aggressive)
+            ? ai.SelectedAiTarget?.Entity as Entity : null;
+        var boat = pursuit == null ? null : ai.wallTarget?.Structure?.Submarine ?? pursuit.Submarine;
+        bool newIntent = state.Mode != mode || state.PursuitTarget != pursuit || state.PursuitVessel != boat;
+        if (newIntent)
+        {
+            // Discard the old heading even if this tick has no search budget left.
+            state.ResetRoute();
+            state.DirectPursuit = false;
+            state.Mode = mode;
+            state.PursuitTarget = pursuit;
+            state.PursuitVessel = boat;
+        }
+        if (boat is { Removed: false } && NavigationWorld.Instance.Frozen &&
+            !ExteriorObstacles.IsFixedScene(boat) && CanPursueDirectly(ai, boat, origin, state.DirectPursuit))
+        {
+            if (!state.DirectPursuit) { state.ResetRoute(); }
+            state.DirectPursuit = true;
+            return null;
+        }
+        state.DirectPursuit = false;
         float radius = Math.Max(24, ai.MinGapSize * 0.5f);
         var route = state.Route;
         bool roaming = mode == "Wander";
         bool sameGoal = roaming || Vector2.DistanceSquared(state.Goal, goal) < Math.Max(150, radius) * Math.Max(150, radius);
         bool valid = route != null && !route.Finished && !route.Unreachable && Navigator.Routes.TryGetValue(route, out var record) && record.Valid(route);
-        bool changed = state.Mode != mode || !sameGoal;
-        bool resume = state.BlockedOrigin is Vector2 blocked &&
-            (Vector2.DistanceSquared(blocked,origin) > 4 || state.Mode != mode);
+        bool changed = newIntent || !sameGoal;
+        bool resume = state.BlockedOrigin is Vector2 blocked && Vector2.DistanceSquared(blocked,origin) > 4;
         if ((changed || !valid) && (resume || Timing.TotalTime >= state.NextQuery) && FrameBudget.Available)
         {
             state.BlockedOrigin = null;
             var shape = AgentShape.ForCharacter(ai);
             if (changed || state.Attempt == 0) { state.Goal = goal; state.Attempt = 0; }
-            state.Mode = mode;
             Vector2 target = state.Goal;
             string reason = mode;
             bool hullProbe = false;
@@ -64,13 +95,27 @@ internal static class Swimming
                 bool exteriorOnly = room == null || !shape.Walk && !shape.Climb && world.Frozen &&
                     !world.Geometry(RegionKey.Room(room),shape).RawFaces.Exists(f => f.Allows(shape));
                 hullProbe = exteriorOnly || ai.State is AIState.Attack or AIState.Aggressive;
+                // Attempt 0 is the original destination. For a pursued boat, try
+                // the selected wall before the four exterior fallback positions.
+                int firstSide = vessel == boat ? 2 : 1;
                 if (hullProbe)
                 {
-                    attempts = 5;
-                    if (exteriorOnly && state.Attempt == 0) { state.Attempt = 1; }
+                    attempts = firstSide + 4;
+                    if (state.Attempt >= attempts || exteriorOnly && state.Attempt == 0) { state.Attempt = 1; }
                 }
                 else { state.Attempt = 0; }
-                if (state.Attempt > 0)
+                if (state.Attempt == 1 && vessel == boat)
+                {
+                    const float margin = 12;
+                    if (ExteriorObstacles.FirstWallContact(vessel, origin, ai.attackWorldPos, shape) is Vector2 contact &&
+                        Vector2.DistanceSquared(contact, origin) > margin * margin)
+                    {
+                        target = contact - Vector2.Normalize(contact - origin) * margin;
+                        reason = "Approach wall";
+                    }
+                    else { state.Attempt = firstSide; }
+                }
+                if (state.Attempt >= firstSide)
                 {
                     // Hull plating can block a target. Test one exterior contact per update.
                     var center = vessel.WorldPosition;
@@ -83,7 +128,7 @@ internal static class Swimming
                     // hull. Prefer a clear approach over a shorter blocked one.
                     // The chosen contact still goes through the normal search.
                     target = contacts.OrderByDescending(p => world.SegmentFits(origin,p,shape))
-                        .ThenBy(p => Vector2.DistanceSquared(p, origin)).ElementAt(state.Attempt - 1);
+                        .ThenBy(p => Vector2.DistanceSquared(p, origin)).ElementAt(state.Attempt - firstSide);
                     reason = "Approach hull";
                 }
             }
@@ -132,6 +177,27 @@ internal static class Swimming
         var direction = route.CurrentNode.WorldPosition - origin;
         return direction.LengthSquared() > 0.01f ? Vector2.Normalize(direction) : Vector2.Zero;
     }
+
+    private static bool CanPursueDirectly(EnemyAIController ai, Submarine boat, Vector2 origin, bool continuing)
+    {
+        // attackWorldPos already incorporates vanilla's choice of wall section.
+        // The actual seek point can be offset for the attacking limb, sweep or circle.
+        var aim = ai.attackWorldPos;
+        float reach = Math.Max(Math.Max(200, ai.MinGapSize * 1.5f), (ai.AttackLimb?.attack?.Range ?? 0) * 1.25f);
+        // Native sweep steering moves the seek point sideways every tick, even
+        // when the creature has not yet selected an attack limb.
+        if (ai.CurrentTargetingParams is { AttackPattern: AttackPattern.Sweep } sweep)
+        { reach = Math.Max(reach, sweep.SweepDistance); }
+        if (continuing) { reach *= 1.5f; }
+        var delta = aim - origin;
+        float distance = delta.Length();
+        if (!float.IsFinite(distance)) { return false; }
+        var shape = AgentShape.ForCharacter(ai);
+        var end = distance > reach ? origin + delta * (reach / distance) : aim;
+        var contact = ExteriorObstacles.FirstWallContact(boat, origin, end, shape);
+        if (contact == null && distance > reach) { return false; }
+        return ExteriorObstacles.ApproachClear(boat, origin, contact ?? aim, shape);
+    }
 }
 
 [HarmonyPatch(typeof(SteeringManager), "DoSteeringSeek")]
@@ -140,7 +206,7 @@ internal static class SwimmingSeek
     static bool Prefix(SteeringManager __instance, Vector2 target, float weight, ref Vector2 __result)
     {
         if (!Swimming.Eligible(__instance, out var ai)) { return true; }
-        Vector2 direction = Swimming.Guide(ai, ConvertUnits.ToDisplayUnits(target), "Seek");
+        if (Swimming.Guide(ai, ConvertUnits.ToDisplayUnits(target), "Seek") is not Vector2 direction) { return true; }
         __instance.lastSeekDir = direction;
         __result = direction * weight;
         return false;
@@ -155,7 +221,7 @@ internal static class SwimmingWander
         if (!Swimming.Eligible(__instance, out var ai) || __result.LengthSquared() < 0.0001f) { return; }
         float speed = __result.Length();
         var goal = ai.Character.WorldPosition + __result / speed * Math.Max(900, ai.MinGapSize * 5);
-        __result = Swimming.Guide(ai, goal, "Wander") * speed;
+        __result = Swimming.Guide(ai, goal, "Wander").GetValueOrDefault() * speed;
     }
 }
 
@@ -168,6 +234,6 @@ internal static class SwimmingEscape
         float speed = velocity.Length();
         if (speed < 0.001f) { return; }
         Vector2 goal = ai.Character.WorldPosition + velocity / speed * Math.Max(1500, ai.MinGapSize * 6);
-        velocity = Swimming.Guide(ai, goal, "Escape") * speed;
+        velocity = Swimming.Guide(ai, goal, "Escape").GetValueOrDefault() * speed;
     }
 }

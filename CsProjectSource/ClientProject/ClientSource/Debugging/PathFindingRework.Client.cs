@@ -34,7 +34,6 @@ public sealed partial class PathFindingRework
     [HarmonyPatch(typeof(SubEditorScreen),"TestSubmarine")]
     private static class SubEditorTestStarted
     {
-        static void Prefix() => NavigationCompilation.Start();
         static void Postfix() => PrepareSubEditorTest();
     }
 
