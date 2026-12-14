@@ -160,6 +160,7 @@ internal sealed partial class Region
     internal readonly Dictionary<Gap,NavigationWorld.PassageBand[]> Openings = new();
     internal bool PassagesPrepared;
     internal readonly List<(Structure Stair, Portal Segment)> StairRuns = new();
+    internal List<(Portal Span, Structure Floor)>? ExteriorFloors;
     [ThreadStatic] private static List<(float Start, float End)>? walkIntervals;
     private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches;
     internal bool SwitchesChanged => switches.Any(s => s.Component.Item.Removed || s.Component.ColliderEnabled != s.Enabled);
@@ -186,7 +187,6 @@ internal sealed partial class Region
     private readonly Vector2 bakeOffset;
 #if CLIENT
     internal Vector2 BakeOffset => bakeOffset;
-    internal (Paths64 Walk, Paths64 Climb)? DryPreview { get; private set; }
 #endif
     internal Vector2 Offset => FixedRoom ? Vector2.Zero : Key.Frame?.Position ?? Key.Surface?.Position ?? Vector2.Zero;
     internal Vector2 ToWorld(Vector2 point) => Key.Surface?.ToWorld(point) ?? point+Offset;
@@ -202,6 +202,7 @@ internal sealed partial class Region
         FixedRoom = source?.FixedRoom ?? (key.Hull != null && ExteriorObstacles.IsFixedScene(key.Frame));
         bakeOffset = source?.bakeOffset ?? (FixedRoom ? key.Frame!.Position : Vector2.Zero);
         var open = new Dictionary<(Point64, Point64), (Face, Portal)>();
+        int scale = 1;
         if (key.Hull is Hull h)
         {
             WalkOffset = shape.WalkOffset;
@@ -218,12 +219,37 @@ internal sealed partial class Region
                 obstacles = source.obstacles;
             }
             var layers = new Dictionary<NavTag, Paths64>();
-            var free = Indoor(roomGeometry,layers,out var previewFree);
+            var free = Indoor(roomGeometry,layers);
+            AddLayers(free,NavTag.None,layers);
+        }
+        else if (key.Exterior is Submarine sub)
+        {
+            // All characters share the shell. Use the same reference height as
+            // the initial room mesh, even for a zero-size swimming profile.
+            WalkOffset = shape.WalkOffset > 0 ? shape.WalkOffset : NavigationWorld.Instance.CrewShape.StandingOffset;
+            var free = ExteriorObstacles.Shell(sub,shape,this,out var solids);
+            AddLayers(free,NavTag.Swim | NavTag.Exterior,ExteriorLayers(sub,solids,free));
+        }
+        else if (key.Surface is MovingSurface surface)
+        { AddTriangles(surface.Shell(shape,this),NavTag.Swim | NavTag.Terrain); }
+        else { AddTriangles(Outdoors(key,shape),NavTag.Swim | NavTag.Sea); }
+
+        void AddLayers(Paths64 free, NavTag baseTags, Dictionary<NavTag, Paths64> layers)
+        {
             if (free.Count == 0) { return; }
+            if (layers.Count == 0) { AddTriangles(free,baseTags); return; }
+            // Cuts across long diagonal hull edges need subpixel intersections.
+            // Scale after subtracting obstacles so the original outline is unchanged.
+            if (Key.Exterior != null)
+            {
+                scale = 256;
+                free = Clipper.ScalePaths(free,scale);
+                foreach (var (tag,mask) in layers) { layers[tag] = Clipper.ScalePaths(mask,scale); }
+            }
             // Each patch has a uniform set of tags. Split only at tag changes,
             // never at every individual fixture or internal triangle edge.
             var masks = layers.ToArray();
-            Partition(free,NavTag.None,0);
+            Partition(free,baseTags,0);
             void Partition(Paths64 area, NavTag tags, int index)
             {
                 if (area.Count == 0) { return; }
@@ -231,25 +257,13 @@ internal sealed partial class Region
                 var (tag,mask) = masks[index];
                 if (tags == NavTag.None && index == masks.Length - 1)
                 {
-                    // Free space is the clipped union of these masks.
+                    // Only rooms derive their free space from the union of the masks.
                     AddTriangles(area,tag);
                     return;
                 }
                 Partition(Clipper.Intersect(area,mask,FillRule.NonZero),tags | tag,index+1);
                 Partition(Clipper.Difference(area,mask,FillRule.NonZero),tags,index+1);
             }
-#if CLIENT
-            if (previewFree != null)
-            {
-                var walking = new Paths64();
-                foreach (var (tag,mask) in layers)
-                {
-                    if ((tag & NavTag.Walk) != 0) { walking.AddRange(mask); }
-                }
-                DryPreview = (Clipper.Intersect(previewFree,walking,FillRule.NonZero),
-                    Clipper.Difference(previewFree,walking,FillRule.NonZero));
-            }
-#endif
             // A tag boundary can split only one side of a shared edge.
             var seams = open.Values.ToArray();
             for (int i=0;i<seams.Length;i++)
@@ -261,30 +275,27 @@ internal sealed partial class Region
                     { a.Neighbors.Add((b,overlap)); b.Neighbors.Add((a,new(overlap.B,overlap.A))); }
                 }
         }
-        else if (key.Exterior is Submarine sub) { AddTriangles(ExteriorObstacles.Shell(sub,shape,this),NavTag.Swim); }
-        else if (key.Surface is MovingSurface surface) { AddTriangles(surface.Shell(shape,this),NavTag.Swim); }
-        else { AddTriangles(Outdoors(key,shape),NavTag.Swim); }
         void AddTriangles(Paths64 area,NavTag tags)
         {
             if (area.Count == 0) { return; }
             Clipper.Triangulate(area,out var triangles);
             foreach (var t in triangles)
             {
-            var face = new Face(this, MeshMath.Vec(t[0])+bakeOffset, MeshMath.Vec(t[1])+bakeOffset,
-                MeshMath.Vec(t[2])+bakeOffset,tags);
-            RawFaces.Add(face);
-            for (int i = 0; i < 3; i++)
-            {
-                var edge = new Portal(face.Vertices[i], face.Vertices[(i + 1) % 3]);
-                var a = MeshMath.Pt(edge.A); var b = MeshMath.Pt(edge.B);
-                var pair = a.X < b.X || a.X == b.X && a.Y < b.Y ? (a, b) : (b, a);
-                if (open.Remove(pair, out var other))
+                var face = new Face(this, MeshMath.Vec(t[0])/scale+bakeOffset, MeshMath.Vec(t[1])/scale+bakeOffset,
+                    MeshMath.Vec(t[2])/scale+bakeOffset,tags);
+                RawFaces.Add(face);
+                for (int i = 0; i < 3; i++)
                 {
-                    face.Neighbors.Add((other.Item1, edge));
-                    other.Item1.Neighbors.Add((face, other.Item2));
+                    var edge = new Portal(face.Vertices[i], face.Vertices[(i + 1) % 3]);
+                    var a = MeshMath.Pt(edge.A * scale); var b = MeshMath.Pt(edge.B * scale);
+                    var pair = a.X < b.X || a.X == b.X && a.Y < b.Y ? (a, b) : (b, a);
+                    if (open.Remove(pair, out var other))
+                    {
+                        face.Neighbors.Add((other.Item1, edge));
+                        other.Item1.Neighbors.Add((face, other.Item2));
+                    }
+                    else { open.Add(pair, (face, edge)); }
                 }
-                else { open.Add(pair, (face, edge)); }
-            }
             }
         }
         Boundary.AddRange(open.Values);
@@ -301,7 +312,10 @@ internal sealed partial class Region
                 island.Faces.Add(current);
                 foreach (var neighbor in current.Neighbors)
                 {
-                    if (neighbor.Face.Island != null || neighbor.Face.Movement != current.Movement) { continue; }
+                    if (neighbor.Face.Island != null) { continue; }
+                    // Shell reachability follows contacts at the outer perimeter.
+                    // Every exterior face permits swimming across support seams.
+                    if (key.Exterior == null && neighbor.Face.Movement != current.Movement) { continue; }
                     neighbor.Face.Island = island;
                     stack.Push(neighbor.Face);
                 }
@@ -351,14 +365,22 @@ internal sealed partial class Region
         foreach (var ladder in Ladders)
         {
             var item = ladder.Item;
-            if (!item.Removed && !item.IsHidden && !item.NonInteractable &&
-                Math.Abs(p.X - item.Position.X) <= Math.Max(12, item.Rect.Width / 2) &&
-                p.Y >= item.Rect.Y - item.Rect.Height - 10 && p.Y <= item.Rect.Y + 30) { return ladder; }
+            if (item.Removed || item.IsHidden || item.NonInteractable) { continue; }
+            var r = item.Rect;
+            if (Key.Exterior is Submarine sub)
+            {
+                if (item.Submarine == sub && Math.Abs(p.X - item.Position.X) <= LadderHalfWidth &&
+                    p.Y >= r.Y - r.Height && p.Y <= r.Y && OnExteriorFace(p,NavTag.Climb)) { return ladder; }
+            }
+            else if (Math.Abs(p.X - item.Position.X) <= Math.Max(12, r.Width / 2) &&
+                p.Y >= r.Y - r.Height - 10 && p.Y <= r.Y + 30) { return ladder; }
         }
         return null;
     }
 
     internal const float WalkBandHalfHeight = 12;
+    private const int LadderHalfWidth = 10;
+    private const int StairHalfHeight = 14;
     private const float MaxHorizontalSeamGap = 48f;
     private const float MaxWalkSlopeDegrees = 55f;
     private static readonly float MinWalkNormalY = MathF.Cos(MathHelper.ToRadians(MaxWalkSlopeDegrees));
@@ -400,10 +422,28 @@ internal sealed partial class Region
     {
         foreach (var (stair, segment) in StairRuns)
         {
-            if (Vector2.DistanceSquared(local, MeshMath.Closest(segment.A, segment.B, local)) < 24 * 24)
+            if (Key.Exterior is Submarine sub)
+            {
+                if (stair.Removed || stair.IsDisabled || stair.Submarine != sub ||
+                    local.X < segment.A.X || local.X > segment.B.X) { continue; }
+                float t = (local.X - segment.A.X) / (segment.B.X - segment.A.X);
+                if (Math.Abs(local.Y - MathHelper.Lerp(segment.A.Y,segment.B.Y,t)) <= StairHalfHeight &&
+                    OnExteriorFace(local,NavTag.Stairs)) { return stair; }
+            }
+            else if (Vector2.DistanceSquared(local, MeshMath.Closest(segment.A, segment.B, local)) < 24 * 24)
             { return stair; }
         }
         return null;
+    }
+
+    // A single ladder or stair can pass behind the hull and reappear on the other side.
+    private bool OnExteriorFace(Vector2 local, NavTag tag)
+    {
+        foreach (var face in RawFaces)
+        {
+            if (face.Has(tag) && Vector2.DistanceSquared(local,face.Closest(local)) < 0.001f) { return true; }
+        }
+        return false;
     }
 
     internal static bool IsSteepAscent(RoutePoint from, RoutePoint to)
@@ -457,6 +497,105 @@ internal sealed partial class Region
     private static bool Near(Rectangle a, Rectangle b, float margin)
         => a.Left <= b.Right + margin && a.Right >= b.Left - margin && a.Y >= b.Y - b.Height - margin && a.Y - a.Height <= b.Y + margin;
 
+    private static bool WalkableEdge(Body body, PolygonShape poly, Vector2[] vertices, int i, out Portal edge)
+    {
+        edge = default;
+        // Test the physical slope before snapping the endpoints to the mesh grid.
+        if (body.GetWorldVector(poly.Normals[i]).Y < MinWalkNormalY - 1e-6f) { return false; }
+        var a = MeshMath.Vec(MeshMath.Pt(vertices[i]));
+        var b = MeshMath.Vec(MeshMath.Pt(vertices[(i + 1) % vertices.Length]));
+        if (a.X <= b.X) { return false; }
+        edge = new(b,a);
+        return true;
+    }
+
+    private static Path64 WalkBand(Portal run, bool stairs)
+    {
+        var up = new Vector2(0,stairs ? StairHalfHeight : WalkBandHalfHeight);
+        return [MeshMath.Pt(run.A-up),MeshMath.Pt(run.B-up),MeshMath.Pt(run.B+up),MeshMath.Pt(run.A+up)];
+    }
+
+    private Dictionary<NavTag,Paths64> ExteriorLayers(Submarine sub, Paths64 solids, Paths64 free)
+    {
+        var layers = new Dictionary<NavTag,Paths64>();
+        // Clip by owner before combining masks. A cut can split or reorder the treads.
+        var lines = new Dictionary<(NavTag Tag, Structure Owner),Paths64>();
+        foreach (var wall in Structure.WallList)
+        {
+            if (wall.Submarine != sub || wall.Removed || wall.IsDisabled || !wall.HasBody ||
+                wall.StairDirection != Direction.None) { continue; }
+            foreach (var (body,poly) in MeshMath.SolidPolygons(wall))
+            {
+                var vertices = MeshMath.WorldVertices(body,poly);
+                for (int i = 0; i < vertices.Length; i++)
+                {
+                    if (WalkableEdge(body,poly,vertices,i,out var edge))
+                    { AddLine(edge,wall.IsPlatform ? NavTag.Platform : NavTag.Floor,wall); }
+                }
+            }
+        }
+        foreach (var stair in NavigationWorld.Instance.StairsFor(sub))
+        {
+            if (stair.Removed || stair.IsDisabled || stair.Submarine != sub) { continue; }
+            foreach (var tread in StairTreads(stair)) { AddLine(tread,NavTag.Stairs,stair); }
+        }
+
+        // Clip the physical tread before raising it to the character's center.
+        // Otherwise a floor inside a shallow room could project above its roof.
+        // One grid unit above the edge avoids clipping against its own fixture.
+        void AddLine(Portal edge, NavTag support, Structure owner)
+        {
+            if (!lines.TryGetValue((support,owner),out var paths)) { lines.Add((support,owner),paths = []); }
+            paths.Add([MeshMath.Pt(edge.A + Vector2.UnitY),MeshMath.Pt(edge.B + Vector2.UnitY)]);
+        }
+        var rise = Vector2.UnitY * (WalkOffset - 1);
+        var obstacles = solids.Select(path => (Path: path, Bounds: Clipper.GetBounds(path))).ToArray();
+        foreach (var ((support,owner),paths) in lines)
+        {
+            var clip = new Clipper64();
+            clip.AddOpenSubject(paths);
+            var bounds = Clipper.GetBounds(paths);
+            foreach (var (path,box) in obstacles)
+            {
+                if (box.left <= bounds.right && box.right >= bounds.left &&
+                    box.top <= bounds.bottom && box.bottom >= bounds.top) { clip.AddClip(path); }
+            }
+            var exposed = new Paths64();
+            clip.Execute(ClipType.Difference,FillRule.NonZero,new Paths64(),exposed);
+            foreach (var line in exposed)
+            {
+                for (int i = 1; i < line.Count; i++)
+                {
+                    var a = MeshMath.Vec(line[i-1]) + rise;
+                    var b = MeshMath.Vec(line[i]) + rise;
+                    if (a.X == b.X) { continue; }
+                    var run = a.X < b.X ? new Portal(a,b) : new Portal(b,a);
+                    if (support == NavTag.Stairs) { StairRuns.Add((owner,run)); }
+                    else if (support == NavTag.Platform) { (Platforms ??= []).Add((run,owner)); }
+                    else { (ExteriorFloors ??= []).Add((run,owner)); }
+                    var tag = NavTag.Walk | support;
+                    if (!layers.TryGetValue(tag,out var bands)) { layers.Add(tag,bands = []); }
+                    bands.Add(WalkBand(run,support == NavTag.Stairs));
+                }
+            }
+        }
+        var ladders = new Paths64();
+        foreach (var ladder in Ladder.List)
+        {
+            var item = ladder.Item;
+            if (item.Submarine != sub || item.Removed || item.IsHidden || item.NonInteractable) { continue; }
+            // Only the actual ladder belongs outside. Indoor endpoint allowances
+            // could otherwise cross a ceiling and mark empty water as climbable.
+            var r = item.Rect;
+            var band = MeshMath.Box(item.Position.X - LadderHalfWidth,r.Y - r.Height,item.Position.X + LadderHalfWidth,r.Y);
+            if (band.Count == 0 || Clipper.Intersect(free,[band],FillRule.NonZero).Count == 0) { continue; }
+            Ladders.Add(ladder);
+            ladders.Add(band);
+        }
+        if (ladders.Count > 0) { layers.Add(NavTag.Climb,ladders); }
+        return layers;
+    }
+
     private RoomGeometry CaptureRoom(Hull h, float? water)
     {
         var r = h.Rect;
@@ -495,14 +634,9 @@ internal sealed partial class Region
                 var vertices = MeshMath.WorldVertices(body,poly);
                 for (int i = 0; i < vertices.Length; i++)
                 {
-                    // Test the physical slope before snapping endpoints to the mesh grid.
-                    // Allow for float error when rotating a normal exactly at the limit.
-                    if (body.GetWorldVector(poly.Normals[i]).Y < MinWalkNormalY - 1e-6f) { continue; }
-                    var a = MeshMath.Vec(MeshMath.Pt(vertices[i]));
-                    var b = MeshMath.Vec(MeshMath.Pt(vertices[(i + 1) % vertices.Length]));
-                    if (a.X <= b.X) { continue; }
-                    floors.Add(new(b,a));
-                    room.Supports.Add((new(b,a),null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
+                    if (!WalkableEdge(body,poly,vertices,i,out var edge)) { continue; }
+                    floors.Add(edge);
+                    room.Supports.Add((edge,null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
                 }
                 if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero)); }
             }
@@ -624,7 +758,7 @@ internal sealed partial class Region
             ? NavigationWorld.DockingOpening(gap,0,default) : NavigationWorld.Usable(gap,0);
     }
 
-    private Paths64 Indoor(RoomGeometry room, Dictionary<NavTag, Paths64> layers, out Paths64? previewFree)
+    private Paths64 Indoor(RoomGeometry room, Dictionary<NavTag, Paths64> layers)
     {
         var r = room.Bounds;
         float bottom = r.Y - r.Height;
@@ -641,7 +775,7 @@ internal sealed partial class Region
             if (platform != null) { (Platforms ??= []).Add((run.Offset(bakeOffset),platform)); }
             var up = new Vector2(0,stair == null ? WalkBandHalfHeight : 14);
             if (Math.Min(a.Y,b.Y) - up.Y >= r.Y || Math.Max(a.Y,b.Y) + up.Y <= bottom) { continue; }
-            Path64 band = [MeshMath.Pt(a-up),MeshMath.Pt(b-up),MeshMath.Pt(b+up),MeshMath.Pt(a+up)];
+            var band = WalkBand(run,stair != null);
             allowed.Add(band);
             var tag = NavTag.Walk | (stair != null ? NavTag.Stairs :
                 platform != null ? NavTag.Platform : NavTag.Floor);
@@ -649,23 +783,14 @@ internal sealed partial class Region
             mask.Add(band);
         }
         if (room.Ladders.Count > 0) { layers.Add(NavTag.Climb,room.Ladders); }
-        previewFree = null;
         if (room.Water is float surface)
         {
-#if CLIENT
-            previewFree = ClearSupportedArea();
-#endif
             var wet = MeshMath.Box(r.X,bottom,r.Right,surface);
             layers.Add(NavTag.Swim,[wet]);
             allowed.Add(wet);
         }
-        return ClearSupportedArea();
-
-        Paths64 ClearSupportedArea()
-        {
-            var supported = Clipper.Intersect(domain,Clipper.Union(allowed,FillRule.NonZero),FillRule.NonZero);
-            return Clipper.Difference(supported,room.Solid,FillRule.NonZero);
-        }
+        var supported = Clipper.Intersect(domain,Clipper.Union(allowed,FillRule.NonZero),FillRule.NonZero);
+        return Clipper.Difference(supported,room.Solid,FillRule.NonZero);
     }
 
     internal static int TerrainSearchDepth(AgentShape agent) =>

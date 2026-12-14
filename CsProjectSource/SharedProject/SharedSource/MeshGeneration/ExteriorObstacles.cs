@@ -73,7 +73,7 @@ internal sealed class ExteriorObstacles
     internal static bool IsFixedScene(Submarine? sub) => sub != null && fixedScenes.Contains(sub);
 
     internal const int ShellMargin = 384;
-    internal static Paths64 Shell(Submarine sub,AgentShape shape,Region region)
+    internal static Paths64 Shell(Submarine sub,AgentShape shape,Region region,out Paths64 physical)
     {
         if (!cache.TryGetValue(sub,out var outline)) { cache[sub] = outline = new(sub); }
         var rect=sub.Borders;
@@ -82,8 +82,13 @@ internal sealed class ExteriorObstacles
         var domain=new Paths64 { MeshMath.Box(center.X+rect.Left-margin,center.Y+rect.Y-rect.Height-margin,
             center.X+rect.Right+margin,center.Y+rect.Y+margin) };
         var solid=new Paths64();
+        // Support exposure uses the actual hull, before inflating it for a vessel.
+        physical = shape.Low == Vector2.Zero && shape.High == Vector2.Zero ? solid : new Paths64();
         foreach (var polygon in outline.buckets.Values.SelectMany(b=>b).Distinct())
-        { solid.Add(MeshMath.Expand(polygon,shape.Low,shape.High)); }
+        {
+            solid.Add(MeshMath.Expand(polygon,shape.Low,shape.High));
+            if (physical != solid) { physical.Add(MeshMath.Expand(polygon,Vector2.Zero,Vector2.Zero)); }
+        }
         if (shape.Character) { foreach (var contour in solid) { region.AddObstacle(contour); } }
         return Clipper.Difference(domain,solid,FillRule.NonZero);
     }

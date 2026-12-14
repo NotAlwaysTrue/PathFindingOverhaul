@@ -387,10 +387,18 @@ internal sealed partial class NavigationWorld
         using var timing = new SimulationTime.Section();
         if (entity is Hull) { adjacentRooms.Clear(); }
         if (entity is Structure && entity.Submarine != null) { stairs.Remove(entity.Submarine); }
-        InvalidateReachability(exterior: entity is Hull or Structure);
+        bool changesShell = entity is Hull or Structure || entity is Item item && item.GetComponent<Ladder>() != null;
+        InvalidateReachability(exterior: changesShell);
         if (entity is Hull or Structure) { ExteriorObstacles.Dirty(entity.Submarine); }
         foreach (var (key, entry) in regions)
         {
+            if (changesShell && entry.Mesh.Key.Exterior is Submarine sub && sub == entity.Submarine)
+            {
+                // Rebuild contacts with the new faces after an editor change.
+                entry.Mesh.Obsolete = true;
+                shellIndexes.Clear();
+                continue;
+            }
             if (entry.Mesh.Key.Hull is not Hull h || h.Submarine != entity.Submarine) { continue; }
             var r = h.Rect; var e = entity.Rect;
             if (e.Right >= r.Left - 160 && e.Left <= r.Right + 160 && e.Y >= r.Y - r.Height - 160 && e.Y - e.Height <= r.Y + 160)

@@ -1,12 +1,11 @@
 using System.Buffers;
 using Barotrauma;
-using Clipper2Lib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
 namespace PathFindingRework;
 
-// A display raster, never a navigation mesh. Each cell has one categorical marker.
+// Keep a primary color for the legend and expose the full set to custom markers.
 // Sample in the region frame so moving submarines don't shimmer against a world grid.
 internal static class NavigationHeatmap
 {
@@ -48,6 +47,7 @@ internal static class NavigationHeatmap
         int width = Math.Max(1, (int)MathF.Ceiling((max.X - min.X) / size));
         int height = Math.Max(1, (int)MathF.Ceiling((max.Y - min.Y) / size));
         var cells = ArrayPool<byte>.Shared.Rent(width * height);
+        var samples = NavigationMarkers.HasRules ? ArrayPool<NavTag>.Shared.Rent(width * height) : null;
         var clear = new List<Portal>();
         try
         {
@@ -65,11 +65,15 @@ internal static class NavigationHeatmap
             if (editorWater && key.Hull != null)
             {
                 for (int y = 0; y < height && CenterY(y) < waterline; y++)
-                { PaintSpan(region, y, min.X, max.X, standing, NavAction.Swim); }
+                { PaintSpan(region, y, min.X, max.X, standing, NavAction.Swim, NavTag.Swim, fillEmpty:true); }
             }
             return Compress();
         }
-        finally { ArrayPool<byte>.Shared.Return(cells); }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(cells);
+            if (samples != null) { ArrayPool<NavTag>.Shared.Return(samples); }
+        }
 
         float CenterY(int y) => Math.Min(min.Y + (y + 0.5f) * size, (min.Y + y * size + max.Y) * 0.5f);
         float CenterX(int x) => Math.Min(min.X + (x + 0.5f) * size, (min.X + x * size + max.X) * 0.5f);
@@ -81,19 +85,21 @@ internal static class NavigationHeatmap
             for (int y = first; y < height && CenterY(y) <= top; y++)
             {
                 float at = CenterY(y);
-                if (editorWater && at < waterline) { continue; }
                 float left = float.PositiveInfinity, right = float.NegativeInfinity;
                 Edge(a, b); Edge(b, c); Edge(c, a);
                 if (right <= left) { continue; }
-                if (at < waterline)
+                // Only indoor water changes with the live waterline. Preserve every
+                // underlying support when the deck floods or drains.
+                var tags = face.Tags;
+                if (key.Hull != null)
                 {
-                    // A live flood changes the marker only on the reachable baked surface.
-                    if (!lowLayer) { PaintSpan(face.Region, y, left, right, standing, NavAction.Swim); }
-                    continue;
+                    tags = at < waterline ? tags | NavTag.Swim : tags & ~NavTag.Swim;
                 }
-                if (!lowLayer && face.Allows(standing)) { PaintSpan(face.Region, y, left, right, standing, face.Mode); }
-                if (lowLayer && crouch is AgentShape low && face.Mode is NavAction.Walk or NavAction.Swim)
-                { PaintSpan(face.Region, y, left, right, low, NavAction.Crouch, face.Mode == NavAction.Swim); }
+                if (!lowLayer && Face.Allows(tags,standing))
+                { PaintSpan(face.Region, y, left, right, standing, Face.Posture(tags), tags); }
+                if (lowLayer && crouch is AgentShape { Walk: true } low &&
+                    (tags & (NavTag.Walk | NavTag.Swim)) == NavTag.Walk)
+                { PaintSpan(face.Region, y, left, right, low, NavAction.Crouch, tags); }
 
                 void Edge(Vector2 p, Vector2 q)
                 {
@@ -105,9 +111,11 @@ internal static class NavigationHeatmap
             }
         }
 
-        void PaintSpan(Region layer, int y, float left, float right, AgentShape shape, NavAction mode, bool drained = false)
+        void PaintSpan(Region layer, int y, float left, float right, AgentShape shape, NavAction mode, NavTag tags,
+            bool fillEmpty = false)
         {
             float at = CenterY(y);
+            var mark = NavigationMarkers.MeshMark(tags,mode);
             var line = new Portal(region.ToWorld(new(left, at)), region.ToWorld(new(right, at)));
             layer.ClearParts(line, shape, mode, clear);
             foreach (var part in clear)
@@ -116,22 +124,11 @@ internal static class NavigationHeatmap
                 int start = Math.Max(0, (int)((lo - min.X) / size));
                 for (int x = start; x < width && CenterX(x) <= hi; x++)
                 {
-                    var p = new Vector2(CenterX(x), at);
-                    if (p.X < lo) { continue; }
-                    ref byte cell = ref cells[y * width + x];
-                    if (cell != 0 && shape.Crouches) { continue; }
-                    var mark = key.IsOcean ? NavigationMark.Sea : key.Surface != null ? NavigationMark.Terrain :
-                        key.Exterior != null ? NavigationMark.Exterior : NavigationMarkers.Action(mode);
-                    // Recover dry support when a room that was wet at bake time drains.
-                    if ((drained || mode == NavAction.Swim) && at >= waterline && layer.DryPreview is { } dry)
-                    {
-                        var q = MeshMath.Pt(p - layer.BakeOffset);
-                        if (Inside(dry.Walk, q)) { mark = drained ? NavigationMark.Crouch : NavigationMark.Walk; }
-                        else if (!drained && Inside(dry.Climb, q)) { mark = NavigationMark.Ladder; }
-                        else { continue; }
-                    }
-                    if (mark == NavigationMark.Walk && region.StairsAt(p) != null) { mark = NavigationMark.Stairs; }
-                    cell = (byte)(1 + (int)mark);
+                    if (CenterX(x) < lo) { continue; }
+                    int index = y * width + x;
+                    if (cells[index] != 0 && (shape.Crouches || fillEmpty)) { continue; }
+                    cells[index] = (byte)(1 + (int)mark);
+                    if (samples != null) { samples[index] = tags; }
                 }
             }
         }
@@ -150,7 +147,7 @@ internal static class NavigationHeatmap
                     var mark = (NavigationMark)(value - 1);
                     var color = ColorAt(first, y, mark);
                     while (x < width && cells[y * width + x] == value &&
-                        (!NavigationMarkers.HasRules || ColorAt(x, y, mark) == color)) { x++; }
+                        (samples == null || ColorAt(x, y, mark) == color)) { x++; }
                     var run = (first, x, color);
                     float bottom = -(min.Y + y * size), top = -Math.Min(max.Y, min.Y + (y + 1) * size);
                     float left = min.X + first * size, right = Math.Min(max.X, min.X + x * size);
@@ -173,22 +170,10 @@ internal static class NavigationHeatmap
         Color ColorAt(int x, int y, NavigationMark mark)
         {
             var position = region.ToWorld(new(CenterX(x), CenterY(y)));
-            var color = NavigationMarkers.Resolve(new(NavigationLayer.Mesh, mark, position, key.Hull,
-                RequiresCrouch: mark == NavigationMark.Crouch)).Color;
+            var color = NavigationMarkers.Resolve(new NavigationSample(NavigationLayer.Mesh, mark, position, key.Hull,
+                RequiresCrouch: mark == NavigationMark.Crouch) { Tags = samples?[y * width + x] ?? NavTag.None }).Color;
             color.A = (byte)(color.A * (key.IsOcean ? 42 : key.IsShell ? 76 : 158) / 255);
             return color;
         }
-    }
-
-    private static bool Inside(Paths64 paths, Point64 point)
-    {
-        bool inside = false;
-        foreach (var path in paths)
-        {
-            var hit = Clipper.PointInPolygon(point, path);
-            if (hit == PointInPolygonResult.IsOn) { return true; }
-            if (hit == PointInPolygonResult.IsInside) { inside = !inside; }
-        }
-        return inside;
     }
 }

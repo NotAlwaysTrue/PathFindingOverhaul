@@ -13,7 +13,11 @@ public enum NavigationLayer { Mesh, Connection, Route }
 
 public readonly record struct NavigationSample(NavigationLayer Layer, NavigationMark Mark,
     Vector2 WorldPosition, Hull? Hull = null, ushort TargetId = 0, ushort InteractionId = 0,
-    bool RequiresCrouch = false, bool OneWay = false);
+    bool RequiresCrouch = false, bool OneWay = false)
+{
+    /// <summary>All mesh tags at the sampled height and waterline. Other layers use None.</summary>
+    public NavTag Tags { get; init; }
+}
 
 /// <summary>Client-side marker. Matches runs on the game thread and should be cheap and side-effect free.</summary>
 public interface INavigationMarker
@@ -86,6 +90,15 @@ public static class NavigationMarkers
             if (marker.Matches(in sample)) { return new(marker.Label, marker.Color); }
         }
         return defaults[(int)sample.Mark];
+    }
+
+    internal static NavigationMark MeshMark(NavTag tags, NavAction mode)
+    {
+        if ((tags & NavTag.Exterior) != 0) { return NavigationMark.Exterior; }
+        if ((tags & NavTag.Terrain) != 0) { return NavigationMark.Terrain; }
+        if ((tags & NavTag.Sea) != 0) { return NavigationMark.Sea; }
+        if (mode == NavAction.Walk && (tags & NavTag.Stairs) != 0) { return NavigationMark.Stairs; }
+        return Action(mode);
     }
 
     internal static NavigationMark Action(NavAction action) => action switch
