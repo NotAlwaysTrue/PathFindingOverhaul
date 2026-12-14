@@ -4,6 +4,25 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
+internal readonly record struct PlatformDrop(Structure Surface, bool OntoPlatform, bool Forced)
+{
+    // Ragdoll only corrects standing height below ImpactTolerance. Leave
+    // one physics step for contact, and don't cross the entire 16-unit
+    // platform probe allowance in a single step.
+    internal const float ProbeDepth = 16;
+    internal static float ReleaseSpeed(HumanoidAnimController anim) => anim.ImpactTolerance / 3;
+
+    internal static bool CanLand(HumanoidAnimController anim, float height, float downwardSpeed, bool ontoPlatform)
+    {
+        float gravity = Math.Max(0, -GameMain.World.Gravity.Y);
+        const float dt = (float)Timing.Step;
+        float limit = anim.ImpactTolerance;
+        if (ontoPlatform) { limit = Math.Min(limit, ConvertUnits.ToSimUnits(ProbeDepth) / dt); }
+        limit -= gravity * dt;
+        return limit > 0 && downwardSpeed * downwardSpeed + 2 * gravity * ConvertUnits.ToSimUnits(height) < limit * limit;
+    }
+}
+
 internal sealed partial class Region
 {
     internal List<(Portal Span, Structure Platform)>? Platforms;
@@ -128,10 +147,21 @@ internal sealed partial class NavigationWorld
             if (platform.Removed || platform.IsDisabled || to.Region.Obsolete || !to.Allows(shape)) { continue; }
             var at = room.ToWorld(start);
             var landing = to.Region.ToWorld(end);
-            if (QueryPolicy.BelowWater(room, at) ||
-                shape.Actor?.AnimController is HumanoidAnimController anim &&
-                ConvertUnits.ToSimUnits(start.Y - end.Y) > anim.ImpactTolerance / 2 ||
-                room.Blocked(at, landing, shape, to.Mode)) { continue; }
+            // Keep physically open drops visible to reachability. The route
+            // search defers risky ones until all ordinary postures fail.
+            bool forced = false;
+            bool platformLanding = to.Has(NavTag.Platform) && !to.Has(NavTag.Floor);
+            if (shape.Actor?.AnimController is HumanoidAnimController anim)
+            {
+                float height = start.Y - end.Y;
+                bool tooHigh = ConvertUnits.ToSimUnits(height) > anim.ImpactTolerance / 2;
+                if (to.Mode == NavAction.Swim && tooHigh) { continue; }
+                // A one-way landing must arrest the fall before the next
+                // drop. Budget the same residual speed as stacked treads.
+                forced = to.Mode != NavAction.Swim && (tooHigh || !PlatformDrop.CanLand(anim, height,
+                    platformLanding ? PlatformDrop.ReleaseSpeed(anim) : 0, platformLanding));
+            }
+            if (QueryPolicy.BelowWater(room, at) || room.Blocked(at, landing, shape, to.Mode)) { continue; }
             if (room != to.Region)
             {
                 if (to.Region.Blocked(at, landing, shape, to.Mode)) { continue; }
@@ -142,7 +172,7 @@ internal sealed partial class NavigationWorld
                     CoversSeam(g,new(seam,seam),shape) && (g.ConnectedDoor != null ||
                     !Usable(g,0,shape) || !FitsOpening(g,seam,shape)))) { continue; }
             }
-            yield return new(to, new(at,at), landing, Action:true, DropPlatform:platform);
+            yield return new(to, new(at,at), landing, Action:true, Drop:new(platform,platformLanding,forced));
         }
     }
 

@@ -11,7 +11,7 @@ internal enum VerticalDirection : byte
 }
 
 internal readonly record struct Crossing(Face To, Portal Edge, Vector2 Landing, Gap? Gap = null, bool Action = false,
-    Gap? ArrivalGap = null, Vector2? Entry = null, Structure? DropPlatform = null, bool RequiresWater = false)
+    Gap? ArrivalGap = null, Vector2? Entry = null, PlatformDrop? Drop = null, bool RequiresWater = false)
 {
     internal Vector2 Via => Entry ?? Edge.Middle;
     internal bool IsPassageSpan => Action && Gap != null && Edge.A != Edge.B;

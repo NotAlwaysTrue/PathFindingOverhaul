@@ -299,14 +299,23 @@ internal static class LadderExitSteering
             route.Shape with { Crouches = false });
     }
 
-    // At the last node GoTo can complete and release the ladder before steering runs.
+    // GoTo can finish before steering runs, either releasing a ladder
+    // early or counting a fly-by of the landing as a completed order.
     [HarmonyPatch(typeof(AIObjectiveGoTo), nameof(AIObjectiveGoTo.IsCloseEnough), MethodType.Getter)]
     [HarmonyPostfix]
     static void CheckArrival(AIObjectiveGoTo __instance, ref bool __result)
     {
-        if (__result && __instance.character is { IsClimbing: true, AnimController: HumanoidAnimController,
-                AIController: HumanAIController { SteeringManager: IndoorsSteeringManager { CurrentPath: { } path } } } actor &&
-            TryExit(actor,path,out _)) { __result = false; }
+        if (!__result || __instance.character is not { AnimController: HumanoidAnimController anim,
+                AIController: HumanAIController { SteeringManager: IndoorsSteeringManager { CurrentPath: { } path } } } actor)
+        { return; }
+        if (actor.IsClimbing)
+        {
+            if (TryExit(actor,path,out _)) { __result = false; }
+            return;
+        }
+        if (!anim.InWater && (!anim.OnGround || anim.Collider.LinearVelocity.Y <= -PlatformDrop.ReleaseSpeed(anim)) &&
+            path.CurrentNode is WayPoint current && Navigator.Routes.TryGetValue(path,out var route) &&
+            route.ActivePlatformDrop == current) { __result = false; }
     }
 
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
@@ -348,7 +357,14 @@ internal static class DropSteering
             !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
 
         int index = path.CurrentIndex;
-        if (!ContinuingDrop(route,index,actor,anim,out var diff) && !CanDrop(route,index,actor,anim,out diff))
+        // Keep steering on the landing until contact. Advancing to a walking
+        // node in midair can turn IgnorePlatforms back on over the landing.
+        if (InFlight(route,current,anim))
+        {
+            __result = -Vector2.UnitY;
+            return false;
+        }
+        if (!CanDrop(route,index,actor,anim,out var diff))
         {
             if (current.ConnectedGap != null || current.Ladders != null ||
                 Math.Abs(current.WorldPosition.X - actor.WorldPosition.X) > ExitReach(route) ||
@@ -357,8 +373,6 @@ internal static class DropSteering
                 route.Steps[index + 1].DropSurface is { IsPlatform: false } stairs && current.Stairs != stairs) { return true; }
             path.SkipToNextNode();
         }
-        if (route.Steps[path.CurrentIndex].DropSurface is { IsPlatform: true })
-        { route.ActivePlatformDrop = path.CurrentNode; }
         __result = ConvertUnits.ToSimUnits(new Vector2(Math.Clamp(diff.X,-32,32),Math.Min(diff.Y,-24)));
         return false;
     }
@@ -369,35 +383,29 @@ internal static class DropSteering
         if ((uint)index >= (uint)route.Steps.Length || route.Steps[index] is not { DropSurface: Structure surface } step ||
             !OnDropSurface(anim,surface)) { return false; }
         diff = step.Target.WorldPosition - actor.WorldPosition;
-        return WithinDropRange(route,anim,surface,diff);
+        if (diff.Y >= -1 || surface.IsPlatform && Math.Abs(diff.X) > ExitReach(route) ||
+            !step.ForcedDrop && ConvertUnits.ToSimUnits(-diff.Y) > anim.ImpactTolerance / 2) { return false; }
+        if (!surface.IsPlatform || step.Target.IsInWater) { return true; }
+        // OnGround can be true for a frame as the actor passes through a
+        // landing. Wait for support to arrest the previous fall first.
+        float speed = Math.Max(0, -anim.Collider.LinearVelocity.Y);
+        float drift = anim.Collider.LinearVelocity.X * FallTime(-diff.Y);
+        return anim.OnGround && Math.Abs(diff.X - ConvertUnits.ToDisplayUnits(drift)) <= ExitReach(route) &&
+            speed < PlatformDrop.ReleaseSpeed(anim) &&
+            (step.ForcedDrop || PlatformDrop.CanLand(anim, -diff.Y, speed, step.OntoPlatform));
     }
 
-    // Route waypoints are rounded to display units.
-    private static bool WithinDropRange(RouteRecord route, HumanoidAnimController anim, Structure surface, Vector2 diff) =>
-        diff.Y < -1 && ConvertUnits.ToSimUnits(-diff.Y) <= anim.ImpactTolerance / 2 &&
-        (!surface.IsPlatform || Math.Abs(diff.X) <= ExitReach(route));
+    private static float FallTime(float height) =>
+        MathF.Sqrt(2 * ConvertUnits.ToSimUnits(height) / Math.Max(0.01f, -GameMain.World.Gravity.Y));
+
+    // Even after passing the target height, wait for actual support. The
+    // previous landing is no longer usable if the actor ends up below it.
+    private static bool InFlight(RouteRecord route, WayPoint target, HumanoidAnimController anim) =>
+        route.ActivePlatformDrop == target &&
+        (!anim.OnGround || anim.Collider.LinearVelocity.Y <= -PlatformDrop.ReleaseSpeed(anim));
 
     private static bool OnDropSurface(HumanoidAnimController anim, Structure surface) => !surface.Removed &&
         (surface.IsPlatform ? !surface.IsDisabled && anim.floorFixture?.Body.UserData == surface : anim.Stairs == surface);
-
-    // Releasing the platform clears floorFixture before the collider has
-    // passed through it. Keep the landing node active during that interval.
-    private static bool ContinuingDrop(RouteRecord route, int index, Character actor, HumanoidAnimController anim, out Vector2 diff)
-    {
-        diff = default;
-        if ((uint)index >= (uint)route.Steps.Length ||
-            route.Steps[index].DropSurface is not { IsPlatform: true, Removed: false, IsDisabled: false } platform)
-        { return false; }
-        var target = route.Steps[index].Target;
-        // Native steering may already have released the floor on the frame
-        // that advanced from the departure node to the landing.
-        if (route.ActivePlatformDrop != target && !(anim.IgnorePlatforms && anim.floorFixture == null))
-        { return false; }
-        diff = target.WorldPosition - actor.WorldPosition;
-        return WithinDropRange(route,anim,platform,diff) &&
-            actor.Position.Y >= platform.Rect.Y &&
-            (anim.floorFixture?.Body.UserData is not Structure { IsPlatform: true } floor || floor == platform);
-    }
 
     [HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
     [HarmonyPostfix]
@@ -424,7 +432,7 @@ internal static class DropSteering
                 const float fallTime = 0.3f;
                 speedLimit = Math.Min(speedLimit, ConvertUnits.ToSimUnits(error) / fallTime);
                 anim.IgnorePlatforms = error <= ExitReach(route) &&
-                    anim.Collider.LinearVelocity.Y > -anim.ImpactTolerance / 3;
+                    anim.Collider.LinearVelocity.Y > -PlatformDrop.ReleaseSpeed(anim);
             }
             var movement = anim.TargetMovement;
             movement.X = Math.Clamp(movement.X, -speedLimit, speedLimit);
@@ -432,9 +440,25 @@ internal static class DropSteering
             return;
         }
         if (step.DropSurface is not { IsPlatform: true } platform) { return; }
-        if (ContinuingDrop(route,path.CurrentIndex,actor,anim,out _)) { anim.IgnorePlatforms = true; }
-        else if (OnDropSurface(anim,platform))
-        { anim.IgnorePlatforms = WithinDropRange(route,anim,platform,step.Target.WorldPosition - actor.WorldPosition); }
+        if (InFlight(route,step.Target,anim))
+        {
+            // Restore collisions as soon as the feet clear the source.
+            anim.IgnorePlatforms = anim.GetColliderBottom().Y >=
+                ConvertUnits.ToSimUnits(platform.Rect.Y - PlatformDrop.ProbeDepth);
+            return;
+        }
+        var diff = step.Target.WorldPosition - actor.WorldPosition;
+        if (diff.Y < -1 && !step.Target.IsInWater && OnDropSurface(anim,platform))
+        {
+            // Horizontal velocity persists in free fall. Brake on the source
+            // until the projected landing is within reach of the waypoint.
+            var movement = anim.TargetMovement;
+            float limit = ConvertUnits.ToSimUnits(Math.Abs(diff.X)) / FallTime(-diff.Y);
+            movement.X = Math.Clamp(movement.X, -limit, limit);
+            anim.TargetMovement = movement;
+        }
+        anim.IgnorePlatforms = CanDrop(route,path.CurrentIndex,actor,anim,out _);
+        route.ActivePlatformDrop = anim.IgnorePlatforms ? step.Target : null;
     }
 
     private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);

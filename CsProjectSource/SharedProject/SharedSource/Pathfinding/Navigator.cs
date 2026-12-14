@@ -10,15 +10,19 @@ namespace PathFindingRework;
 
 internal enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
 internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Entity? Interaction, bool RequiresCrouch = false,
-    Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None);
+    Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None,
+    bool ForcedDrop = false, bool OntoPlatform = false);
 
 internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps, string reason, Door? blockedDoor = null,
-    Dictionary<WayPoint, Structure>? platformDrops = null, Dictionary<WayPoint,Portal>? swimPassages = null)
+    Dictionary<WayPoint, PlatformDrop>? platformDrops = null, Dictionary<WayPoint,Portal>? swimPassages = null)
 {
     internal string Reason { get; } = reason;
     internal AgentShape Shape => shape;
     internal Door? BlockedDoor => blockedDoor;
     internal bool HasContinuation { get; init; }
+    // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
+    internal float TravelCost { get; init; } = float.PositiveInfinity;
+    internal int RegionCount => byKey.Count;
     private int progressIndex = -1;
     private float progressDistance;
     private double lastProgress;
@@ -68,7 +72,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             bool crouch = shape.Crouches && !n.IsInWater && !CanStand(previous,n);
             var stairExit = previous?.Stairs is Structure previousStair && n.Stairs != previousStair && n.ConnectedDoor == null &&
                 n.Ladders == null && !n.IsInWater ? previousStair : null;
-            var platform = platformDrops?.GetValueOrDefault(n);
+            var drop = platformDrops?.GetValueOrDefault(n);
+            var platform = drop?.Surface;
             RouteStep step = n switch
             {
                 _ when platform != null => new(n, NavAction.Drop, platform),
@@ -97,6 +102,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             {
                 RequiresCrouch = crouch,
                 DropSurface = platform ?? stairExit,
+                ForcedDrop = drop is { Forced: true },
+                OntoPlatform = drop is { OntoPlatform: true },
                 Direction = direction
             };
         }
@@ -220,7 +227,18 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         for (int i = path.CurrentIndex; i < Math.Min(path.CurrentIndex + 2, path.Nodes.Count); i++)
         {
             var n = path.Nodes[i];
-            if (platformDrops?.GetValueOrDefault(n) is { } platform && (platform.Removed || platform.IsDisabled)) { return false; }
+            if (platformDrops?.GetValueOrDefault(n).Surface is { } platform)
+            {
+                if (platform.Removed || platform.IsDisabled) { return false; }
+                // A forced drop can miss a one-way landing even inside the
+                // same hull. Replan from the lower floor once the fall stops.
+                if (i == path.CurrentIndex && !n.IsInWater &&
+                    shape.Actor is { IsClimbing: false, AnimController: HumanoidAnimController
+                        { OnGround: true, InWater: false } anim } landedActor &&
+                    n.WorldPosition.Y - landedActor.WorldPosition.Y > 2 * Region.WalkBandHalfHeight &&
+                    Math.Abs(anim.Collider.LinearVelocity.Y) < PlatformDrop.ReleaseSpeed(anim))
+                { return false; }
+            }
             if (n.ConnectedGap is Gap g && gates.TryGetValue(g,out var gate) &&
                 (!NavigationWorld.Usable(g,0,shape) || DoorState(g) != gate.State ||
                 !g.IsRoomToRoom && Vector2.DistanceSquared(g.Position,gate.Location) > 32*32)) { return false; }
@@ -321,71 +339,97 @@ internal static class Navigator
         var b = ConvertUnits.ToDisplayUnits(end) + offset;
         var shape = overrideShape ?? Shape(finder, gapWidth, host ?? startHull?.Submarine, a, b);
         var budget = new SearchBudget(shape.Character,localSwimProbe);
-        var policy = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
-            outsidePenalty, startFilter, endFilter, nodeFilter, budget:budget);
         var previous = history.GetOrCreateValue(finder);
         string cause = previous.Invalidation ?? (previous.Goal is not Vector2 old ? "New route" :
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
         previous.Goal = b; previous.Invalidation = null;
         string description = $"{cause} ({reason})";
         SteeringPath path;
-        if (shape.Vessel != null && host == null && Level.Loaded is Level level &&
-            finder.GetNodePenalty?.Target is Steering { navigateTactically: false } helm &&
-            end == ConvertUnits.ToSimUnits(helm.LevelEndSelected ? level.EndExitPosition : level.StartExitPosition))
+        QueryPolicy policy;
+        // Only retry if an otherwise open drop was actually pruned. Share
+        // the query budget and preserve every filter, including door access.
+        while (true)
         {
-            path = SearchHelmExit(a, b, level, shape, policy, visibility, description);
-        }
-        else if (NavigationSettings.Crew && endFilter != null && shape.Actor?.AIController is HumanAIController human &&
-            human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Gap leak } approach &&
-            leak.ConnectedWall != null && Vector2.DistanceSquared(leak.WorldPosition, b) < 4)
-        {
-            path = SearchLeak(leak, approach.CloseEnough, a, b, shape, startHull, policy, visibility,
-                description, currentStairs, currentPath);
-            if (path.Unreachable && !budget.Exhausted && !shape.Actor.AnimController.InWater && shape.Crouching() is AgentShape low)
+            policy = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
+                outsidePenalty, startFilter, endFilter, nodeFilter, budget:budget);
+            if (shape.Vessel != null && host == null && Level.Loaded is Level level &&
+                finder.GetNodePenalty?.Target is Steering { navigateTactically: false } helm &&
+                end == ConvertUnits.ToSimUnits(helm.LevelEndSelected ? level.EndExitPosition : level.StartExitPosition))
             {
-                var lowPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, low.Right - low.Left),
-                    outsidePenalty, startFilter, endFilter, nodeFilter, crouching:true, budget:budget);
-                var lowPath = SearchLeak(leak, approach.CloseEnough, a, b, low, startHull, lowPolicy, visibility,
-                    $"[Crouch] {description}", currentStairs, currentPath);
-                if (!lowPath.Unreachable) { path = lowPath; policy = lowPolicy; }
+                path = SearchHelmExit(a, b, level, shape, policy, visibility, description);
             }
-        }
-        else
-        {
-            policy.AllowSegments = allowSegments && shape.Actor?.AIController is HumanAIController;
-            path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
-                overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks, out var retry,
-                deferDoors: nodeFilter == null && shape.CanCrouch && shape.Actor is { AnimController.InWater: false });
-            if (!budget.Exhausted && (path.Unreachable || Routes.TryGetValue(path, out var standing) && standing.BlockedDoor != null) &&
-                shape.Actor is { AnimController.InWater: false } && shape.Crouching() is AgentShape crouched &&
-                Hull.FindHull(a, startHull) is { Submarine: Submarine vessel } &&
-                Hull.FindHull(b) is { } destination && destination.Submarine == vessel)
+            else if (NavigationSettings.Crew && endFilter != null && shape.Actor?.AIController is HumanAIController human &&
+                human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Gap leak } approach &&
+                leak.ConnectedWall != null && Vector2.DistanceSquared(leak.WorldPosition, b) < 4)
             {
-                var crouchPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, crouched.Right - crouched.Left),
-                    outsidePenalty, startFilter, endFilter, nodeFilter, crouching:true, budget:budget);
-                string lowReason = $"[Crouch] {description}";
-                var crouchPath = Search(a, b, crouched, startHull, crouchPolicy, visibility, lowReason,
-                    currentStairs, currentPath, false, out var lowRetry, deferDoors: nodeFilter == null);
-                // A complete crouching path always wins over stopping at a door.
-                // If both postures failed, still prefer the standing approach.
-                if (Routes.TryGetValue(crouchPath,out var route) && route.BlockedDoor == null)
+                // A standing search can exhaust the entire budget looking for a way
+                // around a low repair point. Share the remaining faces with the retry.
+                // A refresh while swimming indoors can still need a crouched walk
+                // after leaving the water. Submerged edges retain full swim clearance.
+                var crouching = !shape.Actor.AnimController.InWater || shape.Actor.CurrentHull != null
+                    ? shape.Crouching() : null;
+                budget.ReserveForCrouch = crouching.HasValue;
+                path = SearchLeak(leak, approach.CloseEnough, a, b, shape, startHull, policy, visibility,
+                    description, currentStairs, currentPath);
+                budget.ReserveForCrouch = false;
+                if (path.Unreachable && !budget.Exhausted && crouching is AgentShape low)
                 {
-                    path = crouchPath;
-                    policy = crouchPolicy;
+                    var lowPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, low.Right - low.Left),
+                        outsidePenalty, startFilter, endFilter, nodeFilter, crouching:true, budget:budget);
+                    var lowPath = SearchLeak(leak, approach.CloseEnough, a, b, low, startHull, lowPolicy, visibility,
+                        $"[Crouch] {description}", currentStairs, currentPath);
+                    if (!lowPath.Unreachable) { path = lowPath; policy = lowPolicy; }
                 }
-                else
+            }
+            else
+            {
+                policy.AllowSegments = allowSegments && shape.Actor?.AIController is HumanAIController;
+                path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
+                    overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks, out var retry,
+                    deferDoors: nodeFilter == null && shape.CanCrouch && shape.Actor is { AnimController.InWater: false });
+                Routes.TryGetValue(path, out var standing);
+                bool fallback = path.Unreachable || standing?.BlockedDoor != null;
+                // Linked hulls can be subdivisions of one room separated by a low beam.
+                // Compare postures only if the standing route leaves that pair.
+                bool detour = standing is { HasContinuation: false, RegionCount: > 2 } &&
+                    policy.EstimatesTravelTime && shape.Actor?.AIController is HumanAIController;
+                if (!budget.Exhausted && (fallback || detour) &&
+                    shape.Actor is { AnimController.InWater: false } && shape.Crouching() is AgentShape crouched &&
+                    Hull.FindHull(a, startHull) is { Submarine: Submarine vessel } origin &&
+                    Hull.FindHull(b) is { } destination && destination.Submarine == vessel &&
+                    (fallback || origin.linkedTo.Contains(destination)))
                 {
-                    if (retry is { } standingRetry)
-                    { path = standingRetry.TryApproach(a,b,shape,policy,description,path); }
-                    if (path.Unreachable)
+                    var crouchPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, crouched.Right - crouched.Left),
+                        outsidePenalty, startFilter, endFilter, nodeFilter, crouching:true, budget:budget);
+                    string lowReason = $"[Crouch] {description}";
+                    var crouchPath = Search(a, b, crouched, startHull, crouchPolicy, visibility, lowReason,
+                        currentStairs, currentPath, false, out var lowRetry, deferDoors: nodeFilter == null);
+                    // A complete crouching path always wins over stopping at a door.
+                    // If both postures failed, still prefer the standing approach.
+                    if (Routes.TryGetValue(crouchPath,out var route) && route.BlockedDoor == null &&
+                        !route.HasContinuation && (fallback || route.TravelCost < standing!.TravelCost) &&
+                        !route.BrokenFooting(crouchPath))
                     {
-                        if (lowRetry is { } crouchingRetry)
-                        { crouchPath = crouchingRetry.TryApproach(a,b,crouched,crouchPolicy,lowReason,crouchPath); }
-                        if (!crouchPath.Unreachable) { path = crouchPath; policy = crouchPolicy; }
+                        path = crouchPath;
+                        policy = crouchPolicy;
+                    }
+                    else if (fallback)
+                    {
+                        if (retry is { } standingRetry)
+                        { path = standingRetry.TryApproach(a,b,shape,policy,description,path); }
+                        if (path.Unreachable)
+                        {
+                            if (lowRetry is { } crouchingRetry)
+                            { crouchPath = crouchingRetry.TryApproach(a,b,crouched,crouchPolicy,lowReason,crouchPath); }
+                            if (!crouchPath.Unreachable) { path = crouchPath; policy = crouchPolicy; }
+                        }
                     }
                 }
+                else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path); }
             }
-            else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path); }
+            if (!path.Unreachable || !budget.DeferredDrop || budget.AllowForcedDrops || budget.Exhausted) { break; }
+            budget.AllowForcedDrops = true;
+            description = $"[Forced drop] {description}";
         }
         if (path.Unreachable && budget.Exhausted) { path = NoPath(budget.Failure); }
         if (Routes.TryGetValue(path, out var record))
@@ -683,7 +727,8 @@ internal static class Navigator
             if (source == target || source.HeightVariant || target.HeightVariant) { return; }
             rooms.Enqueue(target);
             TowardGoal.Add(target,(target,goal.World,0));
-            while (TowardGoal.Count <= SearchBudget.CharacterFaceLimit && rooms.TryDequeue(out var room))
+            const int roomLimit = 512;
+            while (TowardGoal.Count <= roomLimit && rooms.TryDequeue(out var room))
             {
                 if (room.IncomingFaces == null) { continue; }
                 var next = TowardGoal[room];
@@ -1011,7 +1056,7 @@ internal static class Navigator
             Add(path,first.Region,first.World);
             AddDescent(path,last.Region,last.World,posture);
             string label = posture.Crouches && !shape.Crouches ? $"[Crouch] {reason}" : reason;
-            Routes.Add(path,new(posture,regions,[],$"[Direct] {label}"));
+            Routes.Add(path,new(posture,regions,[],$"[Direct] {label}") { TravelCost = length });
             return path;
         }
     }
@@ -1125,6 +1170,11 @@ internal static class Navigator
             void Clip(Crossing crossing)
             {
                 if (!crossing.To.Allows(shape)) { return; }
+                if (crossing.Drop is { Forced: true } && !budget.AllowForcedDrops)
+                {
+                    budget.DeferredDrop = true;
+                    return;
+                }
                 if (crossing.Action || crossing.Edge.A == crossing.Edge.B)
                 {
                     buffers.Clipped.Add(crossing);
@@ -1304,6 +1354,10 @@ internal static class Navigator
                 if (!crossings.TryGetValue(v.Face, out var exits))
                 {
                     if (RefinementComplete()) { break; }
+                    // Spend the extra faces on finding a feasible route. Once one
+                    // exists, keep relaxing known exits without growing the search.
+                    if (shape.Character && crossings.Count >= SearchBudget.InitialFaceLimit &&
+                        (finish >= 0 || direct != null)) { continue; }
                     if (!budget.TryExpand()) { continue; }
                     crossings[v.Face] = exits = Exits(v.Face);
                 }
@@ -1404,7 +1458,7 @@ internal static class Navigator
             accumulated += v.G + policy.MinimumTravelCost(v.Node.World,dst.World);
         }
         var result = new SteeringPath { Cost = finalCost + (float)accumulated };
-        Dictionary<WayPoint, Structure>? platformDrops = null;
+        Dictionary<WayPoint, PlatformDrop>? platformDrops = null;
         Dictionary<WayPoint, Portal>? swimPassages = null;
         if (terminalDoor != null)
         {
@@ -1504,7 +1558,7 @@ internal static class Navigator
                 trail.Select(i => visits[i].Face.Region).Append(src.Region).Distinct().ToArray(),
                 path.Nodes.Select(n => n.ConnectedGap).OfType<Gap>().Distinct().ToArray(),
                 terminalDoor == null ? $"[{strategy}] {reason}" : $"[{strategy}] Approach door {terminalDoor.Item.ID} ({reason})",
-                terminalDoor, platformDrops, swimPassages) { HasContinuation = partial };
+                terminalDoor, platformDrops, swimPassages) { HasContinuation = partial, TravelCost = finalCost };
             Routes.Add(path,record);
         }
     }
@@ -1512,7 +1566,7 @@ internal static class Navigator
     // A shallow water layer can split a continuous ladder inside a hatch. Native
     // steering must see the hatch as NextNode before the closed lid stops the bot.
     private static void TrimHatchApproach(List<WayPoint> nodes, Door hatch,
-        Dictionary<WayPoint, Structure>? drops, Dictionary<WayPoint, Portal>? swimPassages)
+        Dictionary<WayPoint, PlatformDrop>? drops, Dictionary<WayPoint, Portal>? swimPassages)
     {
         var gate = nodes[^1];
         if (gate.Ladders is not Ladder ladder || gate.CurrentHull is not Hull hull ||
@@ -1539,7 +1593,7 @@ internal static class Navigator
         nodes.RemoveRange(first,nodes.Count - 1 - first);
     }
 
-    private static void AddLanding(SteeringPath path, in Crossing crossing, ref Dictionary<WayPoint, Structure>? drops,
+    private static void AddLanding(SteeringPath path, in Crossing crossing, ref Dictionary<WayPoint, PlatformDrop>? drops,
         ref Dictionary<WayPoint,Portal>? swimPassages)
     {
         if (crossing.Gap?.ConnectedDoor is { IsHorizontal: true } hatch)
@@ -1550,14 +1604,14 @@ internal static class Navigator
         {
             (swimPassages ??= [])[path.Nodes[^1]] = new(room.ToLocal(crossing.Via),room.ToLocal(crossing.Landing));
         }
-        if (crossing.DropPlatform is Structure platform) { (drops ??= [])[path.Nodes[^1]] = platform; }
+        if (crossing.Drop is { } drop) { (drops ??= [])[path.Nodes[^1]] = drop; }
     }
 
-    private static Dictionary<WayPoint, Structure>? AddVerifiedCrossings(SteeringPath path, RoutePoint src,
+    private static Dictionary<WayPoint, PlatformDrop>? AddVerifiedCrossings(SteeringPath path, RoutePoint src,
         RoutePoint dst, SearchBuffers buffers, AgentShape shape, out Dictionary<WayPoint,Portal>? swimPassages)
     {
         swimPassages = null;
-        Dictionary<WayPoint, Structure>? drops = null;
+        Dictionary<WayPoint, PlatformDrop>? drops = null;
         Add(path, src.Region, src.World);
         foreach (int i in buffers.Trail)
         {

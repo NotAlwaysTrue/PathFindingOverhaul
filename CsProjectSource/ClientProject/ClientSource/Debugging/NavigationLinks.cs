@@ -71,7 +71,7 @@ internal sealed partial class MeshPreview
             {
                 if (drop.To.Region == region ? !islands.Contains(drop.To.Island) : !world.Reachable(drop.To,shape)) { continue; }
                 yield return new(new(region.ToLocal(drop.Via), region.ToLocal(drop.Landing)),
-                    drop.DropPlatform!, VerticalDirection.Drop | VerticalDirection.OneWay);
+                    drop.Drop!.Value.Surface, VerticalDirection.Drop | VerticalDirection.OneWay);
             }
         }
         // A continuous vertical walk area needs no equipment or extra graph edge.

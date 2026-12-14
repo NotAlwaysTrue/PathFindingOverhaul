@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using Barotrauma;
 using Barotrauma.Items.Components;
@@ -118,6 +119,73 @@ internal static class DockedLeakTargets
         if (!NavigationSettings.Crew || !__result || __0.Submarine is not { } target ||
             __instance.character is not { Submarine: { } source, AIController: HumanAIController } actor) { return; }
         __result = DockingRoute.CanTraverse(source, target, actor);
+    }
+}
+
+// An abandoned operation may remain in the objective list or be returned
+// as the active order until the next update. Only filter ownership checks:
+// cleanup and order management still need to see the original objective.
+[HarmonyPatch]
+internal static class OperationClaims
+{
+    static IEnumerable<MethodBase> TargetMethods()
+    {
+        yield return AccessTools.DeclaredMethod(typeof(HumanAIController), nameof(HumanAIController.IsItemTargetedBySomeone));
+        // Vanilla checks the active operator, competing orders and equipment
+        // priorities in predicates and local functions. Ignore compiler numbering.
+        foreach (var method in typeof(AIObjectiveOperateItem).GetNestedTypes(BindingFlags.NonPublic)
+            .SelectMany(AccessTools.GetDeclaredMethods))
+        {
+            if (method.ReturnType != typeof(bool)) { continue; }
+            if (method.Name.StartsWith("<IsItemOperatedByAnother>", StringComparison.Ordinal) ||
+                method.Name.StartsWith("<GetPriority>g__IsAnotherOrderTargetingSameItem|", StringComparison.Ordinal) ||
+                method.Name.StartsWith("<Act>b__", StringComparison.Ordinal) &&
+                method.GetParameters() is [{ ParameterType: Type type }] && type == typeof(HumanAIController))
+            { yield return method; }
+        }
+    }
+
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var active = AccessTools.DeclaredMethod(typeof(OperationClaims), nameof(ActiveOperation));
+        var selection = AccessTools.PropertyGetter(typeof(Character), nameof(Character.SelectedItem));
+        var selected = AccessTools.DeclaredMethod(typeof(OperationClaims), nameof(SelectedDevice));
+        foreach (var instruction in instructions)
+        {
+            if (instruction.opcode == OpCodes.Isinst && Equals(instruction.operand, typeof(AIObjectiveOperateItem)))
+            {
+                instruction.opcode = OpCodes.Call;
+                instruction.operand = active;
+            }
+            else if (instruction.Calls(selection))
+            {
+                instruction.opcode = OpCodes.Call;
+                instruction.operand = selected;
+            }
+            yield return instruction;
+        }
+    }
+
+    // Quick assignment checks selection before scanning the objective list.
+    // Ignore only the stale selection of the bot that just yielded this device.
+    private static Item? SelectedDevice(Character character)
+    {
+        var item = character.SelectedItem;
+        if (item != null && NavigationSettings.Crew && character is { IsBot: true, IsPlayer: false,
+            AIController: HumanAIController ai } && ai.ObjectiveManager.CurrentObjective is AIObjectiveOperateItem operation &&
+            operation.GetTarget()?.Item == item && ActiveOperation(operation) == null) { return null; }
+        return item;
+    }
+
+    private static AIObjectiveOperateItem? ActiveOperation(AIObjective? objective)
+    {
+        if (objective is not AIObjectiveOperateItem operation) { return null; }
+        if (!NavigationSettings.Crew) { return operation; }
+        for (var task = objective; task != null; task = task.SourceObjective)
+        {
+            if (task.Abandon) { return null; }
+        }
+        return operation;
     }
 }
 
