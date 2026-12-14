@@ -45,14 +45,7 @@ internal static class ExteriorTaskRoutes
         if (target is null or Entity { Removed: true } || target == move.character) { return false; }
 
         var source = move.character.CurrentHull?.Submarine;
-        if (source != null)
-        {
-            // A wall, leak or hatch may be centered outside its room. Its
-            // owning vessel still determines whether the trip is internal.
-            var destination = target.Submarine ?? Hull.FindHull(target.WorldPosition)?.Submarine;
-            if (destination != null && source.IsConnectedTo(destination)) { return false; }
-        }
-        else if (target is Hull)
+        if (source == null && target is Hull)
         {
             // An actor already in the water must be able to re-enter a room.
             return true;
@@ -61,10 +54,15 @@ internal static class ExteriorTaskRoutes
         // Native exploration, return and follow orders opt in themselves.
         // Only direct movement orders and the actual rescue leg may opt in
         // implicitly. Fetching supplies for a rescue is still an indoor task.
-        if (move.AllowGoingOutside || move.objectiveManager.IsOrder(move)) { return true; }
-        return target is Character patient && !patient.IsDead &&
+        bool mayLeave = move.AllowGoingOutside || move.objectiveManager.IsOrder(move) ||
+            target is Character { IsDead: false } patient &&
             move.objectiveManager.GetFirstActiveObjective<AIObjectiveRescue>() is { } rescue &&
             rescue.Target == patient && rescue.goToObjective == move;
+        if (!mayLeave || source == null) { return mayLeave; }
+
+        // A wall, leak or hatch may be centered outside its room.
+        var destination = target.Submarine ?? Hull.FindHull(target.WorldPosition)?.Submarine;
+        return destination == null || !DockingRoute.CanTraverse(source, destination, move.character);
     }
 }
 
@@ -80,59 +78,54 @@ internal static class ExteriorTaskPriority
         objective.AllowOutsideSubmarine || NavigationSettings.Crew && objective is AIObjectiveGoTo move && ExteriorTaskRoutes.RequiresExterior(move);
 }
 
-// A miniature, unwired copy can still match the reactor order and win the
-// autonomous random selection. Leave explicit orders and backup reactors alone.
-[HarmonyPatch(typeof(OrderPrefab), nameof(OrderPrefab.GetMatchingItems), typeof(Submarine), typeof(bool),
-    typeof(CharacterTeamType?), typeof(Character), typeof(Identifier))]
+// Filter only the job's automatic target selection. The command UI uses
+// the same prefab lookup to decide whether to show a target picker.
+[HarmonyPatch(typeof(AIObjectiveManager), nameof(AIObjectiveManager.CreateAutonomousObjectives))]
 internal static class ReactorOrderTargets
 {
-    static void Postfix(OrderPrefab __instance, List<Item> __result)
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+        instructions.MethodReplacer(AccessTools.Method(typeof(OrderPrefab), nameof(OrderPrefab.GetMatchingItems),
+            [typeof(Submarine), typeof(bool), typeof(CharacterTeamType?), typeof(Character), typeof(Identifier)]),
+            AccessTools.DeclaredMethod(typeof(ReactorOrderTargets), nameof(AutomaticTargets)));
+
+    private static List<Item> AutomaticTargets(OrderPrefab prefab, Submarine submarine, bool playerSubOrOutpost,
+        CharacterTeamType? team, Character actor, Identifier option)
     {
-        if (!NavigationSettings.Crew || __instance.Identifier != "operatereactor" || __result.Count < 2) { return; }
-        for (int i = __result.Count - 1; i >= 0; i--)
+        var items = prefab.GetMatchingItems(submarine, playerSubOrOutpost, team, actor, option);
+        if (!NavigationSettings.Crew || prefab.Identifier != "operatereactor" || items.Count < 2) { return items; }
+        for (int i = items.Count - 1; i >= 0; i--)
         {
-            var item = __result[i];
+            var item = items[i];
             if (!item.Prefab.RequireBodyInsideTrigger || item.Prefab.Triggers.Length == 0 ||
                 item.GetComponent<Reactor>() is not { PowerOn: false } ||
                 item.Connections == null || item.Connections.Any(c => c.Wires.Count > 0)) { continue; }
-            if (__result.Any(other => other.Submarine == item.Submarine && other.Prefab == item.Prefab &&
+            if (items.Any(other => other.Submarine == item.Submarine && other.Prefab == item.Prefab &&
                 other.Scale >= item.Scale * 10 && other.GetComponent<Reactor>() is { } reactor &&
                 reactor.powerOuts.Any(output => output.Recipients.Count > 0)))
-            { __result.RemoveAt(i); }
+            { items.RemoveAt(i); }
         }
+        return items;
     }
 }
 
-// The repair tool only works in the leak's submarine. A docked drone can
-// belong to the crew while every hatch into it is too small for this bot.
+// Keep vanilla's eligibility checks. A usable hatch on the destination
+// alone does not mean the repairer can cross the intervening vessels.
 [HarmonyPatch(typeof(AIObjectiveFixLeaks), "IsValidTarget", typeof(Gap))]
 internal static class DockedLeakTargets
 {
     static void Postfix(AIObjectiveFixLeaks __instance, Gap __0, ref bool __result)
     {
-        if (!NavigationSettings.Crew || !__result || __0.Submarine is not Submarine target || __instance.character is not
-            { Submarine: { } source, AIController: HumanAIController ai } || source == target) { return; }
-        var shape = AgentShape.ForCharacter(ai);
-        bool docked = false;
-        foreach (var port in DockingPort.List)
-        {
-            if (port.Item.Submarine != target || !port.Docked || port.DockingTarget is not { } peer) { continue; }
-            docked = true;
-            // The temporary gap belongs to just one port. Some small craft
-            // have this opening but no separate door component on either side.
-            if (Fits(port.gap ?? peer.gap) && Fits(port.Door?.LinkedGap) && Fits(peer.Door?.LinkedGap)) { return; }
-        }
-        if (docked) { __result = false; }
-
-        bool Fits(Gap? gap) => gap == null ||
-            gap.CanFitThrough(shape.RequiredOpening(gap)) ||
-            shape.Crouching() is { } low && gap.CanFitThrough(low.RequiredOpening(gap));
+        if (!NavigationSettings.Crew || !__result || __0.Submarine is not { } target ||
+            __instance.character is not { Submarine: { } source, AIController: HumanAIController } actor) { return; }
+        __result = DockingRoute.CanTraverse(source, target, actor);
     }
 }
 
 [HarmonyPatch(typeof(RepairTool), nameof(RepairTool.CrewAIOperate))]
 internal static class LeakRepairProgress
 {
+    private const float AlignmentGrace = 0.35f;
+
     // A tool may change hands or move to another section. Keep the working
     // position only for this operation, in the submarine's local coordinates.
     private sealed class WeldingState
@@ -140,8 +133,20 @@ internal static class LeakRepairProgress
         internal Hull? WorkingRoom;
         internal Vector2 WorkingPosition;
         internal float Stalled;
+        internal float SwimStalled;
+        internal Item? WorkingLadder;
         internal int Attempts;
         internal Vector2? LastTarget;
+
+        internal void RecordProgress(Character actor)
+        {
+            WorkingLadder = actor.IsClimbing ? actor.SelectedSecondaryItem : null;
+            WorkingRoom = actor.IsClimbing ? null : actor.CurrentHull;
+            WorkingPosition = actor.Position;
+            Stalled = SwimStalled = 0;
+            Attempts = 0;
+            LastTarget = null;
+        }
     }
 
     private static readonly ConditionalWeakTable<AIObjectiveOperateItem, WeldingState> welding = new();
@@ -164,8 +169,6 @@ internal static class LeakRepairProgress
             return false;
         }
         __state = leak.Open;
-        if (character.IsClimbing && character.AnimController.InWater && leak.linkedTo.Contains(character.CurrentHull))
-        { character.StopClimbing(); }
         return true;
     }
 
@@ -189,16 +192,36 @@ internal static class LeakRepairProgress
             return;
         }
 
-        // Swimming past the breach can push the nozzle through the wall.
-        // Hold a working distance on the inside and keep the native aim and tool checks.
-        if (progressing) { welding.Remove(objective); }
+        if (progressing)
+        {
+            // Reach is an estimate. Vanilla can keep welding from a ladder
+            // just beyond it, so allow brief misses after a successful hit.
+            if (character.IsClimbing) { welding.GetOrCreateValue(objective).RecordProgress(character); }
+            else { welding.Remove(objective); }
+            return;
+        }
         if (room == null && !leak.IsRoomToRoom && NavigationWorld.OpenBreach(leak))
         { room = leak.linkedTo.OfType<Hull>().FirstOrDefault(); }
         if (room == null || room.Submarine != character.Submarine || !leak.linkedTo.Contains(room)) { return; }
+        // Let native steering align the tool. Recover immediately if the
+        // swimmer crosses the breach or drifts out of reach.
+        float reach = __instance.CalculateReach(character);
+        var state = welding.GetOrCreateValue(objective);
+        state.SwimStalled += deltaTime;
+        bool onWorkingLadder = character.IsClimbing && state.WorkingLadder != null &&
+            state.WorkingLadder == character.SelectedSecondaryItem;
+        if (state.SwimStalled < AlignmentGrace && character.CurrentHull == room &&
+            (onWorkingLadder || Vector2.DistanceSquared(character.AnimController.AimSourceWorldPos, leak.WorldPosition) <= reach * reach))
+        { return; }
+
+        // A ladder can provide a stable welding position. Release it only
+        // when the tool needs to be repositioned in the adjacent room.
+        state.WorkingLadder = null;
+        if (character.IsClimbing && character.CurrentHull == room) { character.StopClimbing(); }
         var normal = leak.IsHorizontal ? Vector2.UnitX : Vector2.UnitY;
         float side = Math.Sign(Vector2.Dot(room.Position - leak.Position, normal));
         if (side == 0) { return; }
-        float reach = __instance.CalculateReach(character);
+
         // A swimmer facing away has the aim source behind the working point.
         // Leave room to turn before the tool can start aiming again.
         var aimOffset = character.AnimController.AimSourceWorldPos - character.WorldPosition;
@@ -218,19 +241,17 @@ internal static class LeakRepairProgress
     {
         var actor = ai.Character;
         var state = welding.GetOrCreateValue(objective);
-        if (progressing)
+        if (progressing) { state.RecordProgress(actor); }
+        else
         {
-            state.WorkingRoom = room;
-            state.WorkingPosition = actor.Position;
-            state.Stalled = 0;
-            state.Attempts = 0;
-            state.LastTarget = null;
+            state.WorkingLadder = null;
+            state.SwimStalled = 0;
+            state.Stalled += deltaTime;
         }
-        else { state.Stalled += deltaTime; }
 
         // Vanilla keeps walking toward the wall even while welding it. At
         // a step this can lift the aim source above the reach of the tool.
-        if (state.WorkingRoom == room && state.Stalled < 0.35f)
+        if (state.WorkingRoom == room && state.Stalled < AlignmentGrace)
         {
             ai.SteeringManager.Reset();
             return;

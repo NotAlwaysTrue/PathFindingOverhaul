@@ -78,7 +78,7 @@ internal static class NavigationSettings
     private static readonly Feature core = new("NavMesh", "NavMesh Pathfinding",
         "Plan routes using the shape of rooms, passages and open water. Turn this off to use vanilla pathfinding and vanilla crew priorities.");
     private static readonly Feature environment = new("Environment", "Environmental Awareness",
-        "Let crew weigh fire, flooding, water pressure and nearby threats when choosing routes and swimming positions.");
+        "Let crew weigh fire, flooding, water pressure and nearby threats when choosing routes and swimming positions. Turn this off to use vanilla fire, flooding and pressure penalties for routes.");
     private static readonly Feature avoidance = new("Avoidance", "Local Avoidance and Formation",
         "Let swimming crew and creatures steer around obstacles and each other, spread out when following and swim in formation.");
     private static readonly Feature crew = new("Crew", "Crew AI Improvements",

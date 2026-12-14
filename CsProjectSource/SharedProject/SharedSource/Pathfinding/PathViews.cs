@@ -109,6 +109,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private readonly bool vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
     private readonly MovementRates? movement = GetMovementRates(finder, crouching);
     private EnvironmentEvaluator? evaluator;
+    private Dictionary<Hull, float>? vanillaHazards;
+    private bool sawVanillaHazard;
+    internal bool SawHazard => sawVanillaHazard || evaluator is { SawHazard: true };
     private bool UsesCrewRates => movement.HasValue && NativeActor?.AIController is HumanAIController;
     internal EnvironmentEvaluator? Environment => evaluator ?? (NavigationSettings.Environment && movement.HasValue && NativeActor?.AIController is HumanAIController human
         ? evaluator = new(human) : null);
@@ -384,16 +387,36 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         var origin = a.Region.Key.Hull;
         bool nativeStep = origin?.Submarine != null && origin.Submarine == b.Region.Key.Hull?.Submarine &&
             PlainInterior && !NeedsClimbCheck(a,b);
+        float cost;
         if (nativeStep && a.Region == b.Region && b.Gap == null)
         {
             if (exposure == 0) { return 0; }
-            var cost = new RouteCost();
+            var travel = new RouteCost();
             var rates = movement!.Value;
             bool climb = Climbs(a,b);
-            IntegrateRoom(origin!,a.World,b.World,exposure,rates,climb,ref cost);
-            return cost.Total;
+            IntegrateRoom(origin!,a.World,b.World,exposure,rates,climb,ref travel);
+            cost = travel.Total;
         }
-        return PassageStep(a,b,passageApproach,ignoreDoorAccess,nativeStep,exposure);
+        else { cost = PassageStep(a,b,passageApproach,ignoreDoorAccess,nativeStep,exposure); }
+        if (!NavigationSettings.Environment && origin != null && exposure > 0 && float.IsFinite(cost) &&
+            (origin.FireSources.Count > 0 || origin.WaterVolume > 0) && UsesCrewRates && NativeNodes)
+        {
+            cost += VanillaHazardCost(a,origin);
+        }
+        return cost;
+    }
+
+    private float VanillaHazardCost(RoutePoint source, Hull room)
+    {
+        // Vanilla charges the source hull per edge. A level, gap-free sample
+        // isolates its fire, water and pressure terms from movement and door costs.
+        // Equipment and hull state are stable only for this search.
+        vanillaHazards ??= new();
+        if (vanillaHazards.TryGetValue(room,out float cost)) { return cost; }
+        var node = View(source with { Gap = null });
+        cost = Math.Max(0, finder.GetNodePenalty!(node,node) ?? 0) / movement!.Value.Fastest;
+        if (cost > 0) { sawVanillaHazard = true; }
+        return vanillaHazards[room] = cost;
     }
 
     private float PassageStep(RoutePoint a, RoutePoint b, RoutePoint? passageApproach, bool ignoreDoorAccess,
@@ -443,9 +466,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         }
         if (!penalty.HasValue || !float.IsFinite(penalty.Value))
         { BlockedReason = "Movement or edge callback rejected passage"; return float.PositiveInfinity; }
-        // The vanilla edge callback has already enforced the movement veto. Its
-        // water/fire charges and vertical travel are replaced by the integral.
-        if (UsesCrewRates && a.Region.Key.Hull != null) { penalty = singleCost; }
+        // Step scores hazards once for both paths. Keep the full callback result
+        // when a custom node predicate prevents isolating vanilla room costs.
+        if (UsesCrewRates && origin != null && (NavigationSettings.Environment || NativeNodes)) { penalty = singleCost; }
         var result = new RouteCost();
         Accumulate(sourceView?.Waypoint, destinationView?.Waypoint, a.Region.Key.Hull, b.Region.Key.Hull,
             a.World,b.World,exposure,ref result);

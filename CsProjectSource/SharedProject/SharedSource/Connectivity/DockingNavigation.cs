@@ -109,3 +109,45 @@ internal static class ReturnThroughDockingPassage
         NavigationSettings.Crew && character.Submarine == objective.Target && NavigationWorld.Instance.IsDockingPassage(character.CurrentHull)
             ? null : character.Submarine;
 }
+
+internal static class DockingRoute
+{
+    // Either side can own the temporary opening between the two docking hulls.
+    internal static Gap? MiddleOpening(DockingPort port, DockingPort peer) =>
+        port.Docked && peer.Docked && peer.DockingTarget == port && port.IsLocked &&
+        (port.gap ?? peer.gap) is { IsRoomToRoom: true } middle ? middle : null;
+
+    // Dock() updates the two local port maps before Lock() creates a passage.
+    // A distant vessel's cached connected set can also lag a new docking link.
+    internal static bool CanTraverse(Submarine source, Submarine destination, Character actor)
+    {
+        if (source == destination) { return true; }
+        if (source.ConnectedDockingPorts.Count == 0 || actor.AIController is not HumanAIController ai) { return false; }
+        var shape = AgentShape.ForCharacter(ai);
+        var ports = source.ConnectedDockingPorts;
+        if (ports.Count == 1 && ports.TryGetValue(destination, out var direct)) { return Passable(direct, destination); }
+
+        List<Submarine> visited = [source];
+        for (int i = 0; i < visited.Count; i++)
+        {
+            foreach (var (next, port) in visited[i].ConnectedDockingPorts)
+            {
+                if (visited.Contains(next) || !Passable(port, next)) { continue; }
+                if (next == destination) { return true; }
+                visited.Add(next);
+            }
+        }
+        return false;
+
+        // Some ports have no separate hatch. Door access stays with the path search.
+        bool Passable(DockingPort port, Submarine next) =>
+            !next.Removed && port.DockingTarget is { } peer && peer.Item.Submarine == next &&
+            Fits(MiddleOpening(port, peer)) &&
+            (port.Door == null || Fits(port.Door.LinkedGap)) &&
+            (peer.Door == null || Fits(peer.Door.LinkedGap));
+
+        bool Fits(Gap? gap) => gap is { IsRoomToRoom: true } &&
+            (NavigationWorld.Usable(gap, 0, shape, ignoreDoorAccess: true) ||
+             shape.Crouching() is { } low && NavigationWorld.Usable(gap, 0, low, ignoreDoorAccess: true));
+    }
+}

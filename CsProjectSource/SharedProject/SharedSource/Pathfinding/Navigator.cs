@@ -1017,7 +1017,7 @@ internal static class Navigator
 
         bool RefinementComplete() => partial || guided && finish >= 0 && crossings.Count >= RefinementFaceLimit &&
             !approachBlockedDoors && policy.PlainInterior &&
-            policy.Environment is not { SawHazard: true } and not { Combat.Known.Count: > 0 };
+            !policy.SawHazard && policy.Environment is not { Combat.Known.Count: > 0 };
 
         // End on a verified walking step inside a room. Never split a hatch,
         // ladder, drop or stair transition. Leave at least two rooms for the
@@ -1027,7 +1027,7 @@ internal static class Navigator
             var point = visit.Node;
             var room = point.Region;
             if (visit.Parent < 0 || visit.Face.Mode != NavAction.Walk || point.Gap != null ||
-                policy.Environment is { SawHazard: true } ||
+                policy.SawHazard ||
                 !buffers.Preferred.TryGetValue(room,out var guide) || guide.Index < roomsPerSegment ||
                 guide.Index >= buffers.Preferred.Count - 2 || visits[visit.Parent].Node.Region != room ||
                 buffers.Exits[visit.Exit].Action || QueryPolicy.BelowWater(room,point.World) ||

@@ -180,9 +180,11 @@ internal static class RouteInvalidation
                 }
             }
         }
-        if (!FrameBudget.Available && __instance.findPathTimer <= 0)
+        bool needsPath = previous == null || previous.Finished || previous.Unreachable;
+        bool due = needsPath && __instance.findPathTimer < 0;
+        if (!FrameBudget.CanSeek(due ? __instance : null) && __instance.findPathTimer <= 0)
         {
-            if (previous == null || previous.Finished || previous.Unreachable) { __result = Vector2.Zero; return false; }
+            if (needsPath) { __result = Vector2.Zero; return false; }
             __instance.findPathTimer = (float)Timing.Step;
         }
         // Discard an unsafe path immediately. If its replacement also fails
@@ -203,6 +205,7 @@ internal static class RouteInvalidation
             retry.Next = Timing.TotalTime + 0.25;
             retry.Pending = false;
         }
+        if (due) { FrameBudget.Serving(__instance); }
         // Never let a periodic cost comparison pit a short leg against an
         // existing complete route. Only segment mandatory replacements.
         if (__instance.character?.AIController is HumanAIController && __instance.findPathTimer < 0 &&
@@ -688,14 +691,73 @@ internal static class AutopilotInvalidation
 
 internal static class FrameBudget
 {
+    private const int QueryLimit = 4;
+    private readonly record struct Waiter(IndoorsSteeringManager Manager, AIObjective Task, long Tick);
+    private static readonly List<Waiter> waiting = new();
+    private static IndoorsSteeringManager? reserved;
     private static double frame;
     private static long initialQueries;
-    internal static bool Available
+
+    internal static void Clear()
     {
-        get
+        waiting.Clear();
+        reserved = null;
+        frame = double.NaN;
+        initialQueries = 0;
+    }
+
+    private static AIObjective? Emergency(IndoorsSteeringManager manager) =>
+        manager.character is { Removed: false, IsDead: false, AIController: HumanAIController ai } &&
+        ai.PathSteering == manager && ai.ObjectiveManager.CurrentObjective is
+            { Abandon: false, Priority: >= AIObjectiveManager.EmergencyObjectivePriority } task ? task : null;
+
+    private static void BeginFrame()
+    {
+        if (frame == Timing.TotalTime) { return; }
+        frame = Timing.TotalTime;
+        initialQueries = Navigator.Queries;
+        // Preserve arrival order only while the same emergency keeps retrying.
+        for (int i = waiting.Count - 1; i >= 0; i--)
         {
-            if (frame != Timing.TotalTime) { frame = Timing.TotalTime; initialQueries = Navigator.Queries; }
-            return Navigator.Queries - initialQueries < 4 && SimulationTime.HasTime;
+            var w = waiting[i];
+            if (w.Tick != SimulationTime.Ticks - 1 || Emergency(w.Manager) != w.Task ||
+                w.Manager.CurrentPath is { Finished: false, Unreachable: false })
+            { waiting.RemoveAt(i); }
+        }
+        reserved = waiting.Count > 0 ? waiting[0].Manager : null;
+    }
+
+    internal static bool Available => CanSeek(null);
+
+    // Only steering without a usable path may claim the fourth slot.
+    // All callers, including the oldest waiter, still obey both time limits.
+    internal static bool CanSeek(IndoorsSteeringManager? request)
+    {
+        BeginFrame();
+        int limit = reserved == null || request == reserved ? QueryLimit : QueryLimit - 1;
+        bool full = Navigator.Queries - initialQueries >= limit;
+        if (!full && SimulationTime.HasTime) { return true; }
+        if (request != null && (full || waiting.Count > 0) && Emergency(request) is { } task)
+        {
+            var entry = new Waiter(request, task, SimulationTime.Ticks);
+            for (int i = 0; i < waiting.Count; i++)
+            {
+                if (waiting[i].Manager != request) { continue; }
+                waiting[i] = entry;
+                return false;
+            }
+            if (full) { waiting.Add(entry); }
+        }
+        return false;
+    }
+
+    // Release only after retry throttling, just before vanilla requests the path.
+    internal static void Serving(IndoorsSteeringManager manager)
+    {
+        if (reserved == manager) { reserved = null; }
+        for (int i = 0; i < waiting.Count; i++)
+        {
+            if (waiting[i].Manager == manager) { waiting.RemoveAt(i); return; }
         }
     }
 }

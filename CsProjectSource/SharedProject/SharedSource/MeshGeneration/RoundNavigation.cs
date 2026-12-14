@@ -41,7 +41,8 @@ internal sealed partial class NavigationWorld
 
     private (Hull Hull,Gap Gap)? DockPeer(DockingPort port,AgentShape shape,float width)
     {
-        if (!port.Docked || port.DockingTarget is not { Docked:true } other ||
+        if (port.DockingTarget is not { } other || DockingRoute.MiddleOpening(port,other) is not Gap middle ||
+            !Usable(middle,width,shape) ||
             !dockingAnchors.TryGetValue(other,out var peer) || !Usable(dockingAnchors[port].Gap,width,shape) ||
             !Usable(peer.Gap,width,shape)) { return null; }
         return peer;
