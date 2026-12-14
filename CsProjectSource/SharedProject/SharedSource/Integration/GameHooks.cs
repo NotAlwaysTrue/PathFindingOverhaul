@@ -818,6 +818,19 @@ internal static class GeometryChanged
 [HarmonyPatch(typeof(AIObjectiveExploreOutside), "StartExploration")]
 internal static class ExploreCandidates
 {
+    // Only the outward leg belongs to the station. Equipment searches and
+    // emergency returns keep their own permissions, even during a dive.
+    static void Postfix(AIObjectiveExploreOutside __instance)
+    {
+        if (!NavigationSettings.Crew || __instance.homeSub is not { Info.IsOutpost: true } home ||
+            __instance.goToObjective is not { } move) { return; }
+
+        var existing = move.ExtraNodeFilter;
+        move.ExtraNodeFilter = node =>
+            (node.Waypoint.CurrentHull is not { } room || room.Submarine == home) &&
+            (existing == null || existing(node));
+    }
+
     static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
         EventNavigationLocations.ReplaceWayPointList(instructions,
             AccessTools.Method(typeof(ExploreCandidates), nameof(Candidates)));

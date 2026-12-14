@@ -110,6 +110,24 @@ internal static class ReturnThroughDockingPassage
             ? null : character.Submarine;
 }
 
+// A shell waypoint moves with a vessel even in open water. Vanilla's
+// return filter would reject that water as part of a different submarine.
+[HarmonyPatch(typeof(AIObjectiveReturn), "Act")]
+internal static class ReturnThroughOpenWater
+{
+    static void Postfix(AIObjectiveReturn __instance)
+    {
+        // Leave the unrestricted fallback and custom filters intact.
+        if (!NavigationSettings.Core ||
+            __instance.moveOutsideObjective is not { ExtraNodeFilter: { } filter } move ||
+            filter.Method.DeclaringType?.DeclaringType != typeof(AIObjectiveReturn) ||
+            filter.GetInvocationList().Length != 1 || Harmony.GetPatchInfo(filter.Method)?.Owners.Any() == true)
+        { return; }
+
+        move.ExtraNodeFilter = node => node.Waypoint.CurrentHull == null || filter(node);
+    }
+}
+
 internal static class DockingRoute
 {
     // Either side can own the temporary opening between the two docking hulls.

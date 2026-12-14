@@ -277,6 +277,34 @@ internal static class Navigator
         buffers.Parts.EnsureCapacity(8);
         buffers.Lines.EnsureCapacity(32);
     }
+
+    // Exercise the closed collection types without renting or publishing a
+    // buffer. Mesh preparation can be using the shared idle slot concurrently.
+    internal static void PrepareSearchCollections()
+    {
+        var buffers = new SearchBuffers();
+        for (int i = 0; i < 8; i++)
+        {
+            var region = new Region(new(null,i,0), default, empty:true);
+            var face = new Face(region, Vector2.Zero, Vector2.UnitX, Vector2.UnitY, NavTag.Walk);
+            buffers.Open.Enqueue(i, -i);
+            buffers.Visits.Add(default);
+            buffers.Bounds.Add(default);
+            buffers.Exits.Add(default);
+            buffers.Labels.Add((face, face.Center, null), i);
+            buffers.Ranges.Add(face, default);
+            buffers.Lines.Add(region, (i, 1));
+            buffers.Preferred.Add(region, (face.Center, i, i));
+            buffers.TowardGoal.Add(region, (region, face.Center, i));
+            buffers.Labels.TryGetValue((face, face.Center, null), out _);
+            buffers.Ranges.TryGetValue(face, out _);
+            buffers.Lines.TryGetValue(region, out _);
+            buffers.Preferred.TryGetValue(region, out _);
+            buffers.TowardGoal.TryGetValue(region, out _);
+        }
+        while (buffers.Open.TryDequeue(out _, out _)) { }
+    }
+
     internal static void Reset() { Routes.Clear(); Failures.Clear(); history.Clear(); Queries = 0; durations.Clear(); }
 
     internal static SteeringPath Find(PathFinder finder, Vector2 start, Vector2 end, Submarine? host, float gapWidth,
@@ -643,35 +671,35 @@ internal static class Navigator
         internal readonly Dictionary<Region, (int Start, int Count)> Lines = new();
         internal readonly List<Portal> Samples = [];
         private readonly Queue<Region> rooms = new();
-        private readonly Dictionary<Region,(Region Next, Vector2 Exit, float Tail)> towardGoal = new();
+        internal readonly Dictionary<Region,(Region Next, Vector2 Exit, float Tail)> TowardGoal = new();
         internal readonly Dictionary<Region,(Vector2 Exit, float Tail, int Index)> Preferred = new();
 
         // Follow the reverse index of baked entrances. This gives the detailed
         // search a chance to reach distant goals before spending its budget on
         // side rooms. A blocked portal never removes the alternate frontier.
-        internal void PreferRooms(Region source, RoutePoint goal, QueryPolicy policy)
+        internal void PreferRooms(Region source, RoutePoint goal, QueryPolicy policy, AgentShape shape, bool approachBlockedDoors)
         {
             var target = goal.Region;
             if (source == target || source.HeightVariant || target.HeightVariant) { return; }
             rooms.Enqueue(target);
-            towardGoal.Add(target,(target,goal.World,0));
-            while (towardGoal.Count <= SearchBudget.CharacterFaceLimit && rooms.TryDequeue(out var room))
+            TowardGoal.Add(target,(target,goal.World,0));
+            while (TowardGoal.Count <= SearchBudget.CharacterFaceLimit && rooms.TryDequeue(out var room))
             {
                 if (room.IncomingFaces == null) { continue; }
-                var next = towardGoal[room];
+                var next = TowardGoal[room];
                 foreach (var face in room.IncomingFaces)
                 {
                     var from = face.Region;
-                    if (towardGoal.ContainsKey(from)) { continue; }
-                    var exit = from.ToWorld(face.Center);
-                    // Bias progress through rooms without weighting the local
-                    // heuristic (which would repeatedly reopen nearby labels).
-                    towardGoal.Add(from,(room,exit,next.Tail + 1.5f + policy.MinimumTravelCost(exit,next.Exit)));
+                    if (TowardGoal.ContainsKey(from)) { continue; }
+                    if (GuideExit(face,room) is not Vector2 exit) { continue; }
+                    // An arbitrary surcharge per room creates a jump at each
+                    // crossing and repeatedly reopens labels behind the door.
+                    TowardGoal.Add(from,(room,exit,next.Tail + policy.MinimumTravelCost(exit,next.Exit)));
                     if (from == source)
                     {
                         for (var r = source; r != target;)
                         {
-                            var step = towardGoal[r];
+                            var step = TowardGoal[r];
                             Preferred.Add(r,(step.Exit,step.Tail,Preferred.Count));
                             r = step.Next;
                         }
@@ -680,6 +708,33 @@ internal static class Navigator
                     }
                     rooms.Enqueue(from);
                 }
+            }
+
+            // This is an ordering hint only. The detailed search still tests
+            // all passages, including alternative approaches to the same door.
+            Vector2? GuideExit(Face face, Region room)
+            {
+                var from = face.Region;
+                foreach (ref readonly var link in face.StaticExits.AsSpan())
+                {
+                    if (link.To.Region != room) { continue; }
+                    // A baked shortcut may depend on a remote switch. Do not
+                    // invoke custom access callbacks during the reverse walk.
+                    if (!approachBlockedDoors && link.Gap is
+                        { ConnectedDoor: { HasIntegratedButtons: false, CanBeTraversed: false } } gap &&
+                        policy.NativeDoorAccess && !NavigationWorld.Usable(gap,policy.GapWidth,shape)) { continue; }
+                    return from.ToWorld(link.Via);
+                }
+                // A platform drop can also appear in the incoming index, even
+                // above a closed hatch. Use the same live test as expansion.
+                if (from.Drops.ContainsKey(face))
+                {
+                    foreach (var drop in NavigationWorld.Instance.PlatformExits(face,shape))
+                    {
+                        if (drop.To.Region == room) { return drop.Via; }
+                    }
+                }
+                return null;
             }
         }
 
@@ -706,7 +761,7 @@ internal static class Navigator
             Lines.Clear();
             Samples.Clear();
             rooms.Clear();
-            towardGoal.Clear();
+            TowardGoal.Clear();
             Preferred.Clear();
             Interlocked.CompareExchange(ref idle, this, null);
         }
@@ -978,7 +1033,7 @@ internal static class Navigator
         using var buffers = SearchBuffers.Rent();
         if (preferVessel && targetFrame == home && NavigationWorld.Instance.Frozen && shape.Character &&
             src.Region != dst.Region && policy.EstimatesTravelTime)
-        { buffers.PreferRooms(src.Region,dst,policy); }
+        { buffers.PreferRooms(src.Region,dst,policy,shape,approachBlockedDoors); }
         bool guided = buffers.Preferred.Count > 0;
         const int roomsPerSegment = 4;
         bool canSegment = policy.AllowSegments && !approachBlockedDoors &&

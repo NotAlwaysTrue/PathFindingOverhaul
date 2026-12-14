@@ -9,7 +9,7 @@ using Microsoft.Xna.Framework;
 namespace PathFindingRework;
 
 // No path requests, engine state or callbacks on the worker. Use only local
-// collections and integer polygons to exercise the closed generic code.
+// collections, empty regions and integer polygons to exercise closed generic code.
 internal static class NavigationCompilation
 {
     internal static readonly BooleanSetting JitWarmup = new(
@@ -20,14 +20,19 @@ internal static class NavigationCompilation
         ToolTip = "Precompile pathfinding code during loading to reduce stutter on first use."
     };
 
-    private static readonly Lazy<Task> warmup = new(() =>
-        RuntimeFeature.IsDynamicCodeCompiled ? Task.Run(Prepare) : Task.CompletedTask);
+    private static readonly Lazy<Task> warmup = new(() => Task.Run(Prepare));
     private static string status = "Background warmup inactive. ";
     internal static string Stats => JitWarmup.Value ? Volatile.Read(ref status) : "Background warmup disabled. ";
 
     internal static void Start()
     {
-        if (JitWarmup.Value) { _ = warmup.Value; }
+        if (!JitWarmup.Value) { return; }
+        if (!RuntimeFeature.IsDynamicCodeCompiled)
+        {
+            Volatile.Write(ref status, "Background warmup unavailable on this runtime. ");
+            return;
+        }
+        _ = warmup.Value;
     }
 
     // Only called at the end of loading. Repeated rounds reuse the compiled code.
@@ -43,55 +48,129 @@ internal static class NavigationCompilation
     {
         long start = Stopwatch.GetTimestamp();
         Volatile.Write(ref status, "Background warmup running. ");
-        string result;
-        try
+        int prepared = 0, failed = 0;
+        string? firstFailure = null;
+        void Failed(string name, Exception e)
         {
-            PrepareCollections();
-            PrepareGeometry();
-            Type[] types = [
-                typeof(QueryPolicy), typeof(EnvironmentEvaluator), typeof(EnvironmentProfile),
-                typeof(EnvironmentSnapshot), typeof(EnvironmentCostWorld), typeof(CombatCost),
-                typeof(EnvironmentReview), typeof(AgentShape), typeof(RouteRecord), typeof(PathViews),
-                typeof(Navigator), typeof(Region), typeof(ExteriorObstacles), typeof(NavigationWorld),
-                typeof(Face), typeof(MeshMath), typeof(Portal), typeof(FloodingCost), typeof(PressureCost),
-                typeof(NavigationMetrics.Sample), typeof(AvoidanceWorld), typeof(AvoidanceAgent),
-                typeof(SpatialHash), typeof(CollisionFilter), typeof(OrcaSolver), typeof(BoundaryConstraints),
-                typeof(FormationCoordinator), typeof(FormationGroup), typeof(FormationGroup.Group)
-            ];
-            foreach (var type in types) { Compile(type); }
-            result = "complete";
+            failed++;
+            firstFailure ??= $"{name} ({e.GetType().Name})";
         }
-        catch (Exception e)
+
+        // GetTypes includes handwritten nested types, closures and iterators.
+        // Prepare handles only, including .cctor. Do not invoke the reflected code.
+        var owner = typeof(NavigationCompilation);
+        string prefix = owner.Namespace + ".";
+        Type?[] types;
+        try { types = owner.Assembly.GetTypes(); }
+        catch (ReflectionTypeLoadException e) { Failed("types",e); types = e.Types; }
+        catch (Exception e) { Failed("types",e); types = []; }
+        foreach (var type in types)
         {
-            // Fall back to normal JIT if the platform rejects eager preparation.
-            result = $"partial ({e.GetType().Name})";
+            if (type == null || type.ContainsGenericParameters ||
+                (type.Namespace != owner.Namespace && type.Namespace?.StartsWith(prefix, StringComparison.Ordinal) != true))
+            { continue; }
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
+                BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            try
+            {
+                foreach (var method in type.GetMethods(flags)) { Compile(method); }
+                foreach (var ctor in type.GetConstructors(flags)) { Compile(ctor); }
+            }
+            catch (Exception e) { Failed(type.Name,e); }
         }
+
+        // Generic framework code is compiled separately for each value type.
+        foreach (var exercise in new Action[] { Navigator.PrepareSearchCollections, Region.PrepareObstacleCollections,
+                     PrepareCollections, PrepareAvoidance, PrepareGeometry })
+        {
+            try { exercise(); }
+            catch (Exception e) { Failed(exercise.Method.Name,e); }
+        }
+        string result = failed == 0 ? "complete" : $"partial, {failed} failures, first {firstFailure}";
         double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        Volatile.Write(ref status, $"Background warmup {result} in {ms:F1} ms. ");
+        Volatile.Write(ref status, $"Background warmup {result}, {prepared} methods in {ms:F1} ms. ");
+
+        void Compile(MethodBase method)
+        {
+            try
+            {
+                if (method.IsAbstract || method.ContainsGenericParameters ||
+                    (method.MethodImplementationFlags & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL ||
+                    (method.Attributes & MethodAttributes.PinvokeImpl) != 0) { return; }
+                RuntimeHelpers.PrepareMethod(method.MethodHandle);
+                prepared++;
+            }
+            // Leave only this member to normal JIT if eager preparation fails.
+            catch (Exception e) { Failed($"{method.DeclaringType?.Name}.{method.Name}",e); }
+        }
     }
 
     private static void PrepareCollections()
     {
-        // Reference values share generated code with the live node and face maps.
+        // Reference keys share generated code with the live maps. Use plain
+        // objects so hashing a key cannot call back into a game entity.
         var nodes = new Dictionary<RoutePoint, object?>();
-        var scores = new Dictionary<(object, RoutePoint), float>();
+        var doors = new Dictionary<(object, int), float?>();
+        var gates = new Dictionary<object, (int, Vector2)>();
         var regions = new Dictionary<RegionKey, RegionKey>();
+        var distance = new Dictionary<RegionKey, float>();
+        var islands = new PriorityQueue<object, float>();
+        var tiles = new PriorityQueue<RegionKey, float>();
+        var points = new PriorityQueue<(object, Vector2), float>();
         var portals = new List<Portal>();
+        var intervals = new List<(float, float)>();
         for (int i = 0; i < 8; i++)
         {
             var p = new Vector2(i, i);
-            var key = default(RoutePoint) with { World = p };
-            nodes[key] = null;
-            scores[(nodes, key)] = i;
-            regions[new(null, i, 0)] = default;
+            nodes[default(RoutePoint) with { World = p }] = null;
+            doors[(nodes, i)] = i;
+            gates[new object()] = (i, p);
+            var key = new RegionKey(null, i, 0);
+            regions[key] = default;
+            distance[key] = i;
+            islands.Enqueue(nodes, -i);
+            tiles.Enqueue(key, -i);
+            points.Enqueue((nodes, p), -i);
             portals.Add(new(p, p));
+            intervals.Add((-i, i));
         }
         nodes.TryGetValue(default, out _);
-        scores.TryGetValue((nodes, default), out _);
+        doors.TryGetValue((nodes, 0), out _);
+        gates.TryGetValue(nodes, out _);
         regions.TryGetValue(default, out _);
+        distance.TryGetValue(default, out _);
+        while (islands.TryDequeue(out _, out _)) { }
+        while (tiles.TryPeek(out _, out _)) { tiles.Dequeue(); }
+        while (points.TryPeek(out _, out _)) { points.Dequeue(); }
+        intervals.Sort();
         _ = portals.Where(static p => p.A.X >= 0).ToArray();
         Span<float> cuts = stackalloc float[] { 0, 1, 0.5f, 0.25f };
         cuts.Sort();
+
+        _ = Array.Empty<RouteStep>();
+        var contacts = new List<CombatCost.Contact> { default };
+        contacts.RemoveAll(static _ => true);
+    }
+
+    private static void PrepareAvoidance()
+    {
+        var key = new object();
+        var agents = new Dictionary<object, AvoidanceAgent> { [key] = default };
+        var slots = new Dictionary<object, FormationSlot> { [key] = default };
+        var groups = new Dictionary<FormationGroup, object> { [default] = key };
+        var members = new List<AvoidanceAgent>();
+        agents.TryGetValue(key, out _);
+        slots.TryGetValue(key, out _);
+        foreach (var agent in agents.Values) { members.Add(agent); }
+        foreach (var group in groups.Values) { slots.Remove(group); }
+        foreach (var group in groups) { groups.TryGetValue(group.Key, out _); }
+
+        var buckets = new Dictionary<(int, int), List<AvoidanceAgent>> { [default] = members };
+        var cells = new Dictionary<(int, int, int), object> { [default] = key };
+        buckets.TryGetValue(default, out _);
+        cells.TryGetValue(default, out _);
+        foreach (var bucket in buckets.Values) { bucket.Clear(); }
+        foreach (var cell in cells.Values) { agents.Remove(cell); }
     }
 
     private static void PrepareGeometry()
@@ -105,25 +184,9 @@ internal static class NavigationCompilation
         var free = Clipper.Difference(area, obstacles, FillRule.NonZero);
         Clipper.Triangulate(free, out _);
     }
+}
 
-    private static void Compile(Type type)
-    {
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic |
-            BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-        foreach (var method in type.GetMethods(flags))
-        {
-            if (method.IsAbstract || method.ContainsGenericParameters ||
-                method.IsSpecialName && type != typeof(QueryPolicy) ||
-                method.Name is "ToString" or "PrintMembers" or "Deconstruct") { continue; }
-            RuntimeHelpers.PrepareMethod(method.MethodHandle);
-        }
-        foreach (var ctor in type.GetConstructors(flags & ~BindingFlags.Static))
-        {
-            if (!ctor.ContainsGenericParameters) { RuntimeHelpers.PrepareMethod(ctor.MethodHandle); }
-        }
-        foreach (var nested in type.GetNestedTypes(BindingFlags.NonPublic))
-        {
-            if (nested.IsDefined(typeof(CompilerGeneratedAttribute), false)) { Compile(nested); }
-        }
-    }
+internal sealed partial class Region
+{
+    internal static void PrepareObstacleCollections() => _ = new List<Obstacle> { default }.ToArray();
 }

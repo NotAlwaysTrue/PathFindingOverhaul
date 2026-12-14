@@ -102,6 +102,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private static readonly MethodInfo BlockTest = AccessTools.DeclaredMethod(typeof(PathNode), nameof(PathNode.IsBlocked));
     private static readonly MethodInfo Traversable = AccessTools.PropertyGetter(typeof(WayPoint), nameof(WayPoint.IsTraversable));
     private static readonly MethodInfo DoorAccess = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.CanAccessDoor));
+    private static readonly MethodInfo ConnectedDoor = AccessTools.PropertyGetter(typeof(WayPoint), nameof(WayPoint.ConnectedDoor));
+    private static readonly MethodInfo ConnectedGap = AccessTools.PropertyGetter(typeof(WayPoint), nameof(WayPoint.ConnectedGap));
+    private static readonly MethodInfo SetGap = AccessTools.PropertySetter(typeof(WayPoint), nameof(WayPoint.ConnectedGap));
     private static readonly MethodInfo StartSide = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.IsStartNodeOnCharactersSide));
     private static readonly MethodInfo Interactable = AccessTools.DeclaredMethod(typeof(Item), nameof(Item.IsInteractable),
         [typeof(Character), typeof(bool)]);
@@ -220,6 +223,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private Character? NativeActor => vanillaCharacter ? (finder.GetNodePenalty?.Target as IndoorsSteeringManager)?.character : null;
 
     private bool? nativeNodes, nativeInterior, nativeDoors;
+    private PathNode? doorProbe;
     private Dictionary<(Gap Gap, int Side), float?>? doorCosts;
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
@@ -246,20 +250,35 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         Harmony.GetPatchInfo(BlockTest)?.Owners.Any() != true &&
         Harmony.GetPatchInfo(Traversable)?.Owners.Any() != true;
 
+    internal bool NativeDoorAccess => PlainInterior && (nativeDoors ??=
+        Harmony.GetPatchInfo(DoorAccess)?.Owners.Any() != true &&
+        Harmony.GetPatchInfo(ConnectedDoor)?.Owners.Any() != true &&
+        Harmony.GetPatchInfo(ConnectedGap)?.Owners.Any() != true &&
+        Harmony.GetPatchInfo(SetGap)?.Owners.Any() != true);
+
     private float? SinglePenalty(RoutePoint point, Vector2? approach)
     {
         if (finder.GetSingleNodePenalty == null) { return 0; }
         // The native button predicate only tests which side of the door the
         // approach is on. Share its wiring traversal within this search only.
         if (point.Gap is not { ConnectedDoor: { } door } gap || !approach.HasValue ||
-            point.Region.Key.Hull?.Submarine == null || !PlainInterior ||
-            !(nativeDoors ??= Harmony.GetPatchInfo(DoorAccess)?.Owners.Any() != true))
+            point.Region.Key.Hull is not { Submarine: { } sub } hull || !NativeDoorAccess)
         { return finder.GetSingleNodePenalty(View(point)); }
+        // Integrated controls never consult the button-side predicate.
         var offset = approach.Value - door.Item.WorldPosition;
-        var key = (gap, Math.Sign(door.IsHorizontal ? offset.Y : offset.X));
+        var key = (gap, door.HasIntegratedButtons ? 0 : Math.Sign(door.IsHorizontal ? offset.Y : offset.X));
         doorCosts ??= new();
         if (!doorCosts.TryGetValue(key, out var penalty))
-        { doorCosts[key] = penalty = finder.GetSingleNodePenalty(View(point)); }
+        {
+            // The unpatched single-node check reads only traversability, cave
+            // blockage and the connected gap. A fresh interior waypoint has no
+            // open gaps and cannot be cave-blocked. Keep this scratch node
+            // private to this query, separate from filters and the returned path.
+            if (doorProbe?.Waypoint.Submarine != sub)
+            { doorProbe = new PathNode(PathViews.Location(point.World,sub,hull)); }
+            doorProbe.Waypoint.ConnectedGap = gap;
+            doorCosts[key] = penalty = finder.GetSingleNodePenalty(doorProbe);
+        }
         return penalty;
     }
 
