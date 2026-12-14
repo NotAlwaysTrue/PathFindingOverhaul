@@ -24,13 +24,13 @@ internal static class NavigationSettings
 
     private sealed class OrderScoreSetting : IntSetting
     {
-        internal OrderScoreSetting() : base("PathFindingRework.OrderScore".ToIdentifier(), 75, "Crew Order Score (0-100)")
+        internal OrderScoreSetting() : base("PathFindingRework.OrderScore".ToIdentifier(), 75, "Crew Order Score (-1 to 110)")
         {
             ShowInUI = true;
-            Range = new(0, (int)AIObjectiveManager.MaxObjectivePriority);
+            Range = new(-1, 110);
             SyncMode = SettingSyncMode.ServerAuthority;
             IsAllowedToSet = CanEdit;
-            ToolTip = "Enter the score for the crew's highest-ranked order. Autonomous tasks win ties. Applies at the next task selection.";
+            ToolTip = "Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.";
         }
 
 #if CLIENT

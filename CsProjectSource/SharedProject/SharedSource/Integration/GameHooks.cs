@@ -44,7 +44,8 @@ internal static class CommandObjectivePriority
                 AIObjectiveGoTo { IgnoreIfTargetDead: true, Target: Character { IsDead: true } } ||
             order.IsCompleted || order.Abandon || !order.CanBeCompleted)
         { return float.NegativeInfinity; }
-        return NavigationSettings.OrderScore;
+        int score = NavigationSettings.OrderScore;
+        return score == -1 ? order.Priority : score;
     }
 }
 
