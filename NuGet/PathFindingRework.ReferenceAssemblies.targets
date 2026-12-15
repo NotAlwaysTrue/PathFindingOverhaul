@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <_PathFindingReworkReference>$(MSBuildThisFileDirectory)../assemblies/$(PlatformName)/PathFindingRework$(BuildTarget).dll</_PathFindingReworkReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="PathFindingRework$(BuildTarget)" HintPath="$(_PathFindingReworkReference)" Private="false" />
+  </ItemGroup>
+  <Target Name="ValidatePathFindingReworkReference" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(_PathFindingReworkReference)')"
+           Text="PathFindingRework.ReferenceAssemblies: no reference for PlatformName='$(PlatformName)' and BuildTarget='$(BuildTarget)'. Use Windows, Linux or Mac with Client or Server." />
+  </Target>
+</Project>
