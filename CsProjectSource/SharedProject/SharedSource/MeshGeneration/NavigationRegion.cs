@@ -8,7 +8,7 @@ using Microsoft.Xna.Framework;
 using Voronoi2;
 using System.Runtime.CompilerServices;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct CrouchClearance(int HalfWidth, int HalfHeight, int HeightFromFloor)
 {

@@ -3,10 +3,12 @@ using Barotrauma.Items.Components;
 using Barotrauma.Networking;
 using Barotrauma.Plugins;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static class NavigationSettings
 {
+    // Preserve the identifiers used by existing player and server settings.
+    internal const string SettingPrefix = "PathFindingRework.";
     private const string TimingHint = " Takes effect next round. In multiplayer, change this in the lobby.";
 
     private static bool CanEdit(ISetting setting, Client? client)
@@ -24,7 +26,7 @@ internal static class NavigationSettings
 
     private sealed class OrderScoreSetting : IntSetting
     {
-        internal OrderScoreSetting() : base("PathFindingRework.OrderScore".ToIdentifier(), 75, "Crew Order Score (-1 to 110)")
+        internal OrderScoreSetting() : base((SettingPrefix + "OrderScore").ToIdentifier(), 75, "Crew Order Score (-1 to 110)")
         {
             ShowInUI = true;
             Range = new(-1, 110);
@@ -52,7 +54,7 @@ internal static class NavigationSettings
     private sealed class Feature : BooleanSetting
     {
         internal Feature(string key, string label, string description)
-            : base(("PathFindingRework." + key).ToIdentifier(), true, label)
+            : base((SettingPrefix + key).ToIdentifier(), true, label)
         {
             ShowInUI = true;
             SyncMode = SettingSyncMode.ServerAuthority;

@@ -2,7 +2,7 @@
 using Barotrauma;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed class EnvironmentReview
 {

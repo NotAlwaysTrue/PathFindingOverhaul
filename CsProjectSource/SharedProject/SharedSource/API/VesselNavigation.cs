@@ -5,7 +5,7 @@ using FarseerPhysics.Collision.Shapes;
 using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 public enum VesselQueryStatus { NotReady, Success, Unreachable, NoFeasibleVelocity, BudgetExceeded, InvalidInput, WrongThread }
 

@@ -61,7 +61,7 @@ jobs:
           SHA256: ${{ needs.pack.outputs.sha256 }}
           PUBLISH_VERSION: ${{ inputs.publish_version }}
         run: |
-          $path = "package/PathFindingRework.ReferenceAssemblies.$env:PUBLISH_VERSION.nupkg"
+          $path = "package/PathFindingOverhaul.ReferenceAssemblies.$env:PUBLISH_VERSION.nupkg"
           if ((Get-FileHash -LiteralPath $path).Hash -ne $env:SHA256) {
             throw 'Package checksum mismatch.'
           }

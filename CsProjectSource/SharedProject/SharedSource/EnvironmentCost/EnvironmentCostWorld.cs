@@ -1,6 +1,6 @@
 ﻿using Barotrauma;
 using System.Runtime.CompilerServices;
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static class EnvironmentCostWorld
 {

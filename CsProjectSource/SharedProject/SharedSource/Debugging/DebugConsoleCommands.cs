@@ -5,7 +5,7 @@ using Barotrauma.Networking;
 using HarmonyLib;
 #endif
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed class TimingSamples
 {
@@ -25,7 +25,7 @@ internal sealed class TimingSamples
         values.Take(count).Order().ElementAt((int)Math.Ceiling(count * 0.95) - 1);
 }
 
-public sealed partial class PathFindingRework
+public sealed partial class PathFindingOverhaul
 {
 #if CLIENT
     // This local command is absent from the server's list of grantable console commands.

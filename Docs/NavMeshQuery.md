@@ -1,6 +1,6 @@
 # NavMeshQuery API
 
-Reference the assembly for your platform and build target. The Windows Release build produces separate [client](../bin/Windows/Client/PathFindingReworkClient.dll) and [server](../bin/Windows/Server/PathFindingReworkServer.dll) assemblies. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingRework` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
+Reference the assembly for your platform and build target. The Windows Release build produces separate [client](../bin/Windows/Client/PathFindingOverhaulClient.dll) and [server](../bin/Windows/Server/PathFindingOverhaulServer.dll) assemblies. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
 ## Submit a batch
 
@@ -8,7 +8,7 @@ Enable the mod and let it prepare the navigation mesh for the round or editor te
 
 ```csharp
 using Microsoft.Xna.Framework;
-using PathFindingRework;
+using PathFindingOverhaul;
 
 // Keep this session for the round and call session.Dispose() at the end.
 NavQuerySession session = NavMeshQuery.OpenSession();
@@ -43,7 +43,7 @@ Disposing the last session stops pending queries. Round end, content reload, and
 
 ## Load the API from another plugin
 
-The game loads mods in separate `AssemblyLoadContext` instances. If a direct reference causes a `FileNotFoundException`, register a `Resolving` handler on your plugin's load context before calling any method that uses PathFindingRework types. Return the already loaded assembly only when the requested name matches `PathFindingReworkClient` or `PathFindingReworkServer` for your target. A private copy would have independent static state.
+The game loads mods in separate `AssemblyLoadContext` instances. If a direct reference causes a `FileNotFoundException`, register a `Resolving` handler on your plugin's load context before calling any method that uses PathFindingOverhaul types. Return the already loaded assembly only when the requested name matches `PathFindingOverhaulClient` or `PathFindingOverhaulServer` for your target. A private copy would have independent static state.
 
 Keep value types from this API out of instance fields on the entry class until resolution is available. Construct query parameters in a method called after registration. Unregister the handler on unload.
 

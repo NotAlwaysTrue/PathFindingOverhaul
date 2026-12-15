@@ -6,7 +6,7 @@ using Barotrauma.Items.Components;
 using FarseerPhysics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 public enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
 internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Entity? Interaction, bool RequiresCrouch = false,

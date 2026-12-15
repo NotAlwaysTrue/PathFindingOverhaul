@@ -7,7 +7,7 @@ using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 using Voronoi2;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Store collision outlines in the vessel's physics frame. Surfacing or towing a sub
 // only changes the transform used to look up intersecting buckets.

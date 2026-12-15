@@ -5,7 +5,7 @@ using FarseerPhysics.Collision.Shapes;
 using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Coordinates are relative to the rigid body. Its transform is the only part
 // that changes after the round's clearance meshes have been prepared.

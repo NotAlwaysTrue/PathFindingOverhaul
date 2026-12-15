@@ -3,7 +3,7 @@ using Barotrauma.Items.Components;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed partial class Region
 {

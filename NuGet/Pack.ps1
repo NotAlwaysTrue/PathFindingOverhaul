@@ -3,7 +3,7 @@ param([string]$ExpectedVersion)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$mod = 'PathFindingRework'
+$mod = 'PathFindingOverhaul'
 $id = "$mod.ReferenceAssemblies"
 $project = "$PSScriptRoot/$id.csproj"
 $projectXml = [xml](Get-Content -LiteralPath $project -Raw)

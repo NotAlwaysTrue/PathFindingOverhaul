@@ -2,7 +2,7 @@
 using Microsoft.Xna.Framework;
 using System.Runtime.InteropServices;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed class EnvironmentEvaluator(HumanAIController ai)
 {

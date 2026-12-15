@@ -1,7 +1,7 @@
 ﻿using Barotrauma;
 using Microsoft.Xna.Framework;
 using FarseerPhysics;
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct FormationGroup(FormationKind Kind, Entity Target, CharacterTeamType Team)
 {

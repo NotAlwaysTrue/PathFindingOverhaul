@@ -1,7 +1,7 @@
 ﻿using Barotrauma;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct FireCost(float Left, float Right, float Bottom, float Top, float Range)
 {

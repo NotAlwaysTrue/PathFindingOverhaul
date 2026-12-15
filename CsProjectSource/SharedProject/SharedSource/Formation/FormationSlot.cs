@@ -1,5 +1,5 @@
 ﻿using Microsoft.Xna.Framework;
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct FormationSlot(FormationGroup Key, int Index, Vector2 Position, float Approach,
     double PursuitUntil = 0);

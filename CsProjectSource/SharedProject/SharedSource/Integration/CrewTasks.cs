@@ -6,7 +6,7 @@ using Barotrauma.Items.Components;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Decide at the point where vanilla builds its node filter and reviews the
 // current path. Never persist a permission on a moving target or a repeat order.

@@ -5,9 +5,9 @@ using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
-public sealed partial class PathFindingRework
+public sealed partial class PathFindingOverhaul
 {
     private static Selection selection;
     private static RoutePacket? remoteRoute;

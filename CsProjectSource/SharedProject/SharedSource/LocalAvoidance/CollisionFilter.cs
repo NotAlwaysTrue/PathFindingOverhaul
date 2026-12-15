@@ -2,7 +2,7 @@
 using Barotrauma.Items.Components;
 using FarseerPhysics.Dynamics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static class CollisionFilter
 {

@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed partial class QueryKernel
 {

@@ -1,6 +1,6 @@
 ﻿using Barotrauma;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct EnvironmentProfile(Character Actor, float Air, float Protection,
     Character? Enemy, Hull? Extinguish, float HalfHeight)

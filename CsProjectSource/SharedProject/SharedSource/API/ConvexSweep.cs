@@ -1,6 +1,6 @@
 ﻿using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Swept SAT for translating, fixed-orientation convex fixtures. All positions
 // are relative to the predicted obstacle, including its initial world offset.

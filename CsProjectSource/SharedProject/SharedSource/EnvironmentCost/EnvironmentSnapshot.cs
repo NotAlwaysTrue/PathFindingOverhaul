@@ -1,7 +1,7 @@
 ﻿using Barotrauma;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct EnvironmentCost(float Flooding, float Combat, float Fire, float Pressure)
 {

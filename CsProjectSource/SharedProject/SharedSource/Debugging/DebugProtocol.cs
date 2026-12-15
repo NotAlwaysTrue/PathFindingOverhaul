@@ -2,7 +2,7 @@ using Barotrauma;
 using Barotrauma.Items.Components;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal enum DebugHeader : byte { Subscribe, Route, Local }
 [NetworkSerialize]

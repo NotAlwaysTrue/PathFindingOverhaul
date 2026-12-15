@@ -1,12 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
-    <PackageId>PathFindingRework.ReferenceAssemblies</PackageId>
+    <PackageId>PathFindingOverhaul.ReferenceAssemblies</PackageId>
     <PackageVersion>1.1.6</PackageVersion>
     <PackageOutputPath>../bin/Packages</PackageOutputPath>
     <Authors>NotAlwaysTrue</Authors>
     <Description>Barotrauma compile-time references for PathFinding Overhaul on Windows, Linux and macOS. Install the runtime mod separately.</Description>
-    <PackageTags>Barotrauma;modding;PathFindingRework;reference-assemblies</PackageTags>
+    <PackageTags>Barotrauma;modding;PathFindingOverhaul;reference-assemblies</PackageTags>
     <PackageProjectUrl>https://github.com/NotAlwaysTrue/PathFindingOverhaul</PackageProjectUrl>
     <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -29,9 +29,9 @@
 
   <Target Name="PackModReferences">
     <ItemGroup>
-      <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Client/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingReworkClient.dll"
+      <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Client/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingOverhaulClient.dll"
                               PackagePath="assemblies/%(ModPlatform.Identity)/" />
-      <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Server/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingReworkServer.dll"
+      <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Server/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingOverhaulServer.dll"
                               PackagePath="assemblies/%(ModPlatform.Identity)/" />
     </ItemGroup>
   </Target>

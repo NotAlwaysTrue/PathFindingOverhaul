@@ -3,7 +3,7 @@ using FarseerPhysics;
 using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct AvoidanceAgent(Character Actor, Body Body, Vector2 Position,
     Vector2 Velocity, float Radius, bool Active)

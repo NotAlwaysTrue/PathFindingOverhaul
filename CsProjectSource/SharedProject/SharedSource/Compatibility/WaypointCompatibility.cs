@@ -2,7 +2,7 @@ using System.Xml.Linq;
 using Barotrauma;
 using HarmonyLib;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Older releases removed untagged path entities before the campaign serialized the boat.
 // Repair the campaign copy before IdRemap runs. The next ordinary save persists the graph.
@@ -38,16 +38,16 @@ internal static class WaypointCompatibility
                         TryRestore(boat, original))
                     {
                         changed = true;
-                        if (reported.Add(name)) { DebugConsole.NewMessage($"PathFindingRework: restored vanilla waypoints for {name}."); }
+                        if (reported.Add(name)) { DebugConsole.NewMessage($"PathFindingOverhaul: restored vanilla waypoints for {name}."); }
                     }
                     else if (reported.Add(name))
                     {
-                        DebugConsole.AddWarning($"PathFindingRework: no matching waypoint graph for {name}. The saved layout was kept.");
+                        DebugConsole.AddWarning($"PathFindingOverhaul: no matching waypoint graph for {name}. The saved layout was kept.");
                     }
                 }
                 catch (Exception ex)
                 {
-                    DebugConsole.AddWarning($"PathFindingRework: could not restore waypoints for {name}: {ex.Message}");
+                    DebugConsole.AddWarning($"PathFindingOverhaul: could not restore waypoints for {name}: {ex.Message}");
                 }
             }
             if (changed) { info.SubmarineElement = copy; }

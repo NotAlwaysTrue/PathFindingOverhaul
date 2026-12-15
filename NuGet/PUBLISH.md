@@ -1,4 +1,4 @@
-# Publish PathFindingRework.ReferenceAssemblies
+# Publish PathFindingOverhaul.ReferenceAssemblies
 
 [Run the NuGet workflow](https://github.com/NotAlwaysTrue/PathFindingOverhaul/actions/workflows/nuget.yml) manually from GitHub Actions. Each run builds one .NET 8 package from this repository with the .NET 10 SDK. It includes six compiler references for Barotrauma 1.15.38.1. See [README.md](README.md) for the consumer setup.
 
@@ -14,16 +14,16 @@
 | Repository | `PathFindingOverhaul` |
 | Workflow file | `nuget.yml` |
 | Environment | `nuget` |
-| Package ID / glob | `PathFindingRework.ReferenceAssemblies` |
+| Package ID / glob | `PathFindingOverhaul.ReferenceAssemblies` |
 | Scope | Allow new packages and versions for the first publish. Allow new versions only afterward. |
 
 Only the publish job can request the short-lived API key via [NuGet Trusted Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing). No stored API key is needed.
 
 ## Run a release
 
-1. Check `PackageVersion` in [the package project](PathFindingRework.ReferenceAssemblies.csproj) and update the [package README](README.md). Keep the version equal to `modversion` in `filelist.xml`. Confirm the package owner, license terms and the availability of the intended version on nuget.org. No license is declared in the project.
+1. Check `PackageVersion` in [the package project](PathFindingOverhaul.ReferenceAssemblies.csproj) and update the [package README](README.md). Keep the version equal to `modversion` in `filelist.xml`. Confirm the package owner, license terms and the availability of the intended version on nuget.org. No license is declared in the project.
 2. Select **Actions > NuGet reference assemblies > Run workflow**. Leave `publish_version` empty for a build-only run. Download the `reference-package` artifact and compare its SHA-256 with the run summary if testing locally.
 3. To publish, run the workflow on `main` and enter the exact version (initially `1.1.6`, without a leading `v`). This run rebuilds from source, compares all six DLLs with the compiler outputs and verifies the artifact checksum before uploading. A version mismatch or duplicate push fails the run. Pushes, tags and releases never start the workflow.
-4. After indexing, update `PathFindingRework.ReferenceAssemblies` in the [template's References.props](https://github.com/NotAlwaysTrue/AdvancedAIFramework.Templates/blob/main/CsProjectSource/References.props) and build the template using nuget.org.
+4. After indexing, update `PathFindingOverhaul.ReferenceAssemblies` in the [template's References.props](https://github.com/NotAlwaysTrue/AdvancedAIFramework.Templates/blob/main/CsProjectSource/References.props) and build the template using nuget.org.
 
 For a local build with the same checks, run `./NuGet/Pack.ps1` in PowerShell 7. The package stays in `bin/Packages`. Local builds never upload files.

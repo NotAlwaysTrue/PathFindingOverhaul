@@ -6,14 +6,14 @@ using Barotrauma.Plugins;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // No path requests, engine state or callbacks on the worker. Use only local
 // collections, empty regions and integer polygons to exercise closed generic code.
 internal static class NavigationCompilation
 {
     internal static readonly BooleanSetting JitWarmup = new(
-        "PathFindingRework.JitWarmup".ToIdentifier(), true, "Enable JIT warmup")
+        (NavigationSettings.SettingPrefix + "JitWarmup").ToIdentifier(), true, "Enable JIT warmup")
     {
         ShowInUI = true,
         SyncMode = SettingSyncMode.NoSync,

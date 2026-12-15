@@ -4,7 +4,7 @@ using FarseerPhysics;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 [HarmonyPatch(typeof(Character), nameof(Character.ApplyMovementLimits))]
 internal static class AvoidanceWorld

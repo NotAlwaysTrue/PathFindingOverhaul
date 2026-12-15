@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <_PathFindingOverhaulReference>$(MSBuildThisFileDirectory)../assemblies/$(PlatformName)/PathFindingOverhaul$(BuildTarget).dll</_PathFindingOverhaulReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="PathFindingOverhaul$(BuildTarget)" HintPath="$(_PathFindingOverhaulReference)" Private="false" />
+  </ItemGroup>
+  <Target Name="ValidatePathFindingOverhaulReference" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(_PathFindingOverhaulReference)')"
+           Text="PathFindingOverhaul.ReferenceAssemblies: no reference for PlatformName='$(PlatformName)' and BuildTarget='$(BuildTarget)'. Use Windows, Linux or Mac with Client or Server." />
+  </Target>
+</Project>

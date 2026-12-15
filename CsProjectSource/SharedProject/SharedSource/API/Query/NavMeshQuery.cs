@@ -1,6 +1,6 @@
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 public enum NavQueryType : byte { Humanoid, Creature, Vessel }
 public enum NavQueryKind : byte { ProjectPoint, CanTraverse, IsReachable, GetPathCost, FindPath, QueryLocalMesh }

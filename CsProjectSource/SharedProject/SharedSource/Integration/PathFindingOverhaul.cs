@@ -6,11 +6,11 @@ using System.Runtime.CompilerServices;
 [assembly: IgnoresAccessChecksTo("Barotrauma")]
 [assembly: IgnoresAccessChecksTo("DedicatedServer")]
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
-public sealed partial class PathFindingRework : IBarotraumaPlugin
+public sealed partial class PathFindingOverhaul : IBarotraumaPlugin
 {
-    private readonly Harmony harmony = new("NotAlwaysTrue.PathFindingRework");
+    private readonly Harmony harmony = new("NotAlwaysTrue.PathFindingOverhaul");
     internal static IDebugConsole Console { get; private set; } = null!;
     internal static IGameNetwork Network { get; private set; } = null!;
     private bool ready;
@@ -37,7 +37,7 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
         if (ready) { PrepareSubEditorTest(); return; }
         Console = PluginServiceProvider.GetService<IDebugConsole>();
         Network = PluginServiceProvider.GetService<IGameNetwork>();
-        harmony.PatchAll(typeof(PathFindingRework).Assembly);
+        harmony.PatchAll(typeof(PathFindingOverhaul).Assembly);
         PluginServiceProvider.GetService<ISimpleHookService>().RegisterHook<PluginRoundStartedDelegate>(PrepareNavigation);
         Network.RegisterNetworkHeaders<DebugHeader>();
         InitPlatform();

@@ -3,7 +3,7 @@ using Barotrauma;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Incremental, camera-local snapshots. Geometry and movement belong to NavigationWorld.
 internal sealed partial class MeshPreview(bool ocean)

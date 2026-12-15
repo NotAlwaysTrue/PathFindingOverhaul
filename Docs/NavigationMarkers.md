@@ -51,11 +51,11 @@ Peak and count fields reset with the round. Background warmup runs once per load
 
 ## Adding custom markers
 
-Reference `PathFindingReworkClient.dll` in your client project and implement `INavigationMarker`. This example changes the color and legend label for indoor walking cells only.
+Reference `PathFindingOverhaulClient.dll` in your client project and implement `INavigationMarker`. This example changes the color and legend label for indoor walking cells only.
 
 ```csharp
 using Microsoft.Xna.Framework;
-using PathFindingRework;
+using PathFindingOverhaul;
 
 public sealed class DeckMarker : INavigationMarker
 {

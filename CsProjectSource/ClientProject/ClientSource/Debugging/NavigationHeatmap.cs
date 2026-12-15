@@ -3,7 +3,7 @@ using Barotrauma;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Keep a primary color for the legend and expose the full set to custom markers.
 // Sample in the region frame so moving submarines don't shimmer against a world grid.

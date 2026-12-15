@@ -2,9 +2,9 @@ using Barotrauma;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
-public sealed partial class PathFindingRework
+public sealed partial class PathFindingOverhaul
 {
     private static GUIButton? editorMeshButton, testMeshButton;
     private static bool showEditorMesh;

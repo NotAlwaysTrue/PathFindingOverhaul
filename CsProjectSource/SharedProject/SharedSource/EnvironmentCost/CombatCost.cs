@@ -3,7 +3,7 @@ using HarmonyLib;
 using Microsoft.Xna.Framework;
 using System.Runtime.CompilerServices;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 [HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.OnAttacked))]
 internal sealed class CombatCost

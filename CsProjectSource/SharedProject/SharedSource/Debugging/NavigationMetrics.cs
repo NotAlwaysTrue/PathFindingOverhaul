@@ -1,5 +1,5 @@
 ﻿using System.Diagnostics;
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static class NavigationMetrics
 {

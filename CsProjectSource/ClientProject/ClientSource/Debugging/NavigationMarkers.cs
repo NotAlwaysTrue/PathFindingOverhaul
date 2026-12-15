@@ -1,7 +1,7 @@
 using Barotrauma;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 public enum NavigationMark
 {

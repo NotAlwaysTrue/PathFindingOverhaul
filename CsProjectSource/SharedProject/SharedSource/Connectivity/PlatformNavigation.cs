@@ -2,7 +2,7 @@ using Barotrauma;
 using FarseerPhysics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal readonly record struct PlatformDrop(Structure Surface, bool OntoPlatform, bool Forced)
 {

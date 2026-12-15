@@ -2,7 +2,7 @@ using Barotrauma;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Temporary connectivity for DebugAI. A wall can split a single baked triangle
 // into separate pieces. Flood those pieces through every open part of each portal.

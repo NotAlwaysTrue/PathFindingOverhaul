@@ -2,9 +2,9 @@
 using Barotrauma.Networking;
 using HarmonyLib;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
-public sealed partial class PathFindingRework
+public sealed partial class PathFindingOverhaul
 {
     private static readonly Dictionary<Client, Selection> subscriptions = new();
     private static double nextUpdate;

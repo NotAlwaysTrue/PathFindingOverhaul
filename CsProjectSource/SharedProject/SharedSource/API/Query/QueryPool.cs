@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed class QueryPool
 {
@@ -60,7 +60,7 @@ internal sealed class QueryPool
         workers = new Thread[settings.Workers == 0 ? Math.Max(1, Environment.ProcessorCount - 2) : settings.Workers];
         for (int i = 0; i < workers.Length; i++)
         {
-            workers[i] = new Thread(Work) { IsBackground = true, Name = $"PFR query {i}" };
+            workers[i] = new Thread(Work) { IsBackground = true, Name = $"PFO query {i}" };
             workers[i].Start();
         }
     }
@@ -106,7 +106,7 @@ internal sealed class QueryPool
         {
             frame.Failure = NavQueryStatus.InternalError;
             Interlocked.Increment(ref failures);
-            Trace.TraceError($"PFR snapshot failed: {ex}");
+            Trace.TraceError($"PFO snapshot failed: {ex}");
         }
         lock (gate)
         {
@@ -224,7 +224,7 @@ internal sealed class QueryPool
                 }
                 catch (Exception ex)
                 {
-                    Trace.TraceError($"PFR query failed: {ex}");
+                    Trace.TraceError($"PFO query failed: {ex}");
                     batch.Output[i] = new(NavQueryStatus.InternalError, round, batch.Frame, batch.Frame);
                 }
                 latency += Stopwatch.GetTimestamp() - batch.Start;

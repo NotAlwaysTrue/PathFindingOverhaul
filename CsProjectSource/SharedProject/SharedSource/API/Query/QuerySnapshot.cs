@@ -1,6 +1,6 @@
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Only values and privately owned geometry cross the simulation/worker boundary.
 // Coordinates in a partition share one rigid transform.

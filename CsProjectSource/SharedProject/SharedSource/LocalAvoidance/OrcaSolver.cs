@@ -35,7 +35,7 @@
 // See Content/RVO2-CS-LICENSE.txt.
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal sealed class OrcaSolver
 {

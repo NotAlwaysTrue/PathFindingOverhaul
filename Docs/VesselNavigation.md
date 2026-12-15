@@ -1,6 +1,6 @@
 # Vessel navigation queries
 
-Reference the matching PathFindingReworkClient or PathFindingReworkServer assembly in a C# mod. Call `PathFindingRework.VesselNavigation` from the game thread during a running level. The API operates on the local simulation. It does not synchronize results, register a pilot or write signals to a steering terminal. A mod that drives a vessel should make its control decisions in single-player or on the server.
+Reference the matching PathFindingOverhaulClient or PathFindingOverhaulServer assembly in a C# mod. Call `PathFindingOverhaul.VesselNavigation` from the game thread during a running level. The API operates on the local simulation. It does not synchronize results, register a pilot or write signals to a steering terminal. A mod that drives a vessel should make its control decisions in single-player or on the server.
 
 Positions use world display units. Velocity uses display units per second, acceleration uses display units per second squared and the prediction horizon uses seconds. Convert the game's physics velocities with `FarseerPhysics.ConvertUnits.ToDisplayUnits`. The steering terminal's two percentage inputs have different semantics. Keep the conversion in your controller.
 
@@ -9,7 +9,7 @@ Positions use world display units. Velocity uses display units per second, accel
 ```csharp
 using Barotrauma;
 using Microsoft.Xna.Framework;
-using PathFindingRework;
+using PathFindingOverhaul;
 
 static Vector2? Suggest(Submarine boat, Vector2 destination)
 {

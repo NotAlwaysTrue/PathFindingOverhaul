@@ -3,7 +3,7 @@ using Barotrauma.Items.Components;
 using FarseerPhysics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Penalties are in travel-time units. Keep the actual path cost intact for
 // steering and environment reviews, which compare paths to the same goal.

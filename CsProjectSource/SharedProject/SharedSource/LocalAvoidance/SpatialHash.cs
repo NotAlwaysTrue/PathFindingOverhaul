@@ -4,7 +4,7 @@ using FarseerPhysics.Collision;
 using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 // Point buckets for character snapshots. Large moving fixtures use Farseer's dynamic AABB tree.
 internal sealed class SpatialHash

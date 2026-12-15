@@ -1,7 +1,7 @@
 ﻿using Barotrauma;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 [NetworkSerialize]
 internal readonly record struct LocalPacket(ushort Target, uint Generation, Vector2 Origin, byte[] Grid,

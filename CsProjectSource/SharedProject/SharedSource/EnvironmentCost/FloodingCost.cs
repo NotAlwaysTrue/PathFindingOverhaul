@@ -1,4 +1,4 @@
-﻿namespace PathFindingRework;
+﻿namespace PathFindingOverhaul;
 
 internal static class FloodingCost
 {

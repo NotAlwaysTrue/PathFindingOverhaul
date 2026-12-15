@@ -4,7 +4,7 @@ using FarseerPhysics;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static class Swimming
 {

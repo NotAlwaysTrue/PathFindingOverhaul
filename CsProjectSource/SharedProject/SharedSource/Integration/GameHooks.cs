@@ -8,7 +8,7 @@ using FarseerPhysics;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 [HarmonyPatch(typeof(AIObjectiveManager), "GetCurrentObjective")]
 internal static class CommandObjectivePriority
@@ -32,7 +32,7 @@ internal static class CommandObjectivePriority
             readingOrder = instruction.Calls(order);
             yield return instruction;
         }
-        if (!patched) { PathFindingRework.Console.NewMessage("PathFindingRework could not locate the AI order priority comparison. Using vanilla priorities."); }
+        if (!patched) { PathFindingOverhaul.Console.NewMessage("PathFindingOverhaul could not locate the AI order priority comparison. Using vanilla priorities."); }
     }
 
     private static float SelectionScore(AIObjective order)
@@ -791,7 +791,7 @@ internal static class FrameBudget
 [HarmonyPatch(typeof(Submarine), nameof(Submarine.Unload))]
 internal static class UnloadHook
 {
-    static void Prefix() => PathFindingRework.ResetRound();
+    static void Prefix() => PathFindingOverhaul.ResetRound();
 }
 
 [HarmonyPatch(typeof(Character), nameof(Character.Remove))]

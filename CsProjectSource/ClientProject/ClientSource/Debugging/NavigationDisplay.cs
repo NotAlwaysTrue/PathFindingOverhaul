@@ -2,7 +2,7 @@ using Barotrauma;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 
-namespace PathFindingRework;
+namespace PathFindingOverhaul;
 
 internal static partial class NavigationDisplay
 {
