@@ -1,4 +1,4 @@
-﻿using Barotrauma;
+using Barotrauma;
 using Clipper2Lib;
 using FarseerPhysics;
 using FarseerPhysics.Collision;
@@ -336,6 +336,10 @@ internal sealed class ExteriorObstacles
     }
 
     internal static bool SweptBoxIntersects(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,AgentShape shape,
+        out (float Start,float End) interval, float tolerance = 0)
+        => SweepBounds(polygon,a,b,new(shape.Left,shape.Bottom,shape.Right,shape.Top),out interval,tolerance);
+
+    internal static bool SweepBounds(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,NavBounds shape,
         out (float Start,float End) interval, float tolerance = 0)
     {
         float enter=0, leave=1;

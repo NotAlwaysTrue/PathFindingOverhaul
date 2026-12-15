@@ -1,4 +1,4 @@
-﻿using Barotrauma;
+using Barotrauma;
 using Barotrauma.Items.Components;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
@@ -10,11 +10,11 @@ internal sealed partial class Region
     // Convex fixture contours in the same frame as RawFaces. Keep physical
     // obstacles separate from triangle edges (a floor band is not a wall).
     private readonly record struct Obstacle(Vector2[] Points, Vector2 Min, Vector2 Max,
-        SelectiveColliderComponent? Selective);
+        SelectiveColliderComponent? Selective, bool Wall = false);
     private List<Obstacle>? obstacles;
     [ThreadStatic] private static List<(float Start, float End)>? blockedIntervals;
 
-    internal void AddObstacle(Path64 contour, SelectiveColliderComponent? selective = null)
+    internal void AddObstacle(Path64 contour, SelectiveColliderComponent? selective = null, bool wall = false)
     {
         if (contour.Count < 3) { return; }
         var points = new Vector2[contour.Count];
@@ -25,7 +25,7 @@ internal sealed partial class Region
             min = Vector2.Min(min,point);
             max = Vector2.Max(max,point);
         }
-        (obstacles ??= []).Add(new(points,min,max,selective));
+        (obstacles ??= []).Add(new(points,min,max,selective,wall));
     }
 
     private AgentShape Footprint(AgentShape shape, Vector2 a, Vector2 b, NavAction? mode, out bool grounded)

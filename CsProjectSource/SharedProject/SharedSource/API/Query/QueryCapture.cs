@@ -1,0 +1,438 @@
+using Barotrauma;
+using Barotrauma.Items.Components;
+using Microsoft.Xna.Framework;
+
+namespace PathFindingRework;
+
+internal sealed partial class NavigationWorld
+{
+    internal int QueryRevision { get; private set; }
+    internal IEnumerable<(Region Mesh, AgentShape Shape)> QueryRegions()
+    {
+        foreach (var ((key,shape),entry) in regions)
+        {
+            if (entry.Mesh.Obsolete || entry.Mesh.HeightVariant || key.Hull?.Removed == true) { continue; }
+            yield return (entry.Mesh,shape);
+        }
+    }
+
+    internal IEnumerable<MovingSurface> QuerySurfaces => movingSurfaces.Values;
+    internal IEnumerable<(Face Face,Vector2 Point)> QueryContacts()
+    {
+        if (!shellIndexes.TryGetValue((0,0,0,0,true,null),out var index)) { yield break; }
+        foreach (var contacts in index.Shells.Values)
+        foreach (var c in contacts) { yield return (c.ShellFace,c.Local); }
+    }
+
+    internal IEnumerable<(Hull From,Gap Exit,Hull To,Gap Entry)> QueryDocks()
+    {
+        foreach (var (port,(room,gap)) in dockingAnchors)
+        {
+            if (port.DockingTarget is not { } peer || !dockingAnchors.TryGetValue(peer,out var other) ||
+                DockingRoute.MiddleOpening(port,peer) is not { Removed:false, IsDisabled:false, Open: > 0.05f }) { continue; }
+            yield return (room,gap,other.Hull,other.Gap);
+        }
+    }
+}
+
+internal sealed partial class Region
+{
+    internal void CopyQuerySolids(QPart part, Dictionary<ushort,SelectiveColliderComponent> selective)
+    {
+        if (obstacles == null) { return; }
+        foreach (var obstacle in obstacles)
+        {
+            if (obstacle.Wall) { continue; }
+            if (obstacle.Selective is { } component) { selective[component.Item.ID] = component; }
+            part.Add(new(obstacle.Points, Key.Hull == null, obstacle.Selective?.Item.ID));
+        }
+    }
+}
+
+// The capture object is confined to GameScreen.Update. No delegates or live
+// references from this object are retained by QuerySnapshot.
+internal sealed class QueryCapture
+{
+    private readonly List<(Submarine? Sub, MovingSurface? Surface)> transforms = [];
+    private readonly Dictionary<ushort,SelectiveColliderComponent> selective = [];
+    private readonly Dictionary<Item,(int Version,string[]? Species)> restrictions = [];
+    private readonly Dictionary<Face,long> stableIds = [];
+    private readonly Dictionary<ushort,(int First,int Second)> flooded = [];
+    private readonly HashSet<int> nearby = [];
+    private QMap? map;
+    private readonly List<(int Face,Vector2 Local)> contacts = [];
+    private readonly List<ushort> roomIds = [];
+    private readonly HashSet<ushort> present = [];
+
+    private void AttachShells(QuerySnapshot state)
+    {
+        foreach (var (index,local) in contacts)
+        {
+            int part = state.Face(index).Part;
+            if (state.Inactive.Contains(part)) { continue; }
+            var p = state.Poses[part].World(local);
+            nearby.Clear();
+            state.Map.Parts[0].Faces.Collect(p,p,nearby);
+            foreach (int j in nearby)
+            {
+                var f = state.Face(j);
+                if (!f.Sea || f.Layer != 0 || Vector2.DistanceSquared(f.Closest(p),p) > 0.01f) { continue; }
+                state.Link(index,new(j,new(p,p),p,World:true));
+                state.Link(j,new(index,new(p,p),p,World:true));
+                break;
+            }
+        }
+    }
+    private int revision, subCount;
+    private long nextId, wallRevision = -1, interiorBytes;
+    private QPart[]? interior;
+
+    // A destroyed wall changes collision fixtures without changing the baked
+    // triangle IDs. Publish replacement collision data only on a revision.
+    private void RefreshInterior(NavigationWorld world,QMap geometry)
+    {
+        var next = new QPart[geometry.Parts.Length];
+        Dictionary<Submarine,int> owners = [];
+        for (int i = 0; i < next.Length; i++)
+        {
+            var sub = transforms[i].Sub;
+            if (sub != null) { owners[sub] = i; }
+            next[i] = new(sub?.ID);
+            foreach (var solid in geometry.Parts[i].Solids)
+            { if (!solid.Outside) { next[i].Add(solid); } }
+        }
+        foreach (var wall in Structure.WallList)
+        {
+            if (wall.Removed || wall.IsDisabled || !wall.HasBody || wall.IsPlatform || wall.StairDirection != Direction.None) { continue; }
+            int index = 0;
+            Vector2 offset = default;
+            if (wall.Submarine is { } sub)
+            {
+                if (ExteriorObstacles.IsFixedScene(sub)) { offset = sub.Position; }
+                else if (!owners.TryGetValue(sub,out index)) { continue; }
+            }
+            foreach (var (body,polygon) in MeshMath.SolidPolygons(wall))
+            {
+                var points = MeshMath.WorldVertices(body,polygon);
+                for (int j = 0; j < points.Length; j++) { points[j] += offset; }
+                next[index].Add(new(points,false));
+            }
+        }
+        interiorBytes = next.Sum(p => p.Bytes);
+        interior = next;
+        wallRevision = world.BreachRevision;
+    }
+
+    private QMap Bake(NavigationWorld world)
+    {
+        transforms.Clear();
+        selective.Clear();
+        restrictions.Clear();
+        List<QPart> parts = [];
+        Dictionary<object,int> owners = [];
+        int Part(Submarine? sub, MovingSurface? surface)
+        {
+            object owner = (object?)sub ?? (object?)surface ?? world;
+            if (owners.TryGetValue(owner,out int i)) { return i; }
+            owners.Add(owner,i = parts.Count);
+            transforms.Add((sub,surface));
+            parts.Add(new(sub?.ID));
+            return i;
+        }
+        Part(null,null);
+        var indices = new Dictionary<Face,int>();
+        var faces = new List<QFace>();
+        var layers = new Dictionary<NavBounds,int>();
+        foreach (var (region,shape) in world.QueryRegions())
+        {
+            var key = region.Key;
+            int part = Part(region.FixedRoom ? null : key.Frame,key.Surface);
+            int layer = 0;
+            if (!shape.Character)
+            {
+                if (!key.IsOcean) { continue; }
+                NavBounds box = new(shape.Left,shape.Bottom,shape.Right,shape.Top);
+                if (!layers.TryGetValue(box,out layer)) { layers.Add(box,layer = layers.Count+1); }
+
+            }
+            else { region.CopyQuerySolids(parts[part],selective); }
+            foreach (var face in region.RawFaces)
+            {
+                var v = face.Vertices;
+                ushort? ladder = null;
+                if (face.Has(NavTag.Climb))
+                {
+                    float best = float.MaxValue;
+                    foreach (var l in region.Ladders)
+                    {
+                        float d = Vector2.DistanceSquared(l.Item.WorldPosition,region.ToWorld(face.Center));
+                        if (d < best) { best = d; ladder = l.Item.ID; }
+                    }
+                }
+                if (!stableIds.TryGetValue(face,out long id)) { stableIds.Add(face,id = ++nextId); }
+                indices.Add(face,faces.Count);
+                faces.Add(new(id,part,key.Frame?.ID,key.Hull?.ID,face.Tags,v[0],v[1],v[2],layer,
+                    region.WalkOffset,ladder));
+            }
+        }
+        foreach (var (face,index) in indices)
+        {
+            List<QLink> edges = [];
+            foreach (var edge in face.StaticExits ?? [])
+            {
+                if (indices.TryGetValue(edge.To,out int to))
+                { edges.Add(new(to,edge.Edge,edge.Landing,edge.Gap?.ID)); }
+            }
+            if (face.Region.Drops.TryGetValue(face,out var drops))
+            {
+                foreach (var drop in drops)
+                {
+                    if (indices.TryGetValue(drop.To,out int to))
+                    { edges.Add(new(to,new(drop.Start,drop.Start),drop.End,Action:NavAction.Drop)); }
+                }
+            }
+            faces[index].Links = edges.ToArray();
+        }
+        contacts.Clear();
+        foreach (var (face,point) in world.QueryContacts())
+        { if (indices.TryGetValue(face,out int i)) { contacts.Add((i,point)); } }
+        foreach (var surface in world.QuerySurfaces)
+        {
+            if (owners.ContainsKey(surface)) { continue; }
+            var part = parts[Part(null,surface)];
+            foreach (var fixture in surface.Body.FixtureList)
+            {
+                if (!fixture.IsSensor && fixture.Shape is FarseerPhysics.Collision.Shapes.PolygonShape poly)
+                { part.Add(new(poly.Vertices.Select(FarseerPhysics.ConvertUnits.ToDisplayUnits).ToArray(),true)); }
+            }
+        }
+        // Late arrivals have no baked shell. Keep them as obstacles in the base mesh.
+        foreach (var sub in Submarine.Loaded)
+        {
+            if (sub.Removed || owners.ContainsKey(sub) || ExteriorObstacles.IsFixedScene(sub)) { continue; }
+            var b = sub.Borders;
+            var center = sub.WorldPosition-sub.Position;
+            parts[Part(sub,null)].Add(new([center+new Vector2(b.Left,b.Y),center+new Vector2(b.Right,b.Y),
+                center+new Vector2(b.Right,b.Y-b.Height),center+new Vector2(b.Left,b.Y-b.Height)],true));
+        }
+        var result = new QMap(parts.ToArray(),faces.ToArray());
+        foreach (var (box,id) in layers) { result.Layers.Add(box,id); }
+        result.Index();
+        foreach (var (region,_) in world.QueryRegions())
+        {
+            if (region.Key.Hull is { } h && !result.Rooms.ContainsKey(h.ID)) { result.Rooms.Add(h.ID,[]); }
+        }
+        roomIds.Clear();
+        roomIds.AddRange(result.Rooms.Keys);
+        interior = null;
+        revision = world.QueryRevision;
+        subCount = Submarine.Loaded.Count;
+        return result;
+    }
+
+    internal QuerySnapshot? Read()
+    {
+        var world = NavigationWorld.Instance;
+        if (!world.Frozen) { return null; }
+        if (map == null || revision != world.QueryRevision || subCount != Submarine.Loaded.Count) { map = Bake(world); }
+        if (interior == null || world.BreachRevision != wallRevision) { RefreshInterior(world,map); }
+        var state = new QuerySnapshot(map,new QPose[transforms.Count]) { Interior = interior!, InteriorBytes = interiorBytes };
+        if (Level.Loaded is { } level) { state.Bottom = level.BottomPos; state.Top = level.Size.Y; }
+        for (int i = 0; i < transforms.Count; i++)
+        {
+            var (sub,surface) = transforms[i];
+            if (sub?.Removed == true || sub?.PhysicsBody?.FarseerBody is { Enabled:false } || surface?.Active == false)
+            { state.Inactive.Add(i); state.Poses[i] = QPose.Identity; continue; }
+            float angle = surface?.Body.Rotation ?? 0;
+            state.Poses[i] = new(sub?.Position ?? surface?.Position ?? default, MathF.Cos(angle), MathF.Sin(angle));
+        }
+        foreach (var sub in Submarine.Loaded)
+        {
+            if (sub.Removed || sub.PhysicsBody?.FarseerBody is { Enabled:false }) { continue; }
+            var b = sub.GetDockedBorders();
+            List<ushort> group = [sub.ID];
+            foreach (var other in Submarine.Loaded)
+            { if (other != sub && !other.Removed && sub.IsConnectedTo(other)) { group.Add(other.ID); } }
+            state.Vessels.Add(sub.ID,new(new(b.Left,b.Y-b.Height,b.Right,b.Y),group.ToArray()));
+        }
+        foreach (var (id,c) in selective)
+        { state.Switches[id] = new(!c.Item.Removed && c.ColliderEnabled,Array.ConvertAll(c.SpeciesAllowedToPass,s => s.Value)); }
+        foreach (var ladder in Ladder.List)
+        {
+            var item = ladder.Item;
+            state.Ladders[item.ID] = Target(item,NavOperation.Ladder);
+        }
+        AttachShells(state);
+        flooded.Clear();
+        present.Clear();
+        foreach (var hull in Hull.HullList)
+        {
+            present.Add(hull.ID);
+            if (hull.Removed || hull.IsDisabled) { state.RemovedRooms.Add(hull.ID); continue; }
+            if (hull.WaterVolume > 0 && map.Rooms.ContainsKey(hull.ID)) { Flood(state,hull); }
+        }
+        foreach (ushort id in roomIds) { if (!present.Contains(id)) { state.RemovedRooms.Add(id); } }
+        foreach (var gap in Gap.GapList)
+        {
+            if (gap.Removed) { continue; }
+            var door = gap.ConnectedDoor;
+            bool enabled = !gap.IsDisabled && !NavigationWorld.HiddenPassage(gap) && door?.Impassable != true;
+            bool open = door == null ? NavigationWorld.OpenBreach(gap) : door.IsBroken || door.IsFullyOpen;
+            var target = door == null ? default : Target(door.Item,NavOperation.Manual);
+            if (door != null && (door.IsStuck || door.IsJammed || door.toggleCooldownTimer > 0))
+            { target = target with { Enabled = false }; }
+            var controls = door == null || open || !target.Enabled ? [] : Controls(door,target);
+            state.Gates[gap.ID] = new(gap.ID,gap.WorldPosition,gap.IsHorizontal,gap.Size,
+                enabled,open,target,controls,gap.ConnectedWall != null);
+            if (!enabled) { continue; }
+            Hull? a = null, b = null;
+            foreach (var link in gap.linkedTo)
+            {
+                if (link is not Hull h || h.Removed || !map.Rooms.ContainsKey(h.ID)) { continue; }
+                if (a == null) { a = h; } else { b = h; }
+            }
+            if (a == null) { continue; }
+            if (b == null && !gap.IsRoomToRoom) { Exterior(state,a,gap); }
+            else if (b != null && (flooded.ContainsKey(a.ID) || flooded.ContainsKey(b.ID) || gap.ConnectedWall != null))
+            { JoinRooms(state,a,gap,b,gap,false); JoinRooms(state,b,gap,a,gap,false); }
+        }
+        foreach (var (from,exit,to,entry) in world.QueryDocks()) { JoinRooms(state,from,exit,to,entry,true); }
+        return state;
+    }
+
+    private QTarget Target(Item item, NavOperation method)
+    {
+        if (!restrictions.TryGetValue(item,out var rule) || rule.Version != item.TagsVersion)
+        {
+            // Optional whitelist for custom content. Selective colliders also
+            // expose native species restrictions separately from item tags.
+            const string prefix = "navspecies:";
+            var tags = item.GetTags().Where(t => t.Value.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))
+                .Select(t => t.Value[prefix.Length..]).ToArray();
+            restrictions[item] = rule = (item.TagsVersion,tags.Length == 0 ? null : tags);
+        }
+        var r = item.InteractionRect;
+        NavBounds[]? triggers = null;
+        if (item.Prefab.Triggers.Length > 0)
+        {
+            triggers = new NavBounds[item.Prefab.Triggers.Length];
+            int n = 0;
+            foreach (var trigger in item.Prefab.Triggers)
+            {
+                var bounds = item.TransformTrigger(trigger,true);
+                triggers[n++] = new(bounds.Left,bounds.Y-bounds.Height,bounds.Right,bounds.Y);
+            }
+        }
+        return new(item.ID,method,item.WorldPosition,item.InteractDistance,
+            !item.Removed && !item.IsHidden && !item.NonInteractable && !item.IsDisabled && item.Condition > 0 &&
+            item.ParentInventory == null, item.Prefab.InteractThroughWalls,rule.Species,
+            HalfSize:new(r.Width*0.5f,r.Height*0.5f),Triggers:triggers,RequireTrigger:item.Prefab.RequireBodyInsideTrigger);
+    }
+
+    private QTarget[] Controls(Door door,QTarget manual)
+    {
+        List<QTarget> controls = [];
+        if (door.HasIntegratedButtons && door.ToggleWhenClicked) { controls.Add(manual); }
+        if (door.Item.Connections == null) { return controls.ToArray(); }
+        foreach (var input in door.Item.Connections)
+        {
+            if (input.IsOutput || input.Name is not ("toggle" or "set_state")) { continue; }
+            foreach (var output in input.Recipients)
+            {
+                if (!output.IsOutput || output.Name is not ("signal_out" or "trigger_out") ||
+                    output.Item.GetComponent<Controller>() is not { } c || c.IsOutOfPower()) { continue; }
+                string value = c.IsToggle && c.State ? c.FalseOutput : c.Output;
+                if (string.IsNullOrEmpty(value) || value == "0" || c.IsToggle && input.Name == "toggle") { continue; }
+                var item = c.Item;
+                bool button = item.HasTag("button".ToIdentifier()) || item.Prefab.Identifier.Value.Contains("button",StringComparison.OrdinalIgnoreCase);
+                var action = Target(item,button ? NavOperation.Button : NavOperation.Controller);
+                if (c.UserPos != Vector2.Zero) { action = action with { RequiredPosition = item.WorldPosition+c.UserPos }; }
+                controls.Add(action);
+            }
+        }
+        return controls.ToArray();
+    }
+
+    private void Flood(QuerySnapshot state,Hull h)
+    {
+        var r = h.WorldRect;
+        float top = h.WaterPercentage > 99 ? r.Y : Math.Min(r.Y,h.WorldSurface);
+        if (top <= r.Y-r.Height) { return; }
+        state.Water[h.ID] = top;
+        Vector2 a = new(r.Left,r.Y-r.Height), b = new(r.Right,a.Y), c = new(r.Right,top), d = new(r.Left,top);
+        int first = state.Map.Faces.Length+state.Wet.Count;
+        flooded[h.ID] = (first,first+1);
+        long id = -2L*h.ID-1;
+        state.Wet.Add(new(id,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,b,c));
+        state.Wet.Add(new(id-1,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,c,d));
+        state.WetIndex.Add(first,a,c);
+        state.WetIndex.Add(first+1,a,c);
+        var diagonal = new Portal(a,c);
+        state.Link(first,new(first+1,diagonal,diagonal.Middle,World:true));
+        state.Link(first+1,new(first,diagonal,diagonal.Middle,World:true));
+        foreach (int i in state.Map.Rooms[h.ID])
+        {
+            var f = state.Face(i);
+            var point = state.Poses[f.Part].World(f.Center);
+            if (point.Y > top) { continue; }
+            int wet = MeshMath.Cross(c-a,point-a) <= 0 ? first : first+1;
+            state.Link(i,new(wet,new(point,point),point,World:true));
+            state.Link(wet,new(i,new(point,point),point,World:true));
+        }
+    }
+
+    private int Anchor(QuerySnapshot state,Hull h,Vector2 goal,out Vector2 point)
+    {
+        point = default;
+        if (flooded.TryGetValue(h.ID,out var pair) && goal.Y <= state.Water[h.ID])
+        {
+            var f = state.Face(pair.First);
+            point = Vector2.Clamp(goal,f.A,f.C);
+            return MeshMath.Cross(f.C-f.A,point-f.A) <= 0 ? pair.First : pair.Second;
+        }
+        if (!state.Map.Rooms.TryGetValue(h.ID,out var faces)) { return -1; }
+        float best = 160*160;
+        int index = -1;
+        foreach (int i in faces)
+        {
+            var f = state.Face(i);
+            if ((f.Tags & (NavTag.Walk | NavTag.Climb)) == 0) { continue; }
+            var pose = state.Poses[f.Part];
+            var p = pose.World(f.Closest(pose.Local(goal)));
+            float d = Vector2.DistanceSquared(p,goal);
+            if (d < best) { point = p; best = d; index = i; }
+        }
+        return index;
+    }
+
+    private void JoinRooms(QuerySnapshot state,Hull a,Gap exit,Hull b,Gap entry,bool dock)
+    {
+        int i = Anchor(state,a,exit.WorldPosition,out var p);
+        int j = Anchor(state,b,entry.WorldPosition,out var q);
+        if (i < 0 || j < 0) { return; }
+        state.Link(i,new(j,new(p,p),q,exit.ID,dock ? NavAction.Dock :
+            exit.ConnectedWall != null ? NavAction.Breach : null,dock ? entry.ID : null,true));
+    }
+
+    private void Exterior(QuerySnapshot state,Hull h,Gap gap)
+    {
+        var p = gap.WorldPosition;
+        int i = Anchor(state,h,p,out var entry);
+        if (i < 0) { return; }
+        Vector2 normal = gap.IsHorizontal ? Vector2.UnitX : Vector2.UnitY;
+        if (Vector2.Dot(normal,p-h.WorldPosition) < 0) { normal = -normal; }
+        var goal = p + normal*128;
+        state.Nearby(goal,128,nearby);
+        foreach (int j in nearby)
+        {
+            var f = state.Face(j);
+            if (!f.Sea || f.Layer != 0 || f.Sub != null && f.Sub != h.Submarine?.ID) { continue; }
+            var pose = state.Poses[f.Part];
+            var q = pose.World(f.Closest(pose.Local(goal)));
+            if (Vector2.DistanceSquared(q,goal) > 128*128 || Vector2.Dot(q-p,normal) < 16) { continue; }
+            NavAction? action = gap.ConnectedWall != null ? NavAction.Breach : null;
+            state.Link(i,new(j,new(entry,entry),q,gap.ID,action,World:true));
+            state.Link(j,new(i,new(q,q),entry,gap.ID,action,World:true));
+        }
+    }
+}

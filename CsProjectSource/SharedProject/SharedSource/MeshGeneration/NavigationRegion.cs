@@ -620,9 +620,9 @@ internal sealed partial class Region
                 foreach (var tread in StairTreads(stair)) { treads.Add((stair,tread)); }
             }
         }
-        void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null)
+        void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null, bool wall = false)
         {
-            AddObstacle(contour,selective);
+            AddObstacle(contour,selective,wall);
             if (selective == null) { room.Solid.Add(contour); }
         }
         foreach (var wall in Structure.WallList)
@@ -638,7 +638,7 @@ internal sealed partial class Region
                     floors.Add(edge);
                     room.Supports.Add((edge,null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
                 }
-                if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero)); }
+                if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero),wall:true); }
             }
         }
         // A ladder can end over a steep hull bevel, just short of the flat

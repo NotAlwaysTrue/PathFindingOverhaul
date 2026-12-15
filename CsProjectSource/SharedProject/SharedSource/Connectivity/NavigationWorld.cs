@@ -1,4 +1,4 @@
-﻿using Barotrauma;
+using Barotrauma;
 using Barotrauma.Items.Components;
 using Microsoft.Xna.Framework;
 
@@ -65,6 +65,7 @@ internal sealed partial class NavigationWorld
     internal void Clear()
     {
         foreach (var entry in regions.Values) { entry.Mesh.Obsolete = true; }
+        QueryRevision++;
         regions.Clear();
         stairs.Clear();
         adjacentRooms.Clear();

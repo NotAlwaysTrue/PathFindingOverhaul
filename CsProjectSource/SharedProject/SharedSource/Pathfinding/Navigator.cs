@@ -8,7 +8,7 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingRework;
 
-internal enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
+public enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
 internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Entity? Interaction, bool RequiresCrouch = false,
     Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None,
     bool ForcedDrop = false, bool OntoPlatform = false);

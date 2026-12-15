@@ -1,0 +1,276 @@
+using Microsoft.Xna.Framework;
+
+namespace PathFindingRework;
+
+internal sealed partial class QueryKernel
+{
+    private readonly record struct Step(Location At, NavAction Action, NavInteraction? Operation = null);
+    private readonly record struct Visit(Location At, int Previous, float Cost, Step[] Steps);
+    private readonly List<Visit> visits = [];
+    private readonly Dictionary<(int,NavAction),int> best = [];
+    private readonly PriorityQueue<int,(float,int)> frontier = new();
+    private readonly List<int> reverse = [];
+    private readonly List<Step> steps = [];
+    private readonly List<(float Start,float End)> coverage = [];
+
+    private void ClearSearch()
+    {
+        best.Clear();
+        frontier.Clear();
+        visits.Clear();
+        steps.Clear();
+        path.Clear();
+        reverse.Clear();
+        considered.Clear();
+    }
+
+    private void Append(Step step)
+    {
+        var at = step.At;
+        var f = world.Face(at.Face);
+        float cost = 0;
+        if (path.Count > 0)
+        {
+            var last = path[^1];
+            if (last.Position == at.Point && last.Action == step.Action && step.Operation == null &&
+                last.FaceId == f.Id) { return; }
+            cost = last.Cost+Vector2.Distance(last.Position,at.Point);
+        }
+        path.Add(new(at.Point,f.Id,Tags(f,at.Point),step.Action,f.Sub,f.Hull,step.Operation,cost));
+    }
+
+    private bool Route(Location from,Location to,bool straight)
+    {
+        ClearSearch();
+        var source = world.Face(from.Face);
+        var target = world.Face(to.Face);
+        NavInteraction? ladder = null;
+        if (from.Mode == NavAction.Climb && source.Ladder is ushort id)
+        { ladder = new(NavOperation.Ladder,from.Point,id,id); }
+        Append(new(from,from.Mode,ladder));
+        if (source.Sea && target.Sea && from.Mode == to.Mode && from.Mode is NavAction.Swim or NavAction.Steer)
+        {
+            if (Clear(source,from.Point,to.Point,Box(from.Mode))) { Append(new(to,to.Mode)); return true; }
+            if (straight) { return false; }
+            if (SeaRoute(from,to)) { return true; }
+        }
+        visits.Add(new(from,-1,0,[]));
+        frontier.Enqueue(0,(0,0));
+        best.Add((from.Face,from.Mode),0);
+        while (frontier.TryDequeue(out int index,out _))
+        {
+            Check(true);
+            var current = visits[index];
+            var at = current.At;
+            if (best[(at.Face,at.Mode)] != index) { continue; }
+            var face = world.Face(at.Face);
+            var lowGoal = to.Point + Rise(target,NavAction.Crouch) - Rise(target,to.Mode);
+            bool standAtGoal = !straight && at.Face == to.Face && at.Mode == NavAction.Crouch &&
+                to.Mode is NavAction.Walk or NavAction.Stairs && Clear(face,at.Point,lowGoal,Box(at.Mode)) &&
+                Clear(face,lowGoal,to.Point,Box(at.Mode));
+            if (standAtGoal || at.Face == to.Face && at.Mode == to.Mode && Clear(face,at.Point,to.Point,Box(at.Mode)) ||
+                at.Mode == to.Mode && face.Sea && target.Sea && at.Mode == NavAction.Swim &&
+                Clear(face,at.Point,to.Point,Box(at.Mode)))
+            {
+                for (int v = index; v > 0; v = visits[v].Previous) { reverse.Add(v); }
+                for (int i = reverse.Count-1; i >= 0; i--)
+                { foreach (var step in visits[reverse[i]].Steps) { Append(step); } }
+                if (standAtGoal) { Append(new(new(to.Face,lowGoal,at.Mode),at.Mode)); }
+                Append(new(to,to.Mode));
+                Smooth();
+                return true;
+            }
+            foreach (var e in face.Links) { Explore(index,current,e,from,to,straight); }
+            if (world.Extra.TryGetValue(at.Face,out var extra))
+            { foreach (var e in extra) { Explore(index,current,e,from,to,straight); } }
+            if (profile.CanCrouch && !Vessel && !straight &&
+                Mode(face,at.Point,at.Mode != NavAction.Crouch) is { } other && other != at.Mode)
+            {
+                var p = Closest(face,at.Point,other);
+                if (Clear(face,at.Point,p,Box(NavAction.Crouch)) && Clear(face,p,p,Box(other)))
+                {
+                    steps.Clear();
+                    steps.Add(new(new(at.Face,p,other),other));
+                    Enqueue(index,current,to);
+                }
+            }
+        }
+        return false;
+    }
+
+    private void Smooth()
+    {
+        int n = 1;
+        for (int i = 1; i < path.Count; i++)
+        {
+            var next = path[i];
+            while (n >= 2)
+            {
+                var prev = path[n-1];
+                var a = path[n-2];
+                if (prev.Interaction != null || a.Action != prev.Action || prev.Action != next.Action ||
+                    prev.HullId != a.HullId || prev.HullId != next.HullId || prev.Action is not
+                    (NavAction.Steer or NavAction.Swim or NavAction.Walk or NavAction.Crouch)) { break; }
+                if (prev.HullId is ushort room)
+                {
+                    if (!Supported(room,a.Position,next.Position,prev.Action)) { break; }
+                }
+                else if (prev.Action is NavAction.Walk or NavAction.Crouch || !world.Face(visits[0].At.Face).Sea ||
+                    !Clear(world.Face(visits[0].At.Face),a.Position,next.Position,Box(prev.Action))) { break; }
+                n--;
+            }
+            path[n] = next with { Cost = path[n-1].Cost + Vector2.Distance(path[n-1].Position,next.Position) };
+            n++;
+        }
+        path.RemoveRange(n,path.Count-n);
+        for (int i = 1; i < path.Count; i++)
+        {
+            var node = path[i];
+            var previous = path[i-1];
+            if (node.Action != NavAction.Walk || node.HullId == null || node.HullId != previous.HullId ||
+                previous.Action != NavAction.Walk) { continue; }
+            var delta = node.Position-previous.Position;
+            if (Math.Abs(delta.Y) > Math.Max(24,Math.Abs(delta.X)))
+            { path[i] = node with { Action = delta.Y > 0 ? NavAction.Ascend : NavAction.Drop }; }
+        }
+    }
+
+    private void Explore(int index,Visit current,QLink edge,Location from,Location to,bool straight)
+    {
+        var dest = world.Face(edge.To);
+        if (!Visible(dest)) { return; }
+        if (!Cross(current.At,edge,from.Point,to.Point,straight,out _,out _)) { return; }
+        Enqueue(index,current,to);
+    }
+
+    private void Enqueue(int index,Visit current,Location to)
+    {
+        float cost = current.Cost;
+        Vector2 p = current.At.Point;
+        foreach (var step in steps) { cost += Vector2.Distance(p,step.At.Point); p = step.At.Point; }
+        var at = steps[^1].At;
+        var key = (at.Face,at.Mode);
+        if (best.TryGetValue(key,out int old) && visits[old].Cost <= cost+0.001f) { return; }
+        best[key] = visits.Count;
+        frontier.Enqueue(visits.Count,(cost+Vector2.Distance(p,to.Point),visits.Count));
+        visits.Add(new(at,index,cost,steps.ToArray()));
+    }
+
+    private Portal Span(QFace face,QLink edge,NavAction mode)
+    {
+        if (edge.World) { return edge.Span; }
+        var pose = world.Poses[face.Part];
+        return new Portal(pose.World(edge.Span.A),pose.World(edge.Span.B)).Offset(Rise(face,mode));
+    }
+
+    private static bool OnLine(Portal span,Vector2 from,Vector2 to,out Vector2 p)
+    {
+        if (span.TryIntersect(from,to,out p)) { return true; }
+        p = MeshMath.Closest(from,to,span.A);
+        if (Vector2.DistanceSquared(span.A,p) <= 0.01f) { return true; }
+        p = MeshMath.Closest(from,to,span.B);
+        if (Vector2.DistanceSquared(span.B,p) <= 0.01f) { return true; }
+        p = MeshMath.Closest(span.A,span.B,from);
+        if (Vector2.DistanceSquared(from,p) <= 0.01f) { return true; }
+        p = MeshMath.Closest(span.A,span.B,to);
+        return Vector2.DistanceSquared(to,p) <= 0.01f;
+    }
+
+    private bool Cross(Location at,QLink edge,Vector2 start,Vector2 goal,bool straight,
+        out NavInteraction? operation,out NavAction action)
+    {
+        steps.Clear();
+        operation = null;
+        action = edge.Action ?? at.Mode;
+        var face = world.Face(at.Face);
+        var dest = world.Face(edge.To);
+        var span = Span(face,edge,at.Mode);
+        var delta = edge.World ? edge.Landing-edge.Span.Middle :
+            world.Poses[dest.Part].World(edge.Landing)-world.Poses[face.Part].World(edge.Span.Middle);
+        var box = Box(at.Mode);
+        QGate? door = null;
+        if (edge.Gate is ushort key)
+        {
+            if (!world.Gates.TryGetValue(key,out var gate) || !gate.Enabled || !Clip(ref span,gate,box)) { return false; }
+            if (!gate.Open) { door = gate; }
+            if (edge.ArrivalGate is ushort other)
+            {
+                var peer = span.Offset(delta);
+                if (!world.Gates.TryGetValue(other,out var remote) || !remote.Enabled || !Clip(ref peer,remote,box)) { return false; }
+                span = peer.Offset(-delta);
+                if (!remote.Open)
+                {
+                    if (door != null) { return false; }
+                    door = remote;
+                }
+            }
+        }
+        Vector2 via = span.Middle;
+        if (straight)
+        {
+            if (!OnLine(span,at.Point,goal,out via) ||
+                Vector2.DistanceSquared(via+delta,MeshMath.Closest(via,goal,via+delta)) > 0.01f) { return false; }
+        }
+        else if (OnLine(span,at.Point,goal,out var hit)) { via = hit; }
+        var land = via+delta;
+        if (Mode(dest,land,at.Mode == NavAction.Crouch) is not { } mode)
+        {
+            if (at.Mode != NavAction.Crouch || Mode(dest,land) is not { } fallback) { return false; }
+            mode = fallback;
+        }
+        var otherBox = Box(mode);
+        bool Connected(Vector2 p)
+        {
+            var q = p+delta;
+            if (!Clear(face,at.Point,p,box) || !Clear(dest,q,q,otherBox)) { return false; }
+            if (face.Sea != dest.Sea && edge.Gate != null)
+            { return Clear(face.Sea ? dest : face,p,q,box); }
+            return Clear(face,p,q,box) && Clear(dest,p,q,otherBox);
+        }
+        if (!Connected(via))
+        {
+            if (straight || span.A == span.B) { return false; }
+            bool valid = false;
+            for (int i = 0; i <= 12; i++)
+            {
+                var p = Vector2.Lerp(span.A,span.B,i/12f);
+                if (Connected(p)) { via = p; land = p+delta; valid = true; break; }
+            }
+            if (!valid) { return false; }
+        }
+        if (door is { } closed)
+        {
+            if (!Operate(at,closed,via,start,straight,out var op)) { return false; }
+            operation = op;
+            if (steps.Count == 0) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
+        }
+        if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
+        if (mode == NavAction.Climb && (at.Mode != mode || face.Ladder != dest.Ladder))
+        {
+            if (dest.Ladder is not ushort id || !world.Ladders.TryGetValue(id,out var ladder) ||
+                !CanOperate(ladder,land,dest)) { return false; }
+            var climb = new NavInteraction(NavOperation.Ladder,land,id,id);
+            operation ??= climb;
+            steps.Add(new(new(edge.To,land,mode),mode,climb));
+        }
+        action = edge.Action ?? (land.Y > via.Y+32 && mode == NavAction.Swim ? NavAction.Ascend : mode);
+        steps.Add(new(new(edge.To,land,mode),action));
+        return true;
+    }
+
+    private static bool Clip(ref Portal span,QGate gate,NavBounds box)
+    {
+        float half = gate.Size/2;
+        var axis = gate.Horizontal ? Vector2.UnitY : Vector2.UnitX;
+        float center = Vector2.Dot(axis,gate.Center);
+        float lo = center-half-Vector2.Dot(axis,box.Low), hi = center+half-Vector2.Dot(axis,box.High);
+        if (hi <= lo) { return false; }
+        float a = Vector2.Dot(axis,span.A), b = Vector2.Dot(axis,span.B);
+        if (Math.Abs(b-a) < 0.001f) { return a >= lo && a <= hi; }
+        float x = (lo-a)/(b-a), y = (hi-a)/(b-a);
+        float left = Math.Max(0,Math.Min(x,y)), right = Math.Min(1,Math.Max(x,y));
+        if (left > right) { return false; }
+        span = new(Vector2.Lerp(span.A,span.B,left),Vector2.Lerp(span.A,span.B,right));
+        return true;
+    }
+}

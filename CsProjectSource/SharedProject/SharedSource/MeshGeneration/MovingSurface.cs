@@ -151,6 +151,7 @@ internal sealed partial class NavigationWorld
 
     private void RemoveOwnedMeshes(object owner)
     {
+        QueryRevision++;
         if (!ownedMeshes.Remove(owner,out var keys)) { return; }
         foreach (var id in keys)
         {

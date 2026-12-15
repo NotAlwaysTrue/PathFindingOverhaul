@@ -1,4 +1,4 @@
-﻿using Barotrauma;
+using Barotrauma;
 using Barotrauma.Plugins;
 using HarmonyLib;
 using System.Runtime.CompilerServices;
@@ -71,6 +71,7 @@ public sealed partial class PathFindingRework : IBarotraumaPlugin
         AvoidanceWorld.Clear();
         EnvironmentReview.Clear();
         VesselNavigation.Reset();
+        NavMeshQuery.Reset();
         NavigationMetrics.Clear();
 #if DEBUG
         LegacySearch.Calls = 0;

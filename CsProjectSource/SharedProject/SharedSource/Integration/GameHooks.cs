@@ -647,12 +647,14 @@ internal static class SimulationTime
     static void Prefix(out long __state)
     {
         VesselNavigation.BindThread();
+        NavMeshQuery.BeginFrame();
         tickStart = __state = Stopwatch.GetTimestamp();
         navigationTicks = 0;
     }
     [HarmonyPriority(Priority.Last)]
     static void Postfix(long __state)
     {
+        NavMeshQuery.EndFrame();
         double ms = Stopwatch.GetElapsedTime(__state).TotalMilliseconds;
         samples.Add(ms);
         Ticks++;
