@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using HarmonyLib;
@@ -110,6 +111,55 @@ internal static class ReturnThroughDockingPassage
             ? null : character.Submarine;
 }
 
+// IsAirlock also matches "airlockaccess" rooms with no exterior opening.
+// Rank the actual doors on the requested vessel before accepting a friendly
+// vessel's named airlock. FindSafety deliberately compares different vessels.
+[HarmonyPatch(typeof(AIObjectiveReturn), "FindAirlockHull")]
+internal static class ReturnEntrance
+{
+    private static readonly ConditionalWeakTable<AIObjectiveReturn, HashSet<Hull>> failed = new();
+
+    internal static HashSet<Hull>? TrackAttempts(AIObjectiveReturn objective, AIObjectiveGoTo move)
+    {
+        if (!NavigationSettings.Crew || objective.otherFriendlySubAirlockDistanceMultiplier.HasValue ||
+            move.Target is not Hull room || room.Submarine != objective.originalTarget) { return null; }
+        move.Abandoned += () => failed.GetOrCreateValue(objective).Add(room);
+        return failed.TryGetValue(objective, out var tried) && !tried.Contains(room) ? tried : null;
+    }
+
+    static void Postfix(AIObjectiveReturn __instance, ref Hull? __result)
+    {
+        if (!NavigationSettings.Crew || __instance.otherFriendlySubAirlockDistanceMultiplier.HasValue ||
+            __instance.originalTarget is not { Removed: false } home ||
+            __instance.character.AIController is not HumanAIController ai) { return; }
+
+        if (__instance.failedMoveOutsideAttempts == 0) { failed.Remove(__instance); }
+        failed.TryGetValue(__instance, out var tried);
+        var shape = AgentShape.ForCharacter(ai);
+        Hull? best = null;
+        (bool Unmarked, bool Tried, float Distance, ushort Id) rank = default;
+        foreach (var room in Hull.HullList)
+        {
+            if (room.Submarine != home || room.Removed || NavigationWorld.Instance.IsDockingPassage(room)) { continue; }
+            foreach (var gap in room.ConnectedGaps)
+            {
+                if (gap.IsRoomToRoom || gap.ConnectedDoor == null ||
+                    !NavigationWorld.Usable(gap, shape.Right - shape.Left, shape)) { continue; }
+                var distance = Vector2.DistanceSquared(ai.Character.WorldPosition, gap.WorldPosition);
+                var candidate = (!room.IsAirlock, tried?.Contains(room) == true, distance, room.ID);
+                if (best != null && candidate.CompareTo(rank) >= 0) { continue; }
+                best = room;
+                rank = candidate;
+            }
+        }
+        // Keep vanilla's fallback if no usable door was found. Once all
+        // equivalent entrances have failed, start a fresh pass at the closest.
+        if (best == null) { return; }
+        if (rank.Tried) { tried!.Clear(); }
+        __result = best;
+    }
+}
+
 // A shell waypoint moves with a vessel even in open water. Vanilla's
 // return filter would reject that water as part of a different submarine.
 [HarmonyPatch(typeof(AIObjectiveReturn), "Act")]
@@ -124,7 +174,11 @@ internal static class ReturnThroughOpenWater
             filter.GetInvocationList().Length != 1 || Harmony.GetPatchInfo(filter.Method)?.Owners.Any() == true)
         { return; }
 
-        move.ExtraNodeFilter = node => node.Waypoint.CurrentHull == null || filter(node);
+        // Changing the destination alone can still send the diver through the
+        // failed door and across the interior to the other airlock.
+        var tried = ReturnEntrance.TrackAttempts(__instance, move);
+        move.ExtraNodeFilter = node => node.Waypoint.CurrentHull is not { } room ||
+            filter(node) && !(node.Waypoint.ConnectedGap is { IsRoomToRoom: false } && tried?.Contains(room) == true);
     }
 }
 
