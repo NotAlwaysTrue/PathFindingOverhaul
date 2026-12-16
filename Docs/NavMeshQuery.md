@@ -2,6 +2,8 @@
 
 Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
+**Upgrading from 1.1.8.** Version 1.1.9 keeps the public signatures. Routes near overlapping surfaces can report different endpoint tags and owner IDs. Fixed destructible obstacles now use the same filtered outlines as the simulation. See [endpoint projection](#endpoint-projection) and [crew obstacle clearing](#crew-obstacle-clearing).
+
 ## Submit a batch
 
 Enable the mod and let it prepare the navigation mesh for the round or editor test. Open a session when the round starts and wait for one full game update before submitting queries. You can submit from any thread. Always await the result asynchronously. Blocking the simulation thread with `Wait()`, `Result`, or `GetAwaiter().GetResult()` can prevent the frame from completing.
@@ -104,7 +106,7 @@ On success, inspect `result.Path[0]` and `result.Path[^1]` for the two owners. F
 
 `NavMeshQuery` evaluates a snapshot. It can plan a door interaction or a crossing through an existing breach. `NavAction.Breach` describes that crossing. The query never schedules cutting, waits for automation, or returns a partial crew approach to a blocked objective. If an automatic door opens or an obstacle disappears, submit a new query after the change reaches a later snapshot.
 
-The built-in crew AI can wait for a door, recheck the route and use a carried cutter when no route is available. This can damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
+In 1.1.9 the built-in crew AI can wait for a door, recheck the route and use a carried cutter when no route is available. This can damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

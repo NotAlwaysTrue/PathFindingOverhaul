@@ -6,7 +6,7 @@ Add the package to your BaroPlugin project's `CsProjectSource/References.props`.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="1.1.8" PrivateAssets="all" />
+  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="1.1.9" PrivateAssets="all" />
 </ItemGroup>
 ```
 
@@ -20,7 +20,7 @@ Install the matching mod separately, load it above your plugin and declare the d
 
 ## API guides
 
-- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Check path node tags and owner IDs when mesh layers overlap. Crew obstacle clearing runs separately from queries.
+- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Version 1.1.9 keeps the 1.1.8 signatures. Check path node tags and owner IDs when mesh layers overlap. Crew obstacle clearing runs separately from queries.
 - [VesselNavigation](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/VesselNavigation.md) covers game-thread routing and collision prediction.
 - [Navigation markers](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavigationMarkers.md) covers client overlays and custom markers.
 
