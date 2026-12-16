@@ -2,7 +2,7 @@
 
 Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
-**Upgrading from 1.1.8.** Version 1.1.9 keeps the public signatures. Routes near overlapping surfaces can report different endpoint tags and owner IDs. Fixed destructible obstacles now use the same filtered outlines as the simulation. See [endpoint projection](#endpoint-projection) and [crew obstacle clearing](#crew-obstacle-clearing).
+**Upgrading from 1.1.9.** Version 1.1.10 keeps the public signatures. Indoor meshes now exclude walking surfaces buried in solids or blocked by a thin deck. When both ends of a walking segment are dry on a restricted ramp, PFO checks capsule clearance for humanoids whose active collider is at least as tall as it is wide. Other profiles cannot cross the restricted extension. For missing routes, enable the mesh display and run [`navmesh invalid`](NavigationMarkers.md) to inspect rejected surfaces and gap labels.
 
 ## Submit a batch
 
