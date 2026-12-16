@@ -137,7 +137,7 @@ internal static class ReturnEntrance
         failed.TryGetValue(__instance, out var tried);
         var shape = AgentShape.ForCharacter(ai);
         Hull? best = null;
-        (bool Unmarked, bool Tried, float Distance, ushort Id) rank = default;
+        (bool Tried, bool UnmarkedClosed, float Distance, ushort Id) rank = default;
         foreach (var room in Hull.HullList)
         {
             if (room.Submarine != home || room.Removed || NavigationWorld.Instance.IsDockingPassage(room)) { continue; }
@@ -146,14 +146,18 @@ internal static class ReturnEntrance
                 if (gap.IsRoomToRoom || gap.ConnectedDoor == null ||
                     !NavigationWorld.Usable(gap, shape.Right - shape.Left, shape)) { continue; }
                 var distance = Vector2.DistanceSquared(ai.Character.WorldPosition, gap.WorldPosition);
-                var candidate = (!room.IsAirlock, tried?.Contains(room) == true, distance, room.ID);
+                // An open docking hatch can lead straight into a small,
+                // unnamed vestibule. Let it compete by distance with named
+                // airlocks, and try other entrances after a failed approach.
+                var candidate = (tried?.Contains(room) == true,
+                    !room.IsAirlock && !gap.ConnectedDoor.CanBeTraversed, distance, room.ID);
                 if (best != null && candidate.CompareTo(rank) >= 0) { continue; }
                 best = room;
                 rank = candidate;
             }
         }
         // Keep vanilla's fallback if no usable door was found. Once all
-        // equivalent entrances have failed, start a fresh pass at the closest.
+        // entrances have failed, start a fresh pass at the preferred entrance.
         if (best == null) { return; }
         if (rank.Tried) { tried!.Clear(); }
         __result = best;

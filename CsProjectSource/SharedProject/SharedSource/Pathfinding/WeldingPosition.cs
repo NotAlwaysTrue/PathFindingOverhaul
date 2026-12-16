@@ -9,6 +9,22 @@ namespace PathFindingOverhaul;
 // steering and environment reviews, which compare paths to the same goal.
 internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float Penalty)
 {
+    // The ladder nearest a ceiling breach can be out of tool range. Look
+    // for clear footing below the breach, away from the ladder trigger.
+    internal static WeldingPosition? DeckBelow(Gap leak, Hull room, AgentShape shape, QueryPolicy? policy = null)
+    {
+        var world = NavigationWorld.Instance;
+        var region = world.Geometry(RegionKey.Room(room), shape);
+        var access = world.DockingAccess(shape);
+        var (face, point) = region.ProjectFor(shape, leak.WorldPosition, room.Rect.Height, (f,p) =>
+            f.Mode == NavAction.Walk && p.Y < leak.WorldPosition.Y &&
+            Submarine.RectContains(room.WorldRect,p) && region.LadderAt(region.ToLocal(p)) == null &&
+            access.Allows(f) && world.Reachable(f,shape) &&
+            !ExteriorObstacles.SegmentBlocked(region.Key,p,p,shape) &&
+            (policy == null || policy.Endpoint(f,p,false)));
+        return face == null ? null : new(face,point,0);
+    }
+
     // A closed ladder hatch driven shut by a sensor may only detect a
     // character *after* crossing it. Keep the route as a fallback: a limb
     // or another crew member can still trigger the sensor.

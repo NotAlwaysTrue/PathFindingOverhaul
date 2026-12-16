@@ -33,6 +33,20 @@ internal static class ExteriorTaskRoutes
         {
             RouteInvalidation.Discard(ai.PathSteering);
         }
+
+        // Outside steering uses SelectedAiTarget to notice a nearby boat.
+        // A position order has no entity to select, so a swimmer can keep
+        // circling an open hatch without ever requesting an entry route.
+        if (__instance is { UsePathingOutside: true, Target: OrderTarget { Hull.Removed: false } or Hull { Removed: false } } &&
+            __instance.character is { Submarine: null, AnimController.InWater: true, AIController: HumanAIController swimmer } &&
+            swimmer.SteeringManager != swimmer.PathSteering && RequiresExterior(__instance) &&
+            Vector2.DistanceSquared(swimmer.Character.WorldPosition,__instance.Target.WorldPosition) <
+                swimmer.minSteeringBuffer * swimmer.minSteeringBuffer)
+        {
+            swimmer.PathSteering.Reset();
+            swimmer.PathSteering.ResetPath();
+            swimmer.steeringManager = swimmer.PathSteering;
+        }
     }
 
     static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
@@ -64,6 +78,52 @@ internal static class ExteriorTaskRoutes
         // A wall, leak or hatch may be centered outside its room.
         var destination = target.Submarine ?? Hull.FindHull(target.WorldPosition)?.Submarine;
         return destination == null || !DockingRoute.CanTraverse(source, destination, move.character);
+    }
+}
+
+// FixLeak retries a nearby failed approach indefinitely. Before the native
+// callback removes that approach, queue a normal descent to the deck so the
+// next attempt can start off the ladder or swim up once the room floods.
+[HarmonyPatch]
+internal static class LadderRepairRecovery
+{
+    private sealed class Retry { internal double After; }
+    private static readonly ConditionalWeakTable<AIObjectiveFixLeak, Retry> retries = new();
+
+    [HarmonyPrefix, HarmonyPatch(typeof(AIObjectiveGoTo), "OnAbandon")]
+    static void Descend(AIObjectiveGoTo __instance)
+    {
+        if (!NavigationSettings.Crew || __instance.SourceObjective is not AIObjectiveFixLeak repair ||
+            repair.gotoObjective != __instance || repair.Leak is not { Removed: false, Open: > 0 } leak ||
+            __instance.character is not { AnimController.InWater: false,
+                CurrentHull: { } room, AIController: HumanAIController ai } actor ||
+            !leak.linkedTo.Contains(room) || ai.PathSteering?.CurrentPath is not { Unreachable: true } path ||
+            !Navigator.Failures.TryGetValue(path, out _)) { return; }
+
+        if (!actor.IsClimbing && !retries.TryGetValue(repair,out _)) { return; }
+        retries.GetOrCreateValue(repair).After = Timing.TotalTimeUnpaused + 10;
+        if (!actor.IsClimbing || WeldingPosition.DeckBelow(leak,room,AgentShape.ForCharacter(ai)) is not { } deck ||
+            Vector2.DistanceSquared(deck.Point,actor.WorldPosition) <= 50 * 50) { return; }
+
+        double deadline = Timing.TotalTimeUnpaused + 6;
+        repair.AddSubObjective(new AIObjectiveGoTo(new OrderTarget(deck.Point,room),actor,ai.ObjectiveManager)
+        {
+            SpeakIfFails = false,
+            requiredCondition = () => actor.CurrentHull == room && !actor.IsClimbing,
+            AbortCondition = _ => leak.Removed || leak.Open <= 0 || room.Removed ||
+                actor.AnimController.InWater || Timing.TotalTimeUnpaused > deadline
+        }, allowMultipleInstances: true);
+    }
+
+    // Allow another repair to run without putting this leak on the order's
+    // ignore list. If this is the only leak, the retry stays active.
+    [HarmonyPostfix, HarmonyPatch(typeof(AIObjectiveFixLeak), "GetPriority")]
+    static void YieldToOtherLeaks(AIObjectiveFixLeak __instance, ref float __result)
+    {
+        if (NavigationSettings.Crew && retries.TryGetValue(__instance,out var retry) &&
+            Timing.TotalTimeUnpaused < retry.After && !__instance.character.AnimController.InWater &&
+            __instance.operateObjective == null)
+        { __instance.Priority = __result = 0; }
     }
 }
 

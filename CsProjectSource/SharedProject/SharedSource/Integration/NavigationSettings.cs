@@ -84,7 +84,7 @@ internal static class NavigationSettings
     private static readonly Feature avoidance = new("Avoidance", "Local Avoidance and Formation",
         "Let swimming crew and creatures steer around obstacles and each other, spread out when following and swim in formation.");
     private static readonly Feature crew = new("Crew", "Crew AI Improvements",
-        "Improve outdoor tasks and reactor selection, and help crew find and adjust repair positions.");
+        "Improve outdoor tasks, reactor selection and repair positions. Stuck crew call for help and try ragdolling to get free.");
     private static readonly OrderScoreSetting orderScore = new();
     private static readonly Feature creatures = new("Creatures", "Creature Pathfinding",
         "Use NavMesh routes for creatures indoors and when roaming, pursuing targets or fleeing in open water.");

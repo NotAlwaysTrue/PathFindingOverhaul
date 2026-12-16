@@ -625,6 +625,15 @@ internal sealed partial class Region
             AddObstacle(contour,selective,wall);
             if (selective == null) { room.Solid.Add(contour); }
         }
+        void AddFloorEdges(Body body, PolygonShape poly, Vector2[] vertices, Structure? platform = null)
+        {
+            for (int i = 0; i < vertices.Length; i++)
+            {
+                if (!WalkableEdge(body,poly,vertices,i,out var edge)) { continue; }
+                floors.Add(edge);
+                room.Supports.Add((edge,null,platform,float.PositiveInfinity));
+            }
+        }
         foreach (var wall in Structure.WallList)
         {
             if (wall.Submarine != h.Submarine || !wall.HasBody || wall.StairDirection != Direction.None ||
@@ -632,13 +641,22 @@ internal sealed partial class Region
             foreach (var (body,poly) in MeshMath.SolidPolygons(wall))
             {
                 var vertices = MeshMath.WorldVertices(body,poly);
-                for (int i = 0; i < vertices.Length; i++)
-                {
-                    if (!WalkableEdge(body,poly,vertices,i,out var edge)) { continue; }
-                    floors.Add(edge);
-                    room.Supports.Add((edge,null,wall.IsPlatform ? wall : null,float.PositiveInfinity));
-                }
+                AddFloorEdges(body,poly,vertices,wall.IsPlatform ? wall : null);
                 if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero),wall:true); }
+            }
+        }
+        // Impassable horizontal doors (e.g. drainage ducts) keep their
+        // collision body even when open. A row of them can form the deck.
+        // Include each actual top edge before joining neighboring supports.
+        foreach (var gap in h.ConnectedGaps)
+        {
+            if (gap.ConnectedDoor is not { IsHorizontal: true, Impassable: true } door ||
+                door.Item.Submarine != h.Submarine || door.Body?.FarseerBody is not { Enabled: true } body) { continue; }
+            foreach (var fixture in body.FixtureList)
+            {
+                if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0 ||
+                    fixture.Shape is not PolygonShape polygon) { continue; }
+                AddFloorEdges(body,polygon,MeshMath.WorldVertices(body,polygon));
             }
         }
         // A ladder can end over a steep hull bevel, just short of the flat

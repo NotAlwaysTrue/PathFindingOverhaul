@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<infotexts language="English" nowhitespace="false" translatedname="English">
+  <pfo.stuck>I'm stuck in [roomname]! Help me!</pfo.stuck>
+  <pfo.stuck.noroom>I'm stuck! Help me!</pfo.stuck.noroom>
+</infotexts>

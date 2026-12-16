@@ -461,12 +461,18 @@ internal static class Navigator
         var aimOffset = actor.AnimController.AimSourceWorldPos - actor.WorldPosition;
         Vector2 workPosition = b - aimOffset;
         // AIObjectiveFixLeak accepts directly linked subdivisions of the same room.
-        // Prefer the actual leak side and only extend to a verified tool position.
+        // A narrow strip beneath a window can exhaust the search budget
+        // before we try the adjoining deck. Check the larger subdivision
+        // first if the tool can span the strip. Linked rooms still require
+        // a verified welding position, never a generic endpoint projection.
         var sides = leak.linkedTo.OfType<Hull>();
         var linked = sides.SelectMany(h => h.linkedTo.OfType<Hull>());
-        foreach (Hull room in sides.OrderByDescending(h => h == actor.CurrentHull).Union(linked))
+        bool narrow = leak.linkedTo is [Hull side] && side != actor.CurrentHull && side.Rect.Width < reach;
+        var rooms = narrow ? linked.Where(h => h.Rect.Width >= reach).Union(sides).Union(linked)
+            : sides.OrderByDescending(h => h == actor.CurrentHull).Union(linked);
+        foreach (Hull room in rooms)
         {
-            if (policy.Budget.Exhausted) { break; }
+            if (policy.Budget.Exhausted || narrow && repairPath != null) { break; }
             bool adjacent = leak.linkedTo.Contains(room);
             if (!adjacent && repairPath != null) { break; }
             if (room.Submarine != leak.Submarine || room.Removed) { continue; }
@@ -502,6 +508,12 @@ internal static class Navigator
                     var anchor = SearchRoom(b,float.PositiveInfinity);
                     if (TryFinishSwim(anchor,room,b,reach,Vector2.Distance(b,workPosition),policy,visibility))
                     { candidate = anchor; }
+                    else if (!policy.Budget.Exhausted && WeldingPosition.DeckBelow(leak,room,shape,policy) is { } deck)
+                    {
+                        anchor = SearchRoom(deck.Point,float.PositiveInfinity,deck);
+                        if (TryFinishSwim(anchor,room,b,reach,aimOffset.Length(),policy,visibility))
+                        { candidate = anchor; }
+                    }
                 }
             }
             if (candidate.Unreachable) { continue; }
@@ -598,27 +610,31 @@ internal static class Navigator
         if (h != null)
         {
             var here = Project(RegionKey.Room(h));
-            if (here.Face != null || !first || !shape.Crouches || shape.Actor is not
+            if (!first || !shape.Crouches || shape.Actor is not
                 { AIController: HumanAIController, AnimController.InWater: false } actor ||
-                actor.CurrentHull != h || Vector2.DistanceSquared(actor.WorldPosition, p) > 4)
+                actor.CurrentHull != h || Vector2.DistanceSquared(actor.WorldPosition, p) > 4 ||
+                here.Face != null && !here.Face.Region.Blocked(p,p,shape,NavAction.Walk))
             { return here; }
 
-            // A fall can leave the collider straddling an open seam in a
-            // multi-hull room, on a side too narrow to contain a walk face.
+            // A sloped window can wedge the collider in a thin subdivision
+            // even when a walk face exists further along the same slope.
+            // Recover only the actor's actual start through an open seam.
             float width = shape.Right - shape.Left;
             foreach (var gap in h.ConnectedGaps)
             {
                 if (!gap.IsHorizontal || !gap.IsRoomToRoom || gap.ConnectedWall != null || gap.ConnectedDoor != null ||
-                    Math.Abs(gap.WorldPosition.X - p.X) > width / 2 + gap.Rect.Width / 2 ||
+                    Math.Abs(gap.WorldPosition.X - p.X) > 2 * width + gap.Rect.Width / 2 ||
                     Math.Abs(gap.WorldPosition.Y - p.Y) > gap.Rect.Height / 2 + width / 2 ||
                     !NavigationWorld.Usable(gap, policy.GapWidth, shape)) { continue; }
                 foreach (var side in gap.linkedTo)
                 {
-                    if (side is not Hull other || other == h || !h.linkedTo.Contains(other) ||
-                        other.Submarine != h.Submarine || other.Removed) { continue; }
+                    if (side is not Hull other || other == h || other.Submarine != h.Submarine || other.Removed ||
+                        !h.linkedTo.Contains(other) && !h.linkedTo.OfType<Hull>().Any(parent => parent.linkedTo.Contains(other)))
+                    { continue; }
                     // Inset away from the overhang rather than projecting onto its edge.
                     float direction = Math.Sign(other.WorldPosition.X - gap.WorldPosition.X);
-                    var inset = new Vector2(gap.WorldPosition.X + direction * 2 * width, p.Y);
+                    float insetDistance = Math.Abs(gap.WorldPosition.X - p.X) > width ? width / 2 : 2 * width;
+                    var inset = new Vector2(gap.WorldPosition.X + direction * insetDistance, p.Y);
                     var entry = Project(RegionKey.Room(other), inset);
                     if (entry.Face is { Mode: NavAction.Walk } face &&
                         Vector2.DistanceSquared(p, entry.Point) <= 9 * width * width &&
@@ -673,9 +689,30 @@ internal static class Navigator
             }
             range = Math.Min(range, reach);
             var best = region.ProjectFor(shape,inset ?? p,range,Allowed,stairs != null || current != null ? Preference : null);
+            // Overlapping hull plates can put an outer walking band below
+            // the interior deck. Prefer a close landing on the deck over
+            // repeatedly descending a ladder towards the buried band.
+            // In a ballast tank the lower band may already be submerged
+            // while the reachable deck still sits above the waterline.
+            if (!first && workRoom == null && h != null && shape.Actor?.AIController is HumanAIController &&
+                best.Face is { Mode: NavAction.Walk } floor && !floor.Has(NavTag.Stairs) &&
+                Buried(best.Point))
+            {
+                var landing = region.ProjectFor(shape,p,Math.Min(range,50), (face,point) =>
+                    face.Mode == NavAction.Walk && point.Y > best.Point.Y && !QueryPolicy.BelowWater(region,point) &&
+                    !Buried(point) && Allowed(face,point) && world.Reachable(face,shape));
+                if (landing.Face != null) { return landing; }
+            }
             if (departure != null || !requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
             return region.ProjectFor(shape,inset ?? p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
                 stairs != null || current != null ? Preference : null);
+
+            bool Buried(Vector2 point)
+            {
+                var center = region.ToLocal(point);
+                var feet = center - Vector2.UnitY * (region.WalkOffset - Region.WalkBandHalfHeight - 1);
+                return region.HitsObstacle(center,feet,default,null);
+            }
         }
     }
 
