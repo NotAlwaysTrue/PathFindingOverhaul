@@ -23,6 +23,7 @@ internal sealed class QueryPool
         internal readonly long Number = number;
         internal readonly TaskCompletionSource<QuerySnapshot?> Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int References;
+        internal bool Invalidated;
         internal double Milliseconds;
         internal long Bytes;
         internal NavQueryStatus Failure = NavQueryStatus.NotReady;
@@ -91,6 +92,16 @@ internal sealed class QueryPool
         }
     }
 
+    // A port can lock between GameScreen updates. New submissions must not
+    // use the old vessel poses. Existing batches still own their original frame.
+    internal void InvalidatePublishedFrame()
+    {
+        lock (gate)
+        {
+            if (!collecting && latest != null) { latest.Invalidated = true; }
+        }
+    }
+
     internal void Publish(QuerySnapshot? supplied = null)
     {
         Frame frame;
@@ -132,7 +143,7 @@ internal sealed class QueryPool
             if (token.IsCancellationRequested) { return Fail(NavQueryStatus.Cancelled); }
             if (!Enum.IsDefined(options.Mode) || options.MaxExpansions < 0 || options.Timeout < TimeSpan.Zero ||
                 options.Timeout.TotalMilliseconds > int.MaxValue) { return Fail(NavQueryStatus.InvalidInput); }
-            if (frame == null) { return Fail(NavQueryStatus.NotReady); }
+            if (frame == null || frame.Invalidated) { return Fail(NavQueryStatus.NotReady); }
             // Waiting for a different snapshot would change the meaning of this request.
             if (frame.References == 0 && retained >= Settings.MaxRetainedFrames) { return Fail(NavQueryStatus.QueueFull); }
             if (frame.References++ == 0) { retained++; }

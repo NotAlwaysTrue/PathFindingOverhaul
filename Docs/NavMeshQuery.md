@@ -99,6 +99,14 @@ On success, inspect `result.Path[0]` and `result.Path[^1]` for the two owners. F
 
 Use `FindPathAsync` for a walk across uneven surfaces. A closed hatch can sit slightly below the adjoining deck, so a straight `CanTraverseAsync` query at deck height can miss its walking band. Query again after a state change reaches a new snapshot.
 
+## Docking passages
+
+Both vessels need prepared interior meshes and docking entrances. Locking their ports connects those entrances at runtime. If the connection changes between updates, a new query can return `NotReady` until the next snapshot. In this case `SubmitFrame` identifies the last published frame and `SnapshotFrame` is zero. Submit again after the next update with current world positions. Previously submitted requests keep their original frame.
+
+On a docking route, follow the `Door` interactions in order. Two closed hatches can require two operations before the `Dock` node. The second approach point lies in the passage and moves with the receiving vessel. If the departure hatch is open, the character can also operate the receiving hatch from the source room when the controls are accessible there.
+
+A traversable local mesh edge exposes only the first required interaction. A blocked edge has no interaction. Use `FindPathAsync` for the full sequence. If a hatch is inaccessible, a profile that can swim may still find an outside route.
+
 ## Configure a profile
 
 - **Character size.** Supply positive `Width` and `Height`. Optional `GroundedSize` and `SwimSize` override the base dimensions. `GroundCenterHeight` measures the distance from the supporting surface to the center. Zero uses the baked height. Crouching requires `CanWalk`, `CanCrouch`, and `CrouchSize`. You can also set `CrouchCenterHeight`.

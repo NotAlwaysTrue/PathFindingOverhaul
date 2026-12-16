@@ -20,6 +20,7 @@ internal sealed partial class NavigationWorld
         if (frozen) { InvalidateOutsideGaps(); }
         if (!frozen || !port.Docked || port.DockingTarget is not { Docked: true } peer || peer.DockingTarget != port ||
             !dockingAnchors.TryGetValue(port, out var first) || !dockingAnchors.TryGetValue(peer, out var second)) { return; }
+        NavMeshQuery.DockingChanged();
         if (first.Gap.linkedTo.OfType<Hull>().FirstOrDefault(h => !h.ShouldBeSaved && !h.Removed) is not Hull a ||
             second.Gap.linkedTo.OfType<Hull>().FirstOrDefault(h => !h.ShouldBeSaved && !h.Removed) is not Hull b || a == b) { return; }
         var middle = port.Item.linkedTo.Concat(peer.Item.linkedTo).OfType<Gap>()
@@ -33,6 +34,7 @@ internal sealed partial class NavigationWorld
     {
         if (dockingPassages.Remove(hull, out var passage))
         {
+            NavMeshQuery.DockingChanged();
             dockingPassages.Remove(passage.Other);
             InvalidateOutsideGaps();
         }

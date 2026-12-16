@@ -115,6 +115,7 @@ public static class NavMeshQuery
     public static long CurrentRoundId => Volatile.Read(ref round);
     public static long CurrentFrame => Volatile.Read(ref frame);
     public static NavQueryStatistics Statistics => Volatile.Read(ref current)?.Statistics ?? default;
+    internal static void DockingChanged() => Volatile.Read(ref current)?.InvalidatePublishedFrame();
 
     internal static void Release(QueryPool? owner)
     {

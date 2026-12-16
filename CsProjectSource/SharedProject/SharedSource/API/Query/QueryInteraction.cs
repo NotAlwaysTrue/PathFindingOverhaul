@@ -26,14 +26,16 @@ internal sealed partial class QueryKernel
             (inside || t.ThroughWalls || Clear(face,point,target,default));
     }
 
-    private bool Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,out NavInteraction interaction)
+    private bool Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,out NavInteraction interaction,
+        bool inPassage = false)
     {
         interaction = default;
         if (!profile.CanInteract || !gate.Door.Allows(profile.Species)) { return false; }
         var face = world.Face(at.Face);
         var normal = gate.Horizontal ? Vector2.UnitX : Vector2.UnitY;
         float side = Vector2.Dot(normal,world.Poses[face.Part].World(face.Center)-gate.Center);
-        if (Math.Abs(side) < 0.1f || face.Sea) { side = Vector2.Dot(normal,at.Point-gate.Center); }
+        if (inPassage || Math.Abs(side) < 0.1f || face.Sea) { side = Vector2.Dot(normal,at.Point-gate.Center); }
+        if (inPassage && Math.Abs(side) < 0.1f) { return false; }
         normal *= Math.Sign(side);
         var box = Box(at.Mode);
         float inset = Math.Max(0,-Vector2.Dot(normal,normal.X+normal.Y > 0 ? box.Low : box.High));
@@ -62,7 +64,9 @@ internal sealed partial class QueryKernel
                     !CanOperate(t,p,face)) { continue; }
                 float dist = Vector2.Distance(at.Point,p)+Vector2.Distance(p,via);
                 if (dist >= bestDistance) { continue; }
-                if (Vector2.DistanceSquared(Closest(face,p,at.Mode),p) > 0.01f)
+                // Cross already checked the entire docking segment against both
+                // vessels. Its temporary hull has no baked floor in the peer room.
+                if (!inPassage && Vector2.DistanceSquared(Closest(face,p,at.Mode),p) > 0.01f)
                 {
                     if (face.Hull is not ushort room || !Supported(room,at.Point,p,at.Mode) ||
                         !Supported(room,p,via,at.Mode)) { continue; }
@@ -207,7 +211,7 @@ internal sealed partial class QueryKernel
                 bool pass = valid && Cross(new(i,center,mode!.Value),e,center,span.Middle,false,out op,out action);
                 ushort? id = e.Gate;
                 if (id is ushort key && world.Gates.TryGetValue(key,out var gate) && gate.Door.Id != 0) { id = gate.Door.Id; }
-                edges.Add(new(other.Id,span.A,span.B,pass,action,op,id));
+                edges.Add(new(other.Id,span.A,span.B,pass,action,pass ? op : null,id));
             }
             foreach (var edge in f.Links) { Add(edge); }
             if (world.Extra.TryGetValue(i,out var extra)) { foreach (var edge in extra) { Add(edge); } }

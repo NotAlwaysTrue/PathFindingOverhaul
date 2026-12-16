@@ -188,7 +188,7 @@ internal sealed partial class QueryKernel
         var delta = edge.World ? edge.Landing-edge.Span.Middle :
             world.Poses[dest.Part].World(edge.Landing)-world.Poses[face.Part].World(edge.Span.Middle);
         var box = Box(at.Mode);
-        QGate? door = null;
+        QGate? door = null, arrivalDoor = null;
         if (edge.Gate is ushort key)
         {
             if (!world.Gates.TryGetValue(key,out var gate) || !gate.Enabled || !Clip(ref span,gate,box)) { return false; }
@@ -198,11 +198,7 @@ internal sealed partial class QueryKernel
                 var peer = span.Offset(delta);
                 if (!world.Gates.TryGetValue(other,out var remote) || !remote.Enabled || !Clip(ref peer,remote,box)) { return false; }
                 span = peer.Offset(-delta);
-                if (!remote.Open)
-                {
-                    if (door != null) { return false; }
-                    door = remote;
-                }
+                if (!remote.Open) { arrivalDoor = remote; }
             }
         }
         Vector2 via = span.Middle;
@@ -238,6 +234,17 @@ internal sealed partial class QueryKernel
             }
             if (!valid) { return false; }
         }
+        // Prefer the passage side of the receiving hatch. With the departure
+        // hatch open, a short passage or a wired button can require operating
+        // the receiving hatch from the source room before entering the dock.
+        NavInteraction? afterExit = null;
+        if (arrivalDoor is { } arrival)
+        {
+            if (Operate(new(edge.To,via,mode),arrival,land,via,true,out var remoteOp,inPassage:true))
+            { afterExit = remoteOp; }
+            else if (door == null) { door = arrival; }
+            else { return false; }
+        }
         if (door is { } closed)
         {
             if (!Operate(at,closed,via,start,straight,out var op)) { return false; }
@@ -245,6 +252,11 @@ internal sealed partial class QueryKernel
             if (steps.Count == 0) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
         }
         if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
+        if (afterExit is { } peerOp)
+        {
+            operation ??= peerOp;
+            steps.Add(new(new(edge.To,peerOp.Position,mode),NavAction.Door,peerOp));
+        }
         if (mode == NavAction.Climb && (at.Mode != mode || face.Ladder != dest.Ladder))
         {
             if (dest.Ladder is not ushort id || !world.Ladders.TryGetValue(id,out var ladder) ||
