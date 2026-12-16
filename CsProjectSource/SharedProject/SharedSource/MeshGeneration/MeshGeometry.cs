@@ -55,7 +55,15 @@ internal sealed class Face
     internal static NavAction Posture(NavTag tags) => (tags & NavTag.Swim) != 0 ? NavAction.Swim :
         (tags & NavTag.Walk) != 0 ? NavAction.Walk : NavAction.Climb;
     internal Crossing[]? StaticExits;
-    internal bool Allows(in AgentShape shape) => Allows(Tags,shape);
+    internal FloorCondition[]? Floor { get; init; }
+    internal bool Supported(Character? actor)
+    {
+        if (Floor == null) { return true; }
+        foreach (var condition in Floor) { if (condition.Carries(actor)) { return true; } }
+        return false;
+    }
+    internal bool Allows(in AgentShape shape) => Allows(
+        Floor == null || Supported(shape.Actor) ? Tags : Tags & ~NavTag.Walk,shape);
     internal static bool Allows(NavTag tags, in AgentShape shape) => (tags & NavTag.Swim) != 0 ||
         shape.Walk && (tags & NavTag.Walk) != 0 || shape.Climb && (tags & NavTag.Climb) != 0;
     internal FaceIsland Island = null!;
@@ -199,8 +207,9 @@ internal static class MeshMath
     }
 
     // String-pull an oriented triangle corridor. Portals are in a single coordinate frame.
-    internal static IEnumerable<Vector2> Funnel(Vector2 start, List<Portal> edges, Vector2 end)
+    internal static void Funnel(Vector2 start, List<Portal> edges, Vector2 end, List<Vector2> corners)
     {
+        corners.Clear();
         Vector2 apex = start, left = start, right = start;
         int li = 0, ri = 0;
         for (int i = 0; i <= edges.Count; i++)
@@ -209,14 +218,14 @@ internal static class MeshMath
             if (Cross(right - apex, edge.B - apex) >= 0)
             {
                 if (right == apex || Cross(left - apex, edge.B - apex) < 0) { right = edge.B; ri = i; }
-                else { yield return left; apex = left; right = left; i = li; ri = li; continue; }
+                else { corners.Add(left); apex = left; right = left; i = li; ri = li; continue; }
             }
             if (Cross(left - apex, edge.A - apex) <= 0)
             {
                 if (left == apex || Cross(right - apex, edge.A - apex) > 0) { left = edge.A; li = i; }
-                else { yield return right; apex = right; left = right; i = ri; li = ri; }
+                else { corners.Add(right); apex = right; left = right; i = ri; li = ri; }
             }
         }
-        yield return end;
+        corners.Add(end);
     }
 }

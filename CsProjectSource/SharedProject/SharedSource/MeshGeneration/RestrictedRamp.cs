@@ -24,7 +24,7 @@ internal sealed partial class Region
     // continue walking while the ceiling holds the capsule below that target.
     // Only extend under an actual overhang, never under a flat low beam.
     private void AddRestrictedRamp(Portal floor, RoomGeometry room, List<Portal> runs,
-        List<(float Start,float End)> cuts, Paths64 allowed, Dictionary<NavTag,Paths64> layers)
+        List<(float Start,float End)> cuts, Paths64 allowed, Dictionary<NavTag,Paths64> layers, int index)
     {
         if (obstacles == null || floor.B.X < room.Bounds.Left || floor.A.X > room.Bounds.Right ||
             Math.Min(floor.A.Y,floor.B.Y) >= room.Bounds.Y ||
@@ -59,6 +59,7 @@ internal sealed partial class Region
                 var top = run.Offset(Vector2.UnitY * WalkOffset);
                 Path64 band = [MeshMath.Pt(low.A),MeshMath.Pt(low.B),MeshMath.Pt(top.B),MeshMath.Pt(top.A)];
                 allowed.Add(band);
+                if (room.Conditions != null) { TrackFloor(band,room.Condition(index)); }
                 const NavTag tag = NavTag.Walk | NavTag.Floor;
                 if (!layers.TryGetValue(tag,out var mask)) { layers.Add(tag,mask = []); }
                 mask.Add(band);

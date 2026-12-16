@@ -81,7 +81,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     }
     internal RouteStep[] Steps { get; private set; } = [];
     internal WayPoint? ActivePlatformDrop;
-    internal void SetActions(SteeringPath path, IndoorsSteeringManager? owner)
+    internal void SetActions(SteeringPath path, IndoorsSteeringManager? owner, QueryPolicy policy)
     {
         var actor = owner?.character;
         Steps = new RouteStep[path.Nodes.Count];
@@ -89,6 +89,17 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         {
             var n = path.Nodes[i];
             var previous = i > 0 ? path.Nodes[i - 1] : null;
+            if (shape.Walk && !n.IsInWater && n.CurrentHull is Hull hull &&
+                byKey.TryGetValue(RegionKey.Room(hull),out var room) && room.ItemFloors != null)
+            {
+                var end = room.ToLocal(n.WorldPosition);
+                var start = previous == null ? end : room.ToLocal(previous.WorldPosition);
+                foreach (var face in room.ItemFloors)
+                {
+                    if (face.Clip(start,end,out float lo,out float hi) && hi > lo && face.Supported(actor))
+                    { (footing ??= []).Add((i,face)); }
+                }
+            }
             bool crouch = shape.Crouches && !n.IsInWater && !CanStand(previous,n);
             var stairExit = previous?.Stairs is Structure previousStair && n.Stairs != previousStair && n.ConnectedDoor == null &&
                 n.Ladders == null && !n.IsInWater ? previousStair : null;
@@ -99,7 +110,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 _ when platform != null => new(n, NavAction.Drop, platform),
                 { ConnectedDoor: Door d } => new(n, owner?.ShouldBreakDoor(d) == true && !d.IsOpen ? NavAction.BreakDoor : NavAction.Door, d.Item),
                 { ConnectedGap: Gap g } => new(n, g.ConnectedWall != null || g.ShouldBeSaved ? NavAction.Breach : NavAction.Dock, g),
-                { Ladders: Ladder l } when actor == null || actor.CanClimb && l.Item.IsInteractable(actor) => new(n, NavAction.Climb, l.Item),
+                { Ladders: Ladder l } when actor == null || actor.CanClimb && policy.CanUseLadder(l,actor) => new(n, NavAction.Climb, l.Item),
                 _ when stairExit != null && n.WorldPosition.Y <= previous!.WorldPosition.Y => new(n, NavAction.Drop, stairExit),
                 { Stairs: Structure stairs } => new(n, NavAction.Stairs, stairs),
                 _ when shape.Vessel != null => new(n, NavAction.Steer, null),
@@ -154,7 +165,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             var a = Raised(from);
             var b = Raised(to);
             return !destination.Blocked(a,b,standing) &&
-                destination.CoversWalkingSegment(a,b,useLadder: from.Ladders != null && from.Ladders == to.Ladders);
+                destination.CoversWalkingSegment(a,b,useLadder: from.Ladders != null && from.Ladders == to.Ladders,actor:shape.Actor);
         }
         return from.CurrentHull != null && (from.ConnectedGap ?? to.ConnectedGap) is Gap passage &&
             NavigationWorld.Usable(passage,0,standing) &&
@@ -164,14 +175,14 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         {
             var at = Raised(point);
             return !region.Blocked(at,at,standing) && region.Project(at,1,
-                (face,_) => face.Mode == NavAction.Walk || point.Ladders != null && face.Mode == NavAction.Climb).Face != null;
+                (face,_) => face.Mode == NavAction.Walk && face.Supported(shape.Actor) || point.Ladders != null && face.Mode == NavAction.Climb).Face != null;
         }
     }
 
     private bool IsDirectAscent(WayPoint from, WayPoint to) =>
         from.CurrentHull != null && from.CurrentHull == to.CurrentHull &&
         byKey.TryGetValue(RegionKey.Room(from.CurrentHull), out var region) &&
-        Region.IsDirectAscent(new(region, from.WorldPosition, from.ConnectedGap), new(region, to.WorldPosition, to.ConnectedGap));
+        Region.IsDirectAscent(new(region, from.WorldPosition, from.ConnectedGap), new(region, to.WorldPosition, to.ConnectedGap),shape.Actor);
 
     // The funnel can collapse a whole flight of platform steps into a single
     // descending edge. Only treat it as reversible when supported throughout.
@@ -181,7 +192,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             from.ConnectedGap != null || from.Ladders != null || from.Stairs != null || from.IsInWater ||
             !byKey.TryGetValue(RegionKey.Room(from.CurrentHull),out var region) ||
             region.Platforms is not { Count: > 1 }) { return false; }
-        return region.CoversWalkingSegment(from.WorldPosition,to.WorldPosition);
+        return region.CoversWalkingSegment(from.WorldPosition,to.WorldPosition,actor:shape.Actor);
     }
 
     private readonly Dictionary<Gap, (int State, Vector2 Location)> gates = gaps.ToDictionary(g => g, g => (DoorState(g), g.Position));
@@ -208,6 +219,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         g.ConnectedDoor?.Impassable, g.ConnectedDoor?.IsBroken, g.linkedTo.Count, g.ConnectedDoor == null && g.Open <= 0.05f);
     private bool Current(Region r) => !r.Obsolete && r.Key.Hull?.Removed != true && r.Key.Surface?.Active != false &&
         ReferenceEquals(r, NavigationWorld.Instance.Geometry(r.Key, shape));
+    private List<(int Until,Face Face)>? footing;
     private long checkedBreaches = -1;
     internal bool BrokenFooting(SteeringPath path)
     {
@@ -222,6 +234,13 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     {
         using var timing = new SimulationTime.Section();
         if (BrokenFooting(path)) { return false; }
+        if (footing != null)
+        {
+            foreach (var (until,face) in footing)
+            {
+                if (until >= path.CurrentIndex && !face.Supported(shape.Actor)) { return false; }
+            }
+        }
         if (dockingOrigin is { } origin && !NavigationWorld.Instance.IsDockingPassage(origin)) { return false; }
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
         if (BlockedWall is { } wall && !wall.Intact) { return false; }
@@ -473,7 +492,7 @@ internal static partial class Navigator
             if (record.BrokenFooting(path)) { path = NoPath("Broken uphill footing without clearance to drop"); }
             else
             {
-                record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager);
+                record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager, policy);
                 EnvironmentReview.Register(path,policy.Environment);
             }
         }
@@ -788,6 +807,10 @@ internal static partial class Navigator
         internal readonly List<Portal> Parts = [];
         internal readonly Dictionary<Region, (int Start, int Count)> Lines = new();
         internal readonly List<Portal> Samples = [];
+        internal readonly List<Portal> FunnelEdges = [];
+        internal readonly List<Vector2> Corners = [];
+        internal readonly HashSet<Region> RouteRegions = [];
+        internal readonly HashSet<Gap> RouteGaps = [];
         private readonly Queue<Region> rooms = new();
         internal readonly Dictionary<Region,(Region Next, Vector2 Exit, float Tail)> TowardGoal = new();
         internal readonly Dictionary<Region,(Vector2 Exit, float Tail, int Index)> Preferred = new();
@@ -879,6 +902,10 @@ internal static partial class Navigator
             Parts.Clear();
             Lines.Clear();
             Samples.Clear();
+            FunnelEdges.Clear();
+            Corners.Clear();
+            RouteRegions.Clear();
+            RouteGaps.Clear();
             rooms.Clear();
             TowardGoal.Clear();
             Preferred.Clear();
@@ -1158,6 +1185,9 @@ internal static partial class Navigator
         const int roomsPerSegment = 4;
         bool canSegment = policy.AllowSegments && !approachBlockedDoors &&
             buffers.Preferred.Count >= roomsPerSegment + 3;
+        // The room guide estimates the number of door checks. Allocate only
+        // on the first native check and keep the results local to this query.
+        policy.ExpectedDoors = canSegment ? roomsPerSegment : Math.Min(buffers.Preferred.Count,64);
         bool partial = false;
         var open = buffers.Open;
         var alternatives = buffers.Alternatives;
@@ -1217,11 +1247,18 @@ internal static partial class Navigator
             var world = NavigationWorld.Instance;
             if (face.Region.Platforms != null) { world.AddSwimCrossings(face,shape,buffers.Clipped); }
             int overhang = shape.GroundedHalfSize.X - shape.GroundedHalfSize.Y;
-            // Resolve baked interior exits directly into search-local scratch
-            // space. Dynamic links and platform drops still use the full iterator.
+            // Keep the normal ordering of live platform drops ahead of baked
+            // exits without allocating the full dynamic crossing iterator.
             if (world.HasOnlyBakedEntrances(face.Region) && !face.Region.Obsolete &&
-                !face.Region.Drops.ContainsKey(face) && face.StaticExits is { } local)
+                face.StaticExits is { } local)
             {
+                if (face.Region.Platforms != null && face.Region.Drops.TryGetValue(face,out var drops))
+                {
+                    foreach (var drop in drops)
+                    {
+                        if (NavigationWorld.TryPlatformExit(face.Region,shape,drop,out var landing)) { Clip(landing); }
+                    }
+                }
                 foreach (var c in local)
                 {
                     if (!NavigationWorld.ResolveExit(face,c,shape,policy.GapWidth,approachBlockedDoors,out var exit)) { continue; }
@@ -1545,10 +1582,11 @@ internal static partial class Navigator
         Add(result, source.Face.Region, source.Point);
         Vector2 anchor = source.Point;
         Region region = source.Face.Region;
-        var edges = new List<Portal>();
+        var edges = buffers.FunnelEdges;
         void Flush(Vector2 p)
         {
-            foreach (var corner in MeshMath.Funnel(anchor, edges, p)) { AddSegment(result, region, corner, shape); }
+            MeshMath.Funnel(anchor, edges, p, buffers.Corners);
+            foreach (var corner in buffers.Corners) { AddSegment(result, region, corner, shape); }
             anchor = p; edges.Clear();
         }
         foreach (int i in trail)
@@ -1632,9 +1670,15 @@ internal static partial class Navigator
         void Register(SteeringPath path, string strategy)
         {
             if (partial) { strategy = "Segment"; }
-            var record = new RouteRecord(shape,
-                trail.Select(i => visits[i].Face.Region).Append(src.Region).Distinct().ToArray(),
-                path.Nodes.Select(n => n.ConnectedGap).OfType<Gap>().Distinct().ToArray(),
+            // Only the scratch sets are pooled. Each returned path retains
+            // its own region sequence and door snapshot for live validation.
+            foreach (int i in trail) { buffers.RouteRegions.Add(visits[i].Face.Region); }
+            buffers.RouteRegions.Add(src.Region);
+            foreach (var node in path.Nodes)
+            {
+                if (node.ConnectedGap is Gap gap) { buffers.RouteGaps.Add(gap); }
+            }
+            var record = new RouteRecord(shape, buffers.RouteRegions.ToArray(), buffers.RouteGaps.ToArray(),
                 terminalDoor == null ? $"[{strategy}] {reason}" : $"[{strategy}] Approach door {terminalDoor.Item.ID} ({reason})",
                 terminalDoor, platformDrops, swimPassages) { HasContinuation = partial, TravelCost = finalCost };
             Routes.Add(path,record);
@@ -1757,7 +1801,7 @@ internal static partial class Navigator
             float height = start.Y - end.Y;
             float step = ConvertUnits.ToDisplayUnits(anim.ImpactTolerance / 4);
             if (step >= 1 && height > step && height > Math.Abs(start.X-end.X) &&
-                region.CoversWalkingSegment(start,end))
+                region.CoversWalkingSegment(start,end,actor:shape.Actor))
             {
                 int count = (int)Math.Ceiling(height / step);
                 for (int i = 1; i < count; i++) { Add(path,region,Vector2.Lerp(start,end,(float)i / count)); }
@@ -1768,6 +1812,10 @@ internal static partial class Navigator
 
     private static void Link(WayPoint from, WayPoint to)
     {
+        // Route views have a predecessor and a successor. Keep callback-only
+        // views empty, and avoid List's default four slots for linked ones.
+        if (from.linkedTo.Capacity == 0) { from.linkedTo.Capacity = 2; }
+        if (to.linkedTo.Capacity == 0) { to.linkedTo.Capacity = 2; }
         from.linkedTo.Add(to);
         to.linkedTo.Add(from);
     }

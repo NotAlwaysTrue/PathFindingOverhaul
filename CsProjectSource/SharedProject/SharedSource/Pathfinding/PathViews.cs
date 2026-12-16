@@ -50,14 +50,24 @@ internal static class PathViews
         wp.ConnectedGap = gap;
         wp.Ladders = region.LadderAt(world - region.Offset);
         wp.Stairs = region.StairsAt(world - region.Offset);
-        if (Level.Loaded is Level level)
+        if (Level.Loaded is not { } level) { return wp; }
+        if (wp.Submarine != null && level.Ruins != null)
         {
-            wp.Ruin = level.Ruins?.Find(r => r.Submarine == wp.Submarine && wp.Submarine != null);
-            if (hull == null)
+            foreach (var ruin in level.Ruins)
             {
-                wp.Cave = level.Caves?.Find(c => c.Area.Contains(world));
-                if (!level.Generating) { wp.Tunnel = TunnelIndex.Find(wp.Cave?.Tunnels ?? level.Tunnels,world); }
+                if (ruin.Submarine == wp.Submarine) { wp.Ruin = ruin; break; }
             }
+        }
+        if (hull == null)
+        {
+            if (level.Caves != null)
+            {
+                foreach (var cave in level.Caves)
+                {
+                    if (cave.Area.Contains(world)) { wp.Cave = cave; break; }
+                }
+            }
+            if (!level.Generating) { wp.Tunnel = TunnelIndex.Find(wp.Cave?.Tunnels ?? level.Tunnels,world); }
         }
         return wp;
     }
@@ -231,6 +241,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool? nativeNodes, nativeInterior, nativeDoors;
     private PathNode? doorProbe;
     private Dictionary<(Gap Gap, int Side), float?>? doorCosts;
+    internal int ExpectedDoors { get; set; }
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
 
@@ -273,7 +284,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // Integrated controls never consult the button-side predicate.
         var offset = approach.Value - door.Item.WorldPosition;
         var key = (gap, door.HasIntegratedButtons ? 0 : Math.Sign(door.IsHorizontal ? offset.Y : offset.X));
-        doorCosts ??= new();
+        doorCosts ??= new(ExpectedDoors);
         if (!doorCosts.TryGetValue(key, out var penalty))
         {
             // The unpatched single-node check reads only traversability, cave
@@ -294,7 +305,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     // IsInteractable enumerates held components. Nearby edges often sample
     // the same ladder. Never share this result with a nested or later query.
-    private bool CanUseLadder(Ladder ladder, Character actor)
+    internal bool CanUseLadder(Ladder ladder, Character actor)
     {
         if (!PlainInterior || actor != NativeActor ||
             !(nativeInteraction ??= Interactable != null && Harmony.GetPatchInfo(Interactable)?.Owners.Any() != true))
@@ -369,11 +380,11 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         var action = EnvironmentAction(from,to);
         var delta = to.World - from.World;
         if (!action.HasValue && delta.Y > Math.Abs(delta.X))
-        { return CanWalkDirectlyUp && Region.IsDirectAscent(from,to) ? Step(from,to) : float.PositiveInfinity; }
+        { return CanWalkDirectlyUp && Region.IsDirectAscent(from,to,actor) ? Step(from,to) : float.PositiveInfinity; }
         if (!action.HasValue && -delta.Y > Math.Abs(delta.X) && ConvertUnits.ToSimUnits(-delta.Y) > actor.AnimController.ImpactTolerance / 2)
         { return float.PositiveInfinity; }
         var region = from.Region;
-        return region.CoversWalkingSegment(from.World,to.World,useLadder: action == NavAction.Climb)
+        return region.CoversWalkingSegment(from.World,to.World,useLadder: action == NavAction.Climb,actor:actor)
             ? Step(from,to) : float.PositiveInfinity;
     }
 
@@ -393,7 +404,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // DirectAscentPenalty would split a proven, gap-free walking segment
         // into short steps. None can trigger the native climb veto, even rounded.
         return AscentStep + 2 >= WayPoint.LadderWaypointInterval * 0.8f ||
-            !CanWalkDirectlyUp || !Region.IsDirectAscent(a,b);
+            !CanWalkDirectlyUp || !Region.IsDirectAscent(a,b,NativeActor);
     }
 
     private bool Climbs(RoutePoint a, RoutePoint b) =>
@@ -485,7 +496,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         var destinationView = HasCallbacks ? View(destination) : null;
         var sourceView = !vanillaHelm && finder.GetNodePenalty != null ? View(a) : null;
         float? penalty = sourceView != null && !nativeStep ? finder.GetNodePenalty!(sourceView,destinationView!) : singleCost;
-        if (!penalty.HasValue && CanWalkDirectlyUp && Region.IsDirectAscent(a,b))
+        if (!penalty.HasValue && CanWalkDirectlyUp && Region.IsDirectAscent(a,b,NativeActor))
         {
             penalty = DirectAscentPenalty(a,b);
         }

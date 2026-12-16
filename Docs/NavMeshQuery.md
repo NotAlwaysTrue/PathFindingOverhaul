@@ -95,6 +95,10 @@ On success, inspect `result.Path[0]` and `result.Path[^1]` for the two owners. F
 
 **Obstacle clearance.** A clear projection also requires room for the profile. Fixed ice and destructible level objects can block a route without adding a `Terrain` face. For level objects, the snapshot skips sensors and fixtures that do not collide with characters. Circular obstacles use a circumscribed 16-sided polygon, so a narrow gap can fail clearance near a corner. Selective colliders use the item's position and rotation at round setup.
 
+**Walking on items.** Indoor routes can follow exposed top edges of horizontal doors, static item bodies and selective colliders. A fixture must carry the profile's species in the current snapshot. Opening a hatch removes its support when its collision body switches off. A separate platform can still carry the walker. Drainage ducts retain their collision bodies while open.
+
+Use `FindPathAsync` for a walk across uneven surfaces. A closed hatch can sit slightly below the adjoining deck, so a straight `CanTraverseAsync` query at deck height can miss its walking band. Query again after a state change reaches a new snapshot.
+
 ## Configure a profile
 
 - **Character size.** Supply positive `Width` and `Height`. Optional `GroundedSize` and `SwimSize` override the base dimensions. `GroundCenterHeight` measures the distance from the supporting surface to the center. Zero uses the baked height. Crouching requires `CanWalk`, `CanCrouch`, and `CrouchSize`. You can also set `CrouchCenterHeight`.

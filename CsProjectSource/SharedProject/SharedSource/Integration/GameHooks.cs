@@ -221,13 +221,22 @@ internal static class RouteInvalidation
 }
 
 [HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Update))]
-internal static class CrouchRouteSteering
+internal static class GroundPostureSteering
 {
     static void Postfix(HumanAIController __instance)
     {
         if (__instance.SteeringManager is not IndoorsSteeringManager steering ||
             __instance.Character is not { IsClimbing: false, CurrentHull: Hull hull,
                 AnimController: HumanoidAnimController { InWater: false } anim } actor) { return; }
+        // Simple physics skips the normal swimming -> standing transition.
+        // A tilted collider moves both ladder interaction probes away from
+        // the character. Let the native rotation controller right it on land.
+        if (anim is { SimplePhysicsEnabled: true, swimming: true, CanWalk: true, OnGround: true } &&
+            actor is { IsBot: true, IsPlayer: false, IsRagdolled: false, IsIncapacitated: false, SelectedBy: null } &&
+            steering.CurrentPath is { Finished: false, Unreachable: false } active && Navigator.Routes.TryGetValue(active,out _))
+        {
+            anim.swimming = false;
+        }
         // A door node may advance before the back of the collider clears the lintel.
         // Hold the existing crouch across a route refresh until standing fits.
         if (anim.ColliderIndex == 1 && NavigationWorld.Instance.Frozen)
@@ -430,18 +439,24 @@ internal static class DropSteering
             // before accumulating the speed of an uninterrupted free fall.
             var start = previous.WorldPosition;
             var end = step.Target.WorldPosition;
-            float speedLimit = anim.GetCurrentSpeed(false);
+            float speedLimit;
             anim.IgnorePlatforms = false;
             if (start.Y - end.Y > Math.Abs(end.X - start.X))
             {
                 float error = Math.Abs(VerticalWalkSteering.HorizontalError(start,end,actor.WorldPosition));
-                // The collider retains its lateral velocity in free fall.
-                // Brake before releasing so it stays over the next tread.
-                const float fallTime = 0.3f;
-                speedLimit = Math.Min(speedLimit, ConvertUnits.ToSimUnits(error) / fallTime);
+                // This is a supported stack, not a jump to a separate landing.
+                // Allow a longer descent between contacts but reserve half the
+                // platform probe depth per tick and half the impact tolerance.
+                float release = Math.Min(anim.ImpactTolerance * 0.5f,
+                    ConvertUnits.ToSimUnits(PlatformDrop.ProbeDepth) / (2 * (float)Timing.Step));
+                float fallTime = release / Math.Max(0.01f,-GameMain.World.Gravity.Y) + (float)Timing.Step;
+                // Preserve the approach speed while far away, then brake for
+                // lateral drift over the next unsupported interval.
+                speedLimit = Math.Min(anim.GetCurrentSpeed(true), ConvertUnits.ToSimUnits(error) / Math.Max(fallTime,0.1f));
                 anim.IgnorePlatforms = error <= ExitReach(route) &&
-                    anim.Collider.LinearVelocity.Y > -PlatformDrop.ReleaseSpeed(anim);
+                    anim.Collider.LinearVelocity.Y > -release;
             }
+            else { speedLimit = anim.GetCurrentSpeed(false); }
             var movement = anim.TargetMovement;
             movement.X = Math.Clamp(movement.X, -speedLimit, speedLimit);
             anim.TargetMovement = movement;

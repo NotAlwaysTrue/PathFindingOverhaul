@@ -142,38 +142,52 @@ internal sealed partial class NavigationWorld
         if (!shape.Character || !shape.Walk) { yield break; }
         PreparePlatformDrops(room);
         if (!room.Drops.TryGetValue(face, out var drops)) { yield break; }
-        foreach (var (to, start, end, platform) in drops)
+        foreach (var drop in drops)
         {
-            if (platform.Removed || platform.IsDisabled || to.Region.Obsolete || !to.Allows(shape)) { continue; }
-            var at = room.ToWorld(start);
-            var landing = to.Region.ToWorld(end);
-            // Keep physically open drops visible to reachability. The route
-            // search defers risky ones until all ordinary postures fail.
-            bool forced = false;
-            bool platformLanding = to.Has(NavTag.Platform) && !to.Has(NavTag.Floor);
-            if (shape.Actor?.AnimController is HumanoidAnimController anim)
-            {
-                float height = start.Y - end.Y;
-                bool tooHigh = ConvertUnits.ToSimUnits(height) > anim.ImpactTolerance / 2;
-                if (to.Mode == NavAction.Swim && tooHigh) { continue; }
-                // A one-way landing must arrest the fall before the next
-                // drop. Budget the same residual speed as stacked treads.
-                forced = to.Mode != NavAction.Swim && (tooHigh || !PlatformDrop.CanLand(anim, height,
-                    platformLanding ? PlatformDrop.ReleaseSpeed(anim) : 0, platformLanding));
-            }
-            if (QueryPolicy.BelowWater(room, at) || room.Blocked(at, landing, shape, to.Mode)) { continue; }
-            if (room != to.Region)
-            {
-                if (to.Region.Blocked(at, landing, shape, to.Mode)) { continue; }
-                // Hatches require their own interaction. Never bypass a closed
-                // or undersized passage by falling across the Hull boundary.
-                var seam = new Vector2(at.X, room.Key.Hull!.WorldRect.Y - room.Key.Hull.Rect.Height);
-                if (room.Key.Hull.ConnectedGaps.Any(g => g.linkedTo.Contains(to.Region.Key.Hull!) &&
-                    CoversSeam(g,new(seam,seam),shape) && (g.ConnectedDoor != null ||
-                    !Usable(g,0,shape) || !FitsOpening(g,seam,shape)))) { continue; }
-            }
-            yield return new(to, new(at,at), landing, Action:true, Drop:new(platform,platformLanding,forced));
+            if (TryPlatformExit(room,shape,drop,out var exit)) { yield return exit; }
         }
+    }
+
+    // The frozen indoor search already has the list of candidate drops.
+    // Recheck each against live geometry without allocating an iterator.
+    internal static bool TryPlatformExit(Region room, in AgentShape shape,
+        (Face To, Vector2 Start, Vector2 End, Structure Platform) drop, out Crossing exit)
+    {
+        exit = default;
+        var (to, start, end, platform) = drop;
+        if (!shape.Character || !shape.Walk) { return false; }
+        if (platform.Removed || platform.IsDisabled || to.Region.Obsolete || !to.Allows(shape)) { return false; }
+        var at = room.ToWorld(start);
+        var landing = to.Region.ToWorld(end);
+        // Keep physically open drops visible to reachability. The route
+        // search defers risky ones until all ordinary postures fail.
+        bool forced = false;
+        bool platformLanding = to.Has(NavTag.Platform) && !to.Has(NavTag.Floor);
+        if (shape.Actor?.AnimController is HumanoidAnimController anim)
+        {
+            float height = start.Y - end.Y;
+            bool tooHigh = ConvertUnits.ToSimUnits(height) > anim.ImpactTolerance / 2;
+            if (to.Mode == NavAction.Swim && tooHigh) { return false; }
+            // A one-way landing must arrest the fall before the next
+            // drop. Reserve the allowed release speed for that landing.
+            forced = to.Mode != NavAction.Swim && (tooHigh || !PlatformDrop.CanLand(anim, height,
+                platformLanding ? PlatformDrop.ReleaseSpeed(anim) : 0, platformLanding));
+        }
+        if (QueryPolicy.BelowWater(room, at) || room.Blocked(at, landing, shape, to.Mode)) { return false; }
+        if (room != to.Region)
+        {
+            if (to.Region.Blocked(at, landing, shape, to.Mode)) { return false; }
+            // Hatches require their own interaction. Never bypass a closed
+            // or undersized passage by falling across the Hull boundary.
+            var seam = new Vector2(at.X, room.Key.Hull!.WorldRect.Y - room.Key.Hull.Rect.Height);
+            foreach (var gap in room.Key.Hull.ConnectedGaps)
+            {
+                if (gap.linkedTo.Contains(to.Region.Key.Hull!) && CoversSeam(gap,new(seam,seam),shape) &&
+                    (gap.ConnectedDoor != null || !Usable(gap,0,shape) || !FitsOpening(gap,seam,shape))) { return false; }
+            }
+        }
+        exit = new(to, new(at,at), landing, Action:true, Drop:new(platform,platformLanding,forced));
+        return true;
     }
 
     private IEnumerable<Face> IncomingPlatforms(Region room, FaceIsland target, AgentShape shape)

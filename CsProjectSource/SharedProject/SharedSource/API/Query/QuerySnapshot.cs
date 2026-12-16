@@ -28,6 +28,7 @@ internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag
     internal readonly Vector2 A = a, B = b, C = c;
     internal readonly float Elevation = elevation;
     internal Region.Ramp[]? Ramps { get; init; }
+    internal (int First,int Second)[]? Floor { get; init; }
     internal Vector2 Center => (A + B + C) / 3;
     internal QLink[] Links = [];
     internal bool Sea => Hull == null;
@@ -152,7 +153,16 @@ internal readonly record struct QTarget(ushort Id, NavOperation Method, Vector2 
 }
 internal readonly record struct QGate(ushort Id, Vector2 Center, bool Horizontal, float Size,
     bool Enabled, bool Open, QTarget Door, QTarget[] Controls, bool Breach = false);
-internal readonly record struct QSwitch(bool Enabled, string[] Pass);
+internal readonly record struct QSwitch(bool Enabled, string[] Pass)
+{
+    internal bool Blocks(string? species)
+    {
+        if (!Enabled) { return false; }
+        foreach (var allowed in Pass)
+        { if (string.Equals(allowed,species,StringComparison.OrdinalIgnoreCase)) { return false; } }
+        return true;
+    }
+}
 
 internal sealed class QuerySnapshot(QMap map, QPose[] poses)
 {
@@ -163,6 +173,7 @@ internal sealed class QuerySnapshot(QMap map, QPose[] poses)
     internal readonly Dictionary<ushort,QGate> Gates = [];
     internal readonly Dictionary<ushort,QTarget> Ladders = [];
     internal readonly Dictionary<ushort,QSwitch> Switches = [];
+    internal QSwitch[] Floors = [];
     internal readonly Dictionary<ushort,QVessel> Vessels = [];
     internal readonly Dictionary<ushort,float> Water = [];
     internal readonly HashSet<int> Inactive = [];
@@ -171,7 +182,7 @@ internal sealed class QuerySnapshot(QMap map, QPose[] poses)
     internal readonly QIndex WetIndex = new();
     internal readonly Dictionary<int,List<QLink>> Extra = [];
     internal float Bottom = float.NegativeInfinity, Top = float.PositiveInfinity;
-    internal long Bytes => Map.Bytes + InteriorBytes + Poses.Length*16 + Gates.Count*192 + Wet.Count*112 + WetIndex.Bytes +
+    internal long Bytes => Map.Bytes + InteriorBytes + Floors.Length*16 + Poses.Length*16 + Gates.Count*192 + Wet.Count*112 + WetIndex.Bytes +
         Extra.Count*128 + Water.Count*32 + Ladders.Count*96 + Vessels.Count*64;
     internal QFace Face(int i) => i < Map.Faces.Length ? Map.Faces[i] : Wet[i-Map.Faces.Length];
     internal void Link(int i, QLink edge)

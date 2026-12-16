@@ -203,6 +203,8 @@ internal sealed partial class Region
             var layers = new Dictionary<NavTag, Paths64>();
             var free = Indoor(roomGeometry,layers);
             AddLayers(free,NavTag.None,layers);
+            floorMasks = null;
+            fixedBands = null;
         }
         else if (key.Exterior is Submarine sub)
         {
@@ -235,12 +237,12 @@ internal sealed partial class Region
             void Partition(Paths64 area, NavTag tags, int index)
             {
                 if (area.Count == 0) { return; }
-                if (index == masks.Length) { AddTriangles(area,tags); return; }
+                if (index == masks.Length) { SplitFloors(area,tags,AddTriangles); return; }
                 var (tag,mask) = masks[index];
                 if (tags == NavTag.None && index == masks.Length - 1)
                 {
                     // Only rooms derive their free space from the union of the masks.
-                    AddTriangles(area,tag);
+                    SplitFloors(area,tag,AddTriangles);
                     return;
                 }
                 Partition(Clipper.Intersect(area,mask,FillRule.NonZero),tags | tag,index+1);
@@ -252,20 +254,21 @@ internal sealed partial class Region
                 for (int j=i+1;j<seams.Length;j++)
                 {
                     var (a,ea)=seams[i]; var (b,eb)=seams[j];
-                    if (a.Tags != b.Tags && Vector2.Dot(ea.B-ea.A,eb.B-eb.A)<0 &&
+                    if ((a.Tags != b.Tags || a.Floor != b.Floor) && Vector2.Dot(ea.B-ea.A,eb.B-eb.A)<0 &&
                         MeshMath.Overlap(ea,eb,out var overlap))
                     { a.Neighbors.Add((b,overlap)); b.Neighbors.Add((a,new(overlap.B,overlap.A))); }
                 }
         }
-        void AddTriangles(Paths64 area,NavTag tags)
+        void AddTriangles(Paths64 area,NavTag tags, FloorCondition[]? floor = null)
         {
             if (area.Count == 0) { return; }
             Clipper.Triangulate(area,out var triangles);
             foreach (var t in triangles)
             {
                 var face = new Face(this, MeshMath.Vec(t[0])/scale+bakeOffset, MeshMath.Vec(t[1])/scale+bakeOffset,
-                    MeshMath.Vec(t[2])/scale+bakeOffset,tags);
+                    MeshMath.Vec(t[2])/scale+bakeOffset,tags) { Floor = floor };
                 RawFaces.Add(face);
+                if (floor != null) { (ItemFloors ??= []).Add(face); }
                 for (int i = 0; i < 3; i++)
                 {
                     var edge = new Portal(face.Vertices[i], face.Vertices[(i + 1) % 3]);
@@ -371,7 +374,7 @@ internal sealed partial class Region
     private readonly RoomGeometry? roomGeometry;
 
     // Shared by every height in this room. All supports are physical local surfaces.
-    private sealed class RoomGeometry(Rectangle bounds, float? water)
+    private sealed partial class RoomGeometry(Rectangle bounds, float? water)
     {
         internal readonly Rectangle Bounds = bounds;
         internal readonly float? Water = water;
@@ -437,15 +440,15 @@ internal sealed partial class Region
             from.Region == to.Region && from.Region.Key.Hull != null;
     }
 
-    internal static bool IsDirectAscent(RoutePoint from, RoutePoint to) =>
-        IsSteepAscent(from,to) && from.Region.CoversWalkingSegment(from.World, to.World);
+    internal static bool IsDirectAscent(RoutePoint from, RoutePoint to, Character? actor = null) =>
+        IsSteepAscent(from,to) && from.Region.CoversWalkingSegment(from.World, to.World,actor:actor);
 
-    internal bool CoversWalkingSegment(Vector2 from, Vector2 to, bool useLadder = false)
+    internal bool CoversWalkingSegment(Vector2 from, Vector2 to, bool useLadder = false, Character? actor = null)
     {
         var a = ToLocal(from);
         var b = ToLocal(to);
         bool Allows(Face face) => !face.Has(NavTag.Swim) &&
-            (face.Has(NavTag.Walk) || useLadder && face.Has(NavTag.Climb));
+            (face.Has(NavTag.Walk) && face.Supported(actor) || useLadder && face.Has(NavTag.Climb));
         if (a == b) { return Project(from, 1, (face, _) => Allows(face)).Face != null; }
         var intervals = walkIntervals ??= new();
         intervals.Clear();
@@ -481,11 +484,13 @@ internal sealed partial class Region
     private static bool Near(Rectangle a, Rectangle b, float margin)
         => a.Left <= b.Right + margin && a.Right >= b.Left - margin && a.Y >= b.Y - b.Height - margin && a.Y - a.Height <= b.Y + margin;
 
-    private static bool WalkableEdge(Body body, PolygonShape poly, Vector2[] vertices, int i, out Portal edge)
+    private static bool WalkableEdge(Vector2[] vertices, int i, out Portal edge)
     {
         edge = default;
         // Test the physical slope before snapping the endpoints to the mesh grid.
-        if (body.GetWorldVector(poly.Normals[i]).Y < MinWalkNormalY - 1e-6f) { return false; }
+        // The vertices include the pending item rotation even before its first update.
+        var tangent = vertices[i] - vertices[(i+1)%vertices.Length];
+        if (tangent.X < (MinWalkNormalY - 1e-6f) * tangent.Length()) { return false; }
         var a = MeshMath.Vec(MeshMath.Pt(vertices[i]));
         var b = MeshMath.Vec(MeshMath.Pt(vertices[(i + 1) % vertices.Length]));
         if (a.X <= b.X) { return false; }
@@ -528,7 +533,7 @@ internal sealed partial class Region
                 var vertices = MeshMath.WorldVertices(body,poly);
                 for (int i = 0; i < vertices.Length; i++)
                 {
-                    if (WalkableEdge(body,poly,vertices,i,out var edge))
+                    if (WalkableEdge(vertices,i,out var edge))
                     { AddLine(edge,wall.IsPlatform ? NavTag.Platform : NavTag.Floor,wall); }
                 }
             }
@@ -592,7 +597,7 @@ internal sealed partial class Region
         float bottom = r.Y - r.Height;
         var room = new RoomGeometry(r,water);
         var floors = new List<Portal>();
-        var candidates = new List<(Portal Edge, Structure? Platform, ushort Owner)>();
+        var candidates = new List<(Portal Edge, Structure? Platform, ushort Owner, FloorSource? Source)>();
         var treads = new List<(Structure Stair,Portal Surface)>();
         // Capture once, including floors below a Hull seam and the ends of split staircases.
         const float margin = 384;
@@ -616,12 +621,12 @@ internal sealed partial class Region
             AddObstacle(contour,selective,wall);
             if (selective == null) { room.Solid.Add(contour); }
         }
-        void AddFloorEdges(Body body, PolygonShape poly, Vector2[] vertices, ushort owner, Structure? platform = null)
+        void AddFloorEdges(Vector2[] vertices, ushort owner, Structure? platform = null, FloorSource? source = null)
         {
             for (int i = 0; i < vertices.Length; i++)
             {
-                if (!WalkableEdge(body,poly,vertices,i,out var edge)) { continue; }
-                candidates.Add((edge,platform,owner));
+                if (!WalkableEdge(vertices,i,out var edge)) { continue; }
+                candidates.Add((edge,platform,owner,source));
             }
         }
         foreach (var wall in Structure.WallList)
@@ -631,7 +636,7 @@ internal sealed partial class Region
             foreach (var (body,poly) in MeshMath.SolidPolygons(wall))
             {
                 var vertices = MeshMath.WorldVertices(body,poly);
-                AddFloorEdges(body,poly,vertices,wall.ID,wall.IsPlatform ? wall : null);
+                AddFloorEdges(vertices,wall.ID,wall.IsPlatform ? wall : null);
                 if (!wall.IsPlatform)
                 {
                     AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero),wall:true);
@@ -639,50 +644,46 @@ internal sealed partial class Region
                 }
             }
         }
-        // Impassable horizontal doors (e.g. drainage ducts) keep their
-        // collision body even when open. A row of them can form the deck.
-        // Include each actual top edge before joining neighboring supports.
-        foreach (var gap in h.ConnectedGaps)
-        {
-            if (gap.ConnectedDoor is not { IsHorizontal: true, Impassable: true } door ||
-                door.Item.Submarine != h.Submarine || door.Body?.FarseerBody is not { Enabled: true } body) { continue; }
-            foreach (var fixture in body.FixtureList)
-            {
-                if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0 ||
-                    fixture.Shape is not PolygonShape polygon) { continue; }
-                AddFloorEdges(body,polygon,MeshMath.WorldVertices(body,polygon),door.Item.ID);
-            }
-        }
         foreach (var item in Item.ItemList)
         {
-            if (item.Submarine != h.Submarine || item.ParentInventory != null || !Near(r, item.Rect, 128)) { continue; }
+            if (item.Removed || item.Submarine != h.Submarine || item.ParentInventory != null || !Near(r,item.Rect,128)) { continue; }
             if (item.GetComponent<Door>() is Door door)
             {
-                if ((door.linkedGap ?? item.linkedTo.OfType<Gap>().FirstOrDefault()) is { } doorGap && !SupportsDoorway(doorGap))
-                { AddBody(door.Body?.FarseerBody); }
+                // Passage traversal handles operable doors. Their horizontal bodies can
+                // still support a walker without sealing the passage in the baked mesh.
+                var gap = door.linkedGap ?? item.linkedTo.OfType<Gap>().FirstOrDefault();
+                AddBody(item,door.Body?.FarseerBody,solid:gap != null && !SupportsDoorway(gap),floor:door.IsHorizontal);
                 continue;
             }
             var selective = item.GetComponent<SelectiveColliderComponent>();
             if (selective != null)
             {
                 switches.Add((selective, selective.ColliderEnabled));
-                AddBody(selective.collider?.FarseerBody,selective);
+                AddBody(item,selective.collider?.FarseerBody,selective);
             }
             if (item.body?.FarseerBody is { BodyType: BodyType.Static, Enabled: true } body &&
-                body != selective?.collider?.FarseerBody) { AddBody(body); }
+                body != selective?.collider?.FarseerBody) { AddBody(item,body); }
         }
-        void AddBody(Body? body, SelectiveColliderComponent? selective = null)
+        void AddBody(Item item, Body? body, SelectiveColliderComponent? selective = null, bool solid = true, bool floor = true)
         {
-            if (body == null) { return; }
+            if (body == null || !solid && !floor) { return; }
             // At round preparation the component may not have run its first
             // Update yet. Bake the transform it will use in the item's frame.
             Vector2 WorldPoint(Vector2 point) => selective == null ? body.GetWorldPoint(point) :
                 selective.Item.SimPosition + Vector2.Transform(point,Matrix.CreateRotationZ(selective.Item.Rotation));
             foreach (var fixture in body.FixtureList)
             {
-                if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0) { continue; }
+                if ((fixture.CollidesWith & Physics.CollisionCharacter) == 0) { continue; }
                 IEnumerable<Vector2> points;
-                if (fixture.Shape is PolygonShape polygon) { points = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(WorldPoint(v))); }
+                if (fixture.Shape is PolygonShape polygon)
+                {
+                    var vertices = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(WorldPoint(v))).ToArray();
+                    if (floor && FloorSource.Contact(fixture))
+                    {
+                        AddFloorEdges(vertices,item.ID,source:new(item,fixture,selective));
+                    }
+                    points = vertices;
+                }
                 else if (fixture.Shape is CircleShape circle)
                 {
                     var center = ConvertUnits.ToDisplayUnits(WorldPoint(circle.Position));
@@ -690,7 +691,7 @@ internal sealed partial class Region
                     points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
                 }
                 else { continue; }
-                AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective);
+                if (solid && !fixture.IsSensor) { AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective); }
             }
         }
         // Cut on the physical edge, before raising it or building any synthetic
@@ -699,10 +700,10 @@ internal sealed partial class Region
         // Endpoints were snapped to whole display units. Keep the upper of
         // coincident edges within that tolerance, with a separate key per
         // one-way platform. The diagnostic replay still observes each owner.
-        var seen = new Dictionary<(float Left,float Right,Structure? Platform),int>();
-        void Register(Portal run, Structure? platform)
+        var seen = new Dictionary<(float Left,float Right,Structure? Platform,FloorSource? Source),int>();
+        void Register(Portal run, Structure? platform, FloorSource? source)
         {
-            var key = (run.A.X,run.B.X,platform);
+            var key = (run.A.X,run.B.X,platform,source);
             if (seen.TryGetValue(key,out int index))
             {
                 var prior = floors[index];
@@ -717,10 +718,11 @@ internal sealed partial class Region
                 }
             }
             seen[key] = floors.Count;
+            room.Require(floors.Count,source);
             floors.Add(run);
             room.Supports.Add((run,null,platform,float.PositiveInfinity));
         }
-        foreach (var (edge,platform,owner) in candidates)
+        foreach (var (edge,platform,owner,source) in candidates)
         {
             if (edge.A.X > r.Right+MaxHorizontalSeamGap || edge.B.X < r.Left-MaxHorizontalSeamGap ||
                 Math.Min(edge.A.Y,edge.B.Y) > r.Y+MaxHorizontalSeamGap) { continue; }
@@ -733,7 +735,7 @@ internal sealed partial class Region
                 overlap = true;
                 break;
             }
-            if (!overlap) { Register(edge,platform); exposed?.Invoke(edge,owner); continue; }
+            if (!overlap) { Register(edge,platform,source); exposed?.Invoke(edge,owner); continue; }
             var bounds = new Portal(edge.A + Vector2.UnitY,edge.B + Vector2.UnitY);
             var pieces = ExposedEdges([[MeshMath.Pt(bounds.A),MeshMath.Pt(bounds.B)]],blockers);
             float x = edge.A.X;
@@ -745,7 +747,7 @@ internal sealed partial class Region
                 if (a.X >= b.X) { continue; }
                 if (rejected != null && a.X > x) { rejected(Slice(edge,x,a.X),owner); }
                 x = b.X;
-                Register(new(a,b),platform);
+                Register(new(a,b),platform,source);
                 exposed?.Invoke(new(a,b),owner);
             }
             if (rejected != null && x < edge.B.X) { rejected(Slice(edge,x,edge.B.X),owner); }
@@ -759,11 +761,13 @@ internal sealed partial class Region
             var item = ladder.Item;
             float x = item.Position.X;
             float foot = item.Rect.Y - item.Rect.Height;
-            foreach (var floor in floors)
+            for (int i=0; i<floors.Count; i++)
             {
+                var floor = floors[i];
                 if (x >= floor.A.X && x <= floor.B.X) { continue; }
                 var edge = x < floor.A.X ? floor.A : floor.B;
                 if (Math.Abs(edge.X - x) > 32 || Math.Abs(edge.Y - foot) > 32) { continue; }
+                room.Require(room.Supports.Count,room.Source(i));
                 room.Supports.Add((new(new(Math.Min(x,edge.X),edge.Y),new(Math.Max(x,edge.X),edge.Y)),
                     null,null,item.Rect.Y));
             }
@@ -771,10 +775,12 @@ internal sealed partial class Region
         // Adjacent deck sections can have a small lip or a narrow break between
         // their fixtures. Join their standing bands over one step; clipping below
         // still removes the character footprint wherever a solid wall intervenes.
-        foreach (var leftFloor in floors)
+        for (int i=0; i<floors.Count; i++)
         {
-            foreach (var rightFloor in floors)
+            var leftFloor = floors[i];
+            for (int j=0; j<floors.Count; j++)
             {
+                var rightFloor = floors[j];
                 if (rightFloor.B.X <= leftFloor.B.X || rightFloor.A.X <= leftFloor.A.X) { continue; }
                 float gap = rightFloor.A.X - leftFloor.B.X;
                 if (gap is < -32 or > MaxHorizontalSeamGap) { continue; }
@@ -783,14 +789,16 @@ internal sealed partial class Region
                 if (Math.Abs(to.Y-from.Y) > 32 || gap <= 0 && Math.Abs(to.Y-from.Y) < 1) { continue; }
                 from = Vector2.Lerp(from,leftFloor.A,Math.Min(1,16 / (leftFloor.B.X-leftFloor.A.X)));
                 to = Vector2.Lerp(to,rightFloor.B,Math.Min(1,16 / (rightFloor.B.X-rightFloor.A.X)));
+                room.Require(room.Supports.Count,room.Source(i),room.Source(j));
                 room.Supports.Add((new(from,to),null,null,float.PositiveInfinity));
             }
         }
         foreach (var (stair,surface) in treads)
         {
-            void Run(Vector2 a, Vector2 b)
+            void Run(Vector2 a, Vector2 b, FloorSource? source = null)
             {
                 if (a.X > b.X) { (a,b) = (b,a); }
+                room.Require(room.Supports.Count,source);
                 room.Supports.Add((new(a,b),stair,null,float.PositiveInfinity));
             }
             // A thin Hull can divide a tall stairwell halfway up a flight.
@@ -800,8 +808,9 @@ internal sealed partial class Region
             // both surfaces can overlap horizontally. Clip against solids below.
             foreach (var (end,side) in new[]{(surface.A,-1),(surface.B,1)})
             {
-                foreach (var floor in floors)
+                for (int i=0; i<floors.Count; i++)
                 {
+                    var floor = floors[i];
                     float x = Math.Clamp(end.X + side * 32, floor.A.X, floor.B.X);
                     float dx = (x-end.X)*side;
                     if (dx < 0 || dx > 48) { continue; }
@@ -809,7 +818,7 @@ internal sealed partial class Region
                     if (Math.Abs(landing.Y-end.Y) > 32) { continue; }
                     // Start inside the tread so a flush vertical joint gets area on both sides.
                     var inner = Vector2.Lerp(end,side < 0 ? surface.B : surface.A,Math.Min(0.5f,16/(surface.B.X-surface.A.X)));
-                    Run(inner,landing);
+                    Run(inner,landing,room.Source(i));
                 }
             }
         }
@@ -881,11 +890,11 @@ internal sealed partial class Region
             if (line.B.X <= line.A.X) { continue; }
             if (stair == null) { SupportedRuns(line,runs,cuts,WalkOffset); }
             else { runs.Clear(); runs.Add(line); }
-            foreach (var segment in runs) { AddBand(segment,stair,platform,maxY); }
+            foreach (var segment in runs) { AddBand(segment,stair,platform,maxY,i); }
             if (i < room.PhysicalCount && platform == null && (line.A.Y != line.B.Y || room.SlantedCeiling))
-            { AddRestrictedRamp(line,room,runs,cuts,allowed,layers); }
+            { AddRestrictedRamp(line,room,runs,cuts,allowed,layers,i); }
         }
-        void AddBand(Portal segment, Structure? stair, Structure? platform, float maxY)
+        void AddBand(Portal segment, Structure? stair, Structure? platform, float maxY, int index)
         {
             var run = segment.Offset(rise);
             var a = run.A;
@@ -897,6 +906,7 @@ internal sealed partial class Region
             if (Math.Min(a.Y,b.Y) - up.Y >= r.Y || Math.Max(a.Y,b.Y) + up.Y <= bottom) { return; }
             var band = WalkBand(run,stair != null);
             allowed.Add(band);
+            if (room.Conditions != null) { TrackFloor(band,room.Condition(index)); }
             var tag = NavTag.Walk | (stair != null ? NavTag.Stairs :
                 platform != null ? NavTag.Platform : NavTag.Floor);
             if (!layers.TryGetValue(tag,out var mask)) { layers.Add(tag,mask = []); }

@@ -126,8 +126,15 @@ internal sealed partial class QueryKernel
     private NavTag Tags(QFace f,Vector2 point)
     {
         if (f.Hull is not ushort room) { return f.Tags; }
-        return world.Water.TryGetValue(room,out float y) && point.Y <= y
+        var tags = world.Water.TryGetValue(room,out float y) && point.Y <= y
             ? f.Tags | NavTag.Swim : f.Tags & ~NavTag.Swim;
+        if (f.Floor == null) { return tags; }
+        foreach (var (first,second) in f.Floor)
+        {
+            if (world.Floors[first].Blocks(profile.Species) &&
+                (second < 0 || world.Floors[second].Blocks(profile.Species))) { return tags; }
+        }
+        return tags & ~(NavTag.Walk | NavTag.Floor | NavTag.Stairs);
     }
 
     private NavAction? Mode(QFace f,Vector2 point,bool crouch = false)
@@ -291,7 +298,7 @@ internal sealed partial class QueryKernel
                 if (solid.Outside != face.Sea || solid.Max.X < lo.X || solid.Max.Y < lo.Y ||
                     solid.Min.X > hi.X || solid.Min.Y > hi.Y) { continue; }
                 if (solid.Selective is ushort key && world.Switches.TryGetValue(key,out var filter) &&
-                    (!filter.Enabled || Array.Exists(filter.Pass, s => string.Equals(s,profile.Species,StringComparison.OrdinalIgnoreCase))))
+                    !filter.Blocks(profile.Species))
                 { continue; }
                 if (rotated)
                 {

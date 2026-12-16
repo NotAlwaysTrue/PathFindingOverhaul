@@ -66,6 +66,7 @@ internal sealed class QueryCapture
 {
     private readonly List<(Submarine? Sub, MovingSurface? Surface)> transforms = [];
     private readonly Dictionary<ushort,SelectiveColliderComponent> selective = [];
+    private readonly Dictionary<FloorSource,int> floors = [];
     private readonly Dictionary<Item,(int Version,string[]? Species)> restrictions = [];
     private readonly Dictionary<Face,long> stableIds = [];
     private readonly Dictionary<ushort,(int First,int Second)> flooded = [];
@@ -138,6 +139,13 @@ internal sealed class QueryCapture
     {
         transforms.Clear();
         selective.Clear();
+        floors.Clear();
+        int FloorIndex(FloorSource? source)
+        {
+            if (source == null) { return -1; }
+            if (!floors.TryGetValue(source,out int index)) { floors.Add(source,index = floors.Count); }
+            return index;
+        }
         restrictions.Clear();
         List<QPart> parts = [];
         Dictionary<object,int> owners = [];
@@ -187,7 +195,11 @@ internal sealed class QueryCapture
                 if (!stableIds.TryGetValue(face,out long id)) { stableIds.Add(face,id = ++nextId); }
                 indices.Add(face,faces.Count);
                 faces.Add(new(id,part,key.Frame?.ID,key.Hull?.ID,face.Tags,v[0],v[1],v[2],layer,
-                    region.WalkOffset,ladder) { Ramps = ramps });
+                    region.WalkOffset,ladder) {
+                        Ramps = ramps,
+                        Floor = face.Floor == null ? null : Array.ConvertAll(face.Floor,
+                            f => (FloorIndex(f.First),FloorIndex(f.Second)))
+                    });
             }
         }
         foreach (var (face,index) in indices)
@@ -267,6 +279,13 @@ internal sealed class QueryCapture
         }
         foreach (var (id,c) in selective)
         { state.Switches[id] = new(!c.Item.Removed && c.ColliderEnabled,Array.ConvertAll(c.SpeciesAllowedToPass,s => s.Value)); }
+        state.Floors = new QSwitch[floors.Count];
+        foreach (var (source,index) in floors)
+        {
+            var pass = source.Selective is { } c && state.Switches.TryGetValue(c.Item.ID,out var filter)
+                ? filter.Pass : Array.Empty<string>();
+            state.Floors[index] = new(source.Active,pass);
+        }
         foreach (var ladder in Ladder.List)
         {
             var item = ladder.Item;

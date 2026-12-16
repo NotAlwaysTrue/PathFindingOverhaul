@@ -770,6 +770,15 @@ internal sealed partial class NavigationWorld
         if (!doorAccess.TryGetValue(actor,out var access)) { doorAccess[actor] = access = new(); }
         bool cached = access.Doors.TryGetValue(door,out var entry);
         if (cached && entry.Tick == Timing.TotalTime) { return entry.Allowed; }
+        bool allowed = CheckDoor(door, actor);
+        if (cached && allowed != entry.Allowed) { access.Revision++; }
+        access.Doors[door] = (Timing.TotalTime,allowed);
+        return allowed;
+    }
+
+    // Keep the button predicate's closure off the cache-hit path.
+    private static bool CheckDoor(Door door, Character actor)
+    {
         var manager = actor.AIController switch
             {
                 EnemyAIController enemy => enemy.PathSteering,
@@ -796,8 +805,6 @@ internal sealed partial class NavigationWorld
             allowed = hasButton || door.HasIntegratedButtons && (door.ToggleWhenClicked ||
                 door.Item.Connections?.Any(static c => c.Name == "activate_out" && c.Recipients.Count > 0) == true);
         }
-        if (cached && allowed != entry.Allowed) { access.Revision++; }
-        access.Doors[door] = (Timing.TotalTime,allowed);
         return allowed;
     }
 
