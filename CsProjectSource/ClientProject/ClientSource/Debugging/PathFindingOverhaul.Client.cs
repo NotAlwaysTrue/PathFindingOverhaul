@@ -46,6 +46,7 @@ public sealed partial class PathFindingOverhaul
 
     static partial void DisposePlatform()
     {
+        MeshPreview.ShowInvalid = false;
         MeshPreview.DisposeRenderer();
         NavigationMarkers.Clear();
         helms.Clear();
@@ -67,6 +68,13 @@ public sealed partial class PathFindingOverhaul
     private static void SelectDebugRoute(string[] args)
     {
         string? mode = args.FirstOrDefault()?.ToLowerInvariant();
+        if (mode == "invalid")
+        {
+            MeshPreview.ShowInvalid = !MeshPreview.ShowInvalid;
+            MeshPreview.Clear();
+            Console.NewMessage($"Rejected NavMesh supports: {(MeshPreview.ShowInvalid ? "on" : "off")}");
+            return;
+        }
         if (mode == "cost")
         {
             string[] names = ["flood","combat","fire","pressure","total","off"];
@@ -86,7 +94,7 @@ public sealed partial class PathFindingOverhaul
             var targets = Character.CharacterList.Cast<Entity>().Concat(Item.ItemList.Where(i => i.GetComponent<Steering>() != null));
             id = targets.Where(e => Vector2.DistanceSquared(e.WorldPosition, p) < 250 * 250).MinBy(e => Vector2.DistanceSquared(e.WorldPosition, p))?.ID ?? 0;
         }
-        else if (!ushort.TryParse(mode, out id)) { Console.NewMessage("navmesh select | clear | <entity ID>"); return; }
+        else if (!ushort.TryParse(mode, out id)) { Console.NewMessage("navmesh select | clear | invalid | <entity ID>"); return; }
         Select(id);
     }
 

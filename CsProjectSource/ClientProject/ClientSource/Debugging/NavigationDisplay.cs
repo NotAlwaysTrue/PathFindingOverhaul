@@ -48,6 +48,18 @@ internal static partial class NavigationDisplay
         foreach (var label in labels) { Label(batch, label.At, label.Text, label.Color); }
         if (cam.Zoom > 0.65f)
         {
+            if (MeshPreview.ShowInvalid)
+            {
+                foreach (var entry in MeshPreview.Rejections())
+                {
+                    var a = cam.WorldToScreen(entry.Line.A);
+                    var b = cam.WorldToScreen(entry.Line.B);
+                    var middle = (a+b)*0.5f;
+                    if (!batch.GraphicsDevice.Viewport.Bounds.Contains(middle.ToPoint())) { continue; }
+                    GUI.DrawLine(batch,a,b,Color.OrangeRed,width:4);
+                    Label(batch,middle,$"{entry.Reason} #{entry.Id}",Color.OrangeRed);
+                }
+            }
             foreach (var gap in Gap.GapList)
             {
                 if (gap.Removed || NavigationWorld.HiddenPassage(gap)) { continue; }
@@ -55,6 +67,12 @@ internal static partial class NavigationDisplay
                 if (!batch.GraphicsDevice.Viewport.Bounds.Contains(p.ToPoint())) { continue; }
                 if (interactions.Contains(gap.ID) ||
                     gap.ConnectedDoor is { } door && interactions.Contains(door.Item.ID)) { continue; }
+                if (gap.ConnectedDoor is { Impassable: true } barrier)
+                {
+                    if (MeshPreview.ShowInvalid)
+                    { Label(batch,p,$"Impassable #{gap.ID} (#{barrier.Item.ID})",Color.Orange); }
+                    continue;
+                }
                 var crew = MeshPreview.Profile;
                 if (MeshPreview.TryGetLink(gap, out bool low))
                 {
@@ -68,7 +86,8 @@ internal static partial class NavigationDisplay
                 float width = crew.Right - crew.Left;
                 bool fits = gap.CanFitThrough(Math.Max(width, crew.RequiredOpening(gap))) ||
                     crew.Crouching() is AgentShape lowShape && gap.CanFitThrough(Math.Max(width, lowShape.RequiredOpening(gap)));
-                Label(batch, p, fits ? "No link" : "Narrow", Color.OrangeRed);
+                string reason = !fits ? "Narrow" : MeshPreview.GapReason(gap,crew);
+                Label(batch,p,MeshPreview.ShowInvalid ? $"{reason} #{gap.ID}" : reason,Color.OrangeRed);
             }
         }
         batch.End();

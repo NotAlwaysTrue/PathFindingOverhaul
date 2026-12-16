@@ -26,6 +26,23 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
     internal float TravelCost { get; init; } = float.PositiveInfinity;
     internal int RegionCount => byKey.Count;
+
+    // A short final subdivision can fit completely inside GoTo's arrival
+    // radius. Require crossing its open seam for a point on a compressed ramp.
+    internal bool PendingRampEntry(Character actor, SteeringPath path)
+    {
+        if (HasContinuation || IsApproach || path.Nodes.Count == 0 ||
+            path.Nodes[^1] is not { CurrentHull: Hull room } end ||
+            actor.CurrentHull == room || actor.CurrentHull == null ||
+            !byKey.TryGetValue(RegionKey.Room(room),out var region) || !region.Restricted ||
+            !region.NearRamp(region.ToLocal(end.WorldPosition))) { return false; }
+        foreach (var gap in room.ConnectedGaps)
+        {
+            if (gap.IsHorizontal && gap.ConnectedDoor == null && gap.ConnectedWall == null &&
+                gap.linkedTo.Contains(actor.CurrentHull)) { return true; }
+        }
+        return false;
+    }
     private int progressIndex = -1;
     private float progressDistance;
     private double lastProgress;

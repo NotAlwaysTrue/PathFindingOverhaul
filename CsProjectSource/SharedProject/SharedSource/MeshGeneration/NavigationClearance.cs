@@ -54,7 +54,18 @@ internal sealed partial class Region
         if (Key.IsOcean) { return NavigationWorld.Instance.OceanClearanceBlocked(a,b,shape,spans); }
         a = ToLocal(a);
         b = ToLocal(b);
-        bool hit = HitsObstacle(a,b,shape,spans);
+        bool capsule = grounded && Restricted && CanCompress(shape);
+        bool hit = HitsObstacle(a,b,shape,spans,capsule);
+        if (grounded && restricted != null && !capsule && shape.Right > 0)
+        {
+            foreach (var ramp in restricted)
+            {
+                if (!ExteriorObstacles.SweepBounds(ramp.Extension,a,b,default,out var cut,0.01f)) { continue; }
+                if (spans == null) { return true; }
+                spans.Add(cut);
+                hit = true;
+            }
+        }
         if (!grounded || obstacles == null || hit && spans == null) { return hit; }
         // A path near the lower edge of a walking band must still clear the beam
         // at the collider's resting height. These intervals already include its width.
@@ -77,7 +88,7 @@ internal sealed partial class Region
 
     private Obstacle[] Headroom(AgentShape shape)
     {
-        var size = new Point(shape.Right,shape.Top);
+        var size = new Point(Restricted && CanCompress(shape) ? -shape.Right : shape.Right,shape.Top);
         if (size != lastSize)
         {
             if (lastSize != default) { (headroom ??= new())[lastSize] = lastHeadroom; }
@@ -99,7 +110,7 @@ internal sealed partial class Region
     {
         // A swim face always uses the full swimming footprint, even when
         // the live waterline has moved since the mesh was baked.
-        if (Key.Hull == null || face.Mode != NavAction.Swim &&
+        if (Restricted || Key.Hull == null || face.Mode != NavAction.Swim &&
             (face.Mode != NavAction.Walk || Key.Hull.WaterVolume > 0)) { return default; }
         var v = face.Vertices;
         Vector2 lo = Vector2.Min(v[0],Vector2.Min(v[1],v[2])), hi = Vector2.Max(v[0],Vector2.Max(v[1],v[2]));
@@ -149,6 +160,7 @@ internal sealed partial class Region
                 var left = Vector2.Lerp(a,b,span.Start);
                 var right = Vector2.Lerp(a,b,span.End);
                 if (right.X <= left.X) { continue; }
+                if (Restricted && stair == null && CanCompress(shape) && CompressedSpan(left,right)) { continue; }
                 if (stair != null)
                 {
                     // The lower edge of a ramp can coincide with a usable deck.
@@ -196,7 +208,7 @@ internal sealed partial class Region
         (gate.Item.Removed || !gate.ColliderEnabled || gate.SpeciesAllowedToPass.Contains(shape.Species) ||
         shape.Carried && gate.AllowPassingIfSelectedByAnotherCharacter);
 
-    internal bool HitsObstacle(Vector2 a, Vector2 b, AgentShape shape, List<(float Start,float End)>? spans)
+    internal bool HitsObstacle(Vector2 a, Vector2 b, AgentShape shape, List<(float Start,float End)>? spans, bool capsule = false)
     {
         if (obstacles == null) { return false; }
         var min = Vector2.Min(a,b) + shape.Low;
@@ -207,7 +219,9 @@ internal sealed partial class Region
             if (obstacle.Max.X <= min.X || obstacle.Min.X >= max.X ||
                 obstacle.Max.Y <= min.Y || obstacle.Min.Y >= max.Y) { continue; }
             if (Passable(obstacle.Selective,shape)) { continue; }
-            if (!ExteriorObstacles.SweptBoxIntersects(obstacle.Points,a,b,shape,out var interval,0.01f)) { continue; }
+            if (capsule
+                ? !ExteriorObstacles.SweepCapsule(obstacle.Points,a,b,new(shape.Left,shape.Bottom,shape.Right,shape.Top),out var interval)
+                : !ExteriorObstacles.SweptBoxIntersects(obstacle.Points,a,b,shape,out interval,0.01f)) { continue; }
             if (spans == null) { return true; }
             spans.Add(interval);
             hit = true;

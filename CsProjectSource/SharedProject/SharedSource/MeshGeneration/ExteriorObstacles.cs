@@ -391,6 +391,47 @@ internal sealed class ExteriorObstacles
         interval = (enter,leave);
         return true;
     }
+
+    private static readonly Vector2[] capsuleAxes = Enumerable.Range(1,15)
+        .Select(i => new Vector2(MathF.Cos(i*MathF.PI/16),MathF.Sin(i*MathF.PI/16))).ToArray();
+
+    internal static bool SweepCapsule(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,NavBounds shape,
+        out (float Start,float End) interval)
+    {
+        // The box gives a conservative broad phase and the two axial cuts.
+        if (!SweepBounds(polygon,a,b,shape,out interval,0.01f)) { return false; }
+        var (enter,leave) = interval;
+        bool Clip(Vector2 axis, ReadOnlySpan<Vector2> vertices)
+        {
+            float min = float.PositiveInfinity, max = float.NegativeInfinity;
+            foreach (var v in vertices)
+            {
+                float d = Vector2.Dot(axis,v);
+                min = Math.Min(min,d);
+                max = Math.Max(max,d);
+            }
+            // Support function of a vertical segment swept by a disc.
+            float pad = (shape.Right-0.01f)*axis.Length() + (shape.Top-shape.Right)*Math.Abs(axis.Y);
+            float origin = Vector2.Dot(a,axis), speed = Vector2.Dot(b-a,axis);
+            min -= pad;
+            max += pad;
+            if (Math.Abs(speed) < 0.00001f) { return origin >= min && origin <= max; }
+            float t1 = (min-origin)/speed, t2 = (max-origin)/speed;
+            enter = Math.Max(enter,Math.Min(t1,t2));
+            leave = Math.Min(leave,Math.Max(t1,t2));
+            return enter <= leave;
+        }
+        for (int i = 0; i < polygon.Length; i++)
+        {
+            var edge = polygon[(i+1)%polygon.Length]-polygon[i];
+            if (edge.X != 0 && edge.Y != 0 && !Clip(new(-edge.Y,edge.X),polygon)) { return false; }
+        }
+        // Extra separating axes conservatively bound rounded corner contacts.
+        foreach (var axis in capsuleAxes) { if (!Clip(axis,polygon)) { return false; } }
+        interval = (enter,leave);
+        return true;
+    }
+
     internal static void Dirty(Submarine? sub)
     {
         if (sub != null) { cache.Remove(sub); }

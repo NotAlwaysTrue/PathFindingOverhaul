@@ -377,6 +377,8 @@ internal sealed partial class Region
         internal readonly float? Water = water;
         internal readonly Paths64 Solid = [], Ladders = [];
         internal readonly List<(Portal Line, Structure? Stair, Structure? Platform, float MaxY)> Supports = [];
+        internal int PhysicalCount;
+        internal bool SlantedCeiling;
     }
 
     // Platform spans track the walking band. Recover the actual surface at the
@@ -497,6 +499,21 @@ internal sealed partial class Region
         return [MeshMath.Pt(run.A-up),MeshMath.Pt(run.B-up),MeshMath.Pt(run.B+up),MeshMath.Pt(run.A+up)];
     }
 
+    private static Paths64 ExposedEdges(Paths64 paths, (Path64 Path, Rect64 Bounds)[] obstacles)
+    {
+        var clip = new Clipper64();
+        clip.AddOpenSubject(paths);
+        var bounds = Clipper.GetBounds(paths);
+        foreach (var (path,box) in obstacles)
+        {
+            if (box.left <= bounds.right && box.right >= bounds.left &&
+                box.top <= bounds.bottom && box.bottom >= bounds.top) { clip.AddClip(path); }
+        }
+        var exposed = new Paths64();
+        clip.Execute(ClipType.Difference,FillRule.NonZero,new Paths64(),exposed);
+        return exposed;
+    }
+
     private Dictionary<NavTag,Paths64> ExteriorLayers(Submarine sub, Paths64 solids, Paths64 free)
     {
         var layers = new Dictionary<NavTag,Paths64>();
@@ -534,16 +551,7 @@ internal sealed partial class Region
         var obstacles = solids.Select(path => (Path: path, Bounds: Clipper.GetBounds(path))).ToArray();
         foreach (var ((support,owner),paths) in lines)
         {
-            var clip = new Clipper64();
-            clip.AddOpenSubject(paths);
-            var bounds = Clipper.GetBounds(paths);
-            foreach (var (path,box) in obstacles)
-            {
-                if (box.left <= bounds.right && box.right >= bounds.left &&
-                    box.top <= bounds.bottom && box.bottom >= bounds.top) { clip.AddClip(path); }
-            }
-            var exposed = new Paths64();
-            clip.Execute(ClipType.Difference,FillRule.NonZero,new Paths64(),exposed);
+            var exposed = ExposedEdges(paths,obstacles);
             foreach (var line in exposed)
             {
                 for (int i = 1; i < line.Count; i++)
@@ -578,12 +586,13 @@ internal sealed partial class Region
         return layers;
     }
 
-    private RoomGeometry CaptureRoom(Hull h, float? water)
+    private RoomGeometry CaptureRoom(Hull h, float? water, Action<Portal, ushort>? rejected = null, Action<Portal, ushort>? exposed = null)
     {
         var r = h.Rect;
         float bottom = r.Y - r.Height;
         var room = new RoomGeometry(r,water);
         var floors = new List<Portal>();
+        var candidates = new List<(Portal Edge, Structure? Platform, ushort Owner)>();
         var treads = new List<(Structure Stair,Portal Surface)>();
         // Capture once, including floors below a Hull seam and the ends of split staircases.
         const float margin = 384;
@@ -607,13 +616,12 @@ internal sealed partial class Region
             AddObstacle(contour,selective,wall);
             if (selective == null) { room.Solid.Add(contour); }
         }
-        void AddFloorEdges(Body body, PolygonShape poly, Vector2[] vertices, Structure? platform = null)
+        void AddFloorEdges(Body body, PolygonShape poly, Vector2[] vertices, ushort owner, Structure? platform = null)
         {
             for (int i = 0; i < vertices.Length; i++)
             {
                 if (!WalkableEdge(body,poly,vertices,i,out var edge)) { continue; }
-                floors.Add(edge);
-                room.Supports.Add((edge,null,platform,float.PositiveInfinity));
+                candidates.Add((edge,platform,owner));
             }
         }
         foreach (var wall in Structure.WallList)
@@ -623,8 +631,12 @@ internal sealed partial class Region
             foreach (var (body,poly) in MeshMath.SolidPolygons(wall))
             {
                 var vertices = MeshMath.WorldVertices(body,poly);
-                AddFloorEdges(body,poly,vertices,wall.IsPlatform ? wall : null);
-                if (!wall.IsPlatform) { AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero),wall:true); }
+                AddFloorEdges(body,poly,vertices,wall.ID,wall.IsPlatform ? wall : null);
+                if (!wall.IsPlatform)
+                {
+                    AddSolid(MeshMath.Expand(vertices,Vector2.Zero,Vector2.Zero),wall:true);
+                    room.SlantedCeiling |= HasIncline(vertices);
+                }
             }
         }
         // Impassable horizontal doors (e.g. drainage ducts) keep their
@@ -638,9 +650,107 @@ internal sealed partial class Region
             {
                 if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0 ||
                     fixture.Shape is not PolygonShape polygon) { continue; }
-                AddFloorEdges(body,polygon,MeshMath.WorldVertices(body,polygon));
+                AddFloorEdges(body,polygon,MeshMath.WorldVertices(body,polygon),door.Item.ID);
             }
         }
+        foreach (var item in Item.ItemList)
+        {
+            if (item.Submarine != h.Submarine || item.ParentInventory != null || !Near(r, item.Rect, 128)) { continue; }
+            if (item.GetComponent<Door>() is Door door)
+            {
+                if ((door.linkedGap ?? item.linkedTo.OfType<Gap>().FirstOrDefault()) is { } doorGap && !SupportsDoorway(doorGap))
+                { AddBody(door.Body?.FarseerBody); }
+                continue;
+            }
+            var selective = item.GetComponent<SelectiveColliderComponent>();
+            if (selective != null)
+            {
+                switches.Add((selective, selective.ColliderEnabled));
+                AddBody(selective.collider?.FarseerBody,selective);
+            }
+            if (item.body?.FarseerBody is { BodyType: BodyType.Static, Enabled: true } body &&
+                body != selective?.collider?.FarseerBody) { AddBody(body); }
+        }
+        void AddBody(Body? body, SelectiveColliderComponent? selective = null)
+        {
+            if (body == null) { return; }
+            // At round preparation the component may not have run its first
+            // Update yet. Bake the transform it will use in the item's frame.
+            Vector2 WorldPoint(Vector2 point) => selective == null ? body.GetWorldPoint(point) :
+                selective.Item.SimPosition + Vector2.Transform(point,Matrix.CreateRotationZ(selective.Item.Rotation));
+            foreach (var fixture in body.FixtureList)
+            {
+                if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0) { continue; }
+                IEnumerable<Vector2> points;
+                if (fixture.Shape is PolygonShape polygon) { points = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(WorldPoint(v))); }
+                else if (fixture.Shape is CircleShape circle)
+                {
+                    var center = ConvertUnits.ToDisplayUnits(WorldPoint(circle.Position));
+                    float radius = ConvertUnits.ToDisplayUnits(circle.Radius) / MathF.Cos(MathF.PI / 16);
+                    points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
+                }
+                else { continue; }
+                AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective);
+            }
+        }
+        // Cut on the physical edge, before raising it or building any synthetic
+        // connections. Selective colliders are deliberately absent from Solid.
+        var blockers = room.Solid.Select(path => (path,Clipper.GetBounds(path))).ToArray();
+        // Endpoints were snapped to whole display units. Keep the upper of
+        // coincident edges within that tolerance, with a separate key per
+        // one-way platform. The diagnostic replay still observes each owner.
+        var seen = new Dictionary<(float Left,float Right,Structure? Platform),int>();
+        void Register(Portal run, Structure? platform)
+        {
+            var key = (run.A.X,run.B.X,platform);
+            if (seen.TryGetValue(key,out int index))
+            {
+                var prior = floors[index];
+                if (Math.Abs(prior.A.Y-run.A.Y) <= 1 && Math.Abs(prior.B.Y-run.B.Y) <= 1)
+                {
+                    if (run.Middle.Y > prior.Middle.Y)
+                    {
+                        floors[index] = run;
+                        room.Supports[index] = (run,null,platform,float.PositiveInfinity);
+                    }
+                    return;
+                }
+            }
+            seen[key] = floors.Count;
+            floors.Add(run);
+            room.Supports.Add((run,null,platform,float.PositiveInfinity));
+        }
+        foreach (var (edge,platform,owner) in candidates)
+        {
+            if (edge.A.X > r.Right+MaxHorizontalSeamGap || edge.B.X < r.Left-MaxHorizontalSeamGap ||
+                Math.Min(edge.A.Y,edge.B.Y) > r.Y+MaxHorizontalSeamGap) { continue; }
+            // Most deck sections have no overlapping solid above them.
+            bool overlap = false;
+            foreach (var (_,box) in blockers)
+            {
+                if (box.left >= edge.B.X || box.right <= edge.A.X ||
+                    box.bottom <= Math.Min(edge.A.Y,edge.B.Y)+1 || box.top > Math.Max(edge.A.Y,edge.B.Y)+1) { continue; }
+                overlap = true;
+                break;
+            }
+            if (!overlap) { Register(edge,platform); exposed?.Invoke(edge,owner); continue; }
+            var bounds = new Portal(edge.A + Vector2.UnitY,edge.B + Vector2.UnitY);
+            var pieces = ExposedEdges([[MeshMath.Pt(bounds.A),MeshMath.Pt(bounds.B)]],blockers);
+            float x = edge.A.X;
+            foreach (var path in pieces.OrderBy(p => Math.Min(p[0].X,p[^1].X)))
+            {
+                var a = MeshMath.Vec(path[0]) - Vector2.UnitY;
+                var b = MeshMath.Vec(path[^1]) - Vector2.UnitY;
+                if (a.X > b.X) { (a,b) = (b,a); }
+                if (a.X >= b.X) { continue; }
+                if (rejected != null && a.X > x) { rejected(Slice(edge,x,a.X),owner); }
+                x = b.X;
+                Register(new(a,b),platform);
+                exposed?.Invoke(new(a,b),owner);
+            }
+            if (rejected != null && x < edge.B.X) { rejected(Slice(edge,x,edge.B.X),owner); }
+        }
+        room.PhysicalCount = room.Supports.Count;
         // A ladder can end over a steep hull bevel, just short of the flat
         // deck. Allow a short step at the foot only.
         // The normal solid clipping and swept clearance still apply.
@@ -703,46 +813,6 @@ internal sealed partial class Region
                 }
             }
         }
-        foreach (var item in Item.ItemList)
-        {
-            if (item.Submarine != h.Submarine || item.ParentInventory != null || !Near(r, item.Rect, 128)) { continue; }
-            if (item.GetComponent<Door>() is Door door)
-            {
-                if ((door.linkedGap ?? item.linkedTo.OfType<Gap>().FirstOrDefault()) is { } doorGap && !SupportsDoorway(doorGap))
-                { AddBody(door.Body?.FarseerBody); }
-                continue;
-            }
-            var selective = item.GetComponent<SelectiveColliderComponent>();
-            if (selective != null)
-            {
-                switches.Add((selective, selective.ColliderEnabled));
-                AddBody(selective.collider?.FarseerBody,selective);
-            }
-            if (item.body?.FarseerBody is { BodyType: BodyType.Static, Enabled: true } body &&
-                body != selective?.collider?.FarseerBody) { AddBody(body); }
-        }
-        void AddBody(Body? body, SelectiveColliderComponent? selective = null)
-        {
-            if (body == null) { return; }
-            // At round preparation the component may not have run its first
-            // Update yet. Bake the transform it will use in the item's frame.
-            Vector2 WorldPoint(Vector2 point) => selective == null ? body.GetWorldPoint(point) :
-                selective.Item.SimPosition + Vector2.Transform(point,Matrix.CreateRotationZ(selective.Item.Rotation));
-            foreach (var fixture in body.FixtureList)
-            {
-                if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0) { continue; }
-                IEnumerable<Vector2> points;
-                if (fixture.Shape is PolygonShape polygon) { points = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(WorldPoint(v))); }
-                else if (fixture.Shape is CircleShape circle)
-                {
-                    var center = ConvertUnits.ToDisplayUnits(WorldPoint(circle.Position));
-                    float radius = ConvertUnits.ToDisplayUnits(circle.Radius) / MathF.Cos(MathF.PI / 16);
-                    points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
-                }
-                else { continue; }
-                AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective);
-            }
-        }
         // A door sill and the thin docking hull can have their supporting fixture in the other submarine.
         foreach (Gap gap in h.ConnectedGaps)
         {
@@ -762,6 +832,40 @@ internal sealed partial class Region
             ? NavigationWorld.DockingOpening(gap,0,default) : NavigationWorld.Usable(gap,0);
     }
 
+    private static Portal Slice(Portal line, float x1, float x2)
+    {
+        Vector2 At(float x) => Vector2.Lerp(line.A,line.B,(x-line.A.X)/(line.B.X-line.A.X));
+        return new(At(x1),At(x2));
+    }
+
+    // Test the entire vertical segment from soles to center, not just its
+    // endpoints. A thin deck may completely separate two otherwise free points.
+    private void SupportedRuns(Portal line, List<Portal> result, List<(float Start,float End)> cuts, float height)
+    {
+        result.Clear();
+        cuts.Clear();
+        var a = line.A + bakeOffset;
+        var b = line.B + bakeOffset;
+        float low = Math.Min(a.Y,b.Y), high = Math.Max(a.Y,b.Y) + height;
+        if (obstacles != null)
+        foreach (var solid in obstacles)
+        {
+            if (solid.Selective != null || solid.Max.X <= a.X || solid.Min.X >= b.X ||
+                solid.Max.Y <= low + 1 || solid.Min.Y >= high) { continue; }
+            if (ExteriorObstacles.SweepBounds(solid.Points,a,b,new(0,1,0,height),out var span,0.01f))
+            { cuts.Add(span); }
+        }
+        if (cuts.Count == 0) { result.Add(line); return; }
+        cuts.Sort();
+        float start = 0;
+        foreach (var (lo,hi) in cuts)
+        {
+            if (lo > start) { result.Add(new(Vector2.Lerp(line.A,line.B,start),Vector2.Lerp(line.A,line.B,lo))); }
+            start = Math.Max(start,hi);
+        }
+        if (start < 1) { result.Add(new(Vector2.Lerp(line.A,line.B,start),line.B)); }
+    }
+
     private Paths64 Indoor(RoomGeometry room, Dictionary<NavTag, Paths64> layers)
     {
         var r = room.Bounds;
@@ -769,16 +873,28 @@ internal sealed partial class Region
         var domain = new Paths64 { MeshMath.Box(r.X,bottom,r.Right,r.Y) };
         var allowed = new Paths64(room.Ladders);
         var rise = Vector2.UnitY * WalkOffset;
-        foreach (var (line,stair,platform,maxY) in room.Supports)
+        var runs = new List<Portal>();
+        var cuts = new List<(float Start,float End)>();
+        for (int i=0; i<room.Supports.Count; i++)
         {
-            var run = line.Offset(rise);
+            var (line,stair,platform,maxY) = room.Supports[i];
+            if (line.B.X <= line.A.X) { continue; }
+            if (stair == null) { SupportedRuns(line,runs,cuts,WalkOffset); }
+            else { runs.Clear(); runs.Add(line); }
+            foreach (var segment in runs) { AddBand(segment,stair,platform,maxY); }
+            if (i < room.PhysicalCount && platform == null && (line.A.Y != line.B.Y || room.SlantedCeiling))
+            { AddRestrictedRamp(line,room,runs,cuts,allowed,layers); }
+        }
+        void AddBand(Portal segment, Structure? stair, Structure? platform, float maxY)
+        {
+            var run = segment.Offset(rise);
             var a = run.A;
             var b = run.B;
-            if (b.X <= a.X || a.Y > maxY) { continue; }
+            if (b.X <= a.X || a.Y > maxY) { return; }
             if (stair != null) { StairRuns.Add((stair,run.Offset(bakeOffset))); }
             if (platform != null) { (Platforms ??= []).Add((run.Offset(bakeOffset),platform)); }
             var up = new Vector2(0,stair == null ? WalkBandHalfHeight : 14);
-            if (Math.Min(a.Y,b.Y) - up.Y >= r.Y || Math.Max(a.Y,b.Y) + up.Y <= bottom) { continue; }
+            if (Math.Min(a.Y,b.Y) - up.Y >= r.Y || Math.Max(a.Y,b.Y) + up.Y <= bottom) { return; }
             var band = WalkBand(run,stair != null);
             allowed.Add(band);
             var tag = NavTag.Walk | (stair != null ? NavTag.Stairs :

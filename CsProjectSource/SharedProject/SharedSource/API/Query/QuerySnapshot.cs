@@ -27,6 +27,7 @@ internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag
     internal readonly NavTag Tags = tags;
     internal readonly Vector2 A = a, B = b, C = c;
     internal readonly float Elevation = elevation;
+    internal Region.Ramp[]? Ramps { get; init; }
     internal Vector2 Center => (A + B + C) / 3;
     internal QLink[] Links = [];
     internal bool Sea => Hull == null;

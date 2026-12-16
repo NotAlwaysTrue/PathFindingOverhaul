@@ -11,7 +11,7 @@ internal sealed partial class MeshPreview(bool ocean)
     private static readonly MeshPreview primary = new(false), sea = new(true);
     private sealed record Snapshot(Region Region, VertexPositionColor[] Vertices,
         Connection[] Connections, VerticalMarker[] VerticalMarkers, long BreachRevision,
-        FaceIsland[] Islands, float Waterline);
+        FaceIsland[] Islands, float Waterline, Rejection[]? Rejected);
 
     private readonly record struct Batch(Region Frame, VertexPositionColor[] Vertices);
     private readonly List<Batch> batches = [];
@@ -264,7 +264,8 @@ internal sealed partial class MeshPreview(bool ocean)
                 !vertices.AsSpan().SequenceEqual(previous.Vertices)) { refreshMeshes = true; }
             else { vertices = previous.Vertices; }
             snapshots[key] = new(region, vertices, links.Values.ToArray(), vertical, breachRevision,
-                visibleIslands, waterline);
+                visibleIslands, waterline, !ShowInvalid || !indoors ? null : reuse ? previous!.Rejected :
+                    region.DiagnoseSupports(shape,visibleIslands));
         }
     }
 

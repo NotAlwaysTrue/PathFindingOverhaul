@@ -170,6 +170,7 @@ internal sealed class QueryCapture
 
             }
             else { region.CopyQuerySolids(parts[part],selective); }
+            var ramps = region.RampSnapshot();
             foreach (var face in region.RawFaces)
             {
                 var v = face.Vertices;
@@ -186,7 +187,7 @@ internal sealed class QueryCapture
                 if (!stableIds.TryGetValue(face,out long id)) { stableIds.Add(face,id = ++nextId); }
                 indices.Add(face,faces.Count);
                 faces.Add(new(id,part,key.Frame?.ID,key.Hull?.ID,face.Tags,v[0],v[1],v[2],layer,
-                    region.WalkOffset,ladder));
+                    region.WalkOffset,ladder) { Ramps = ramps });
             }
         }
         foreach (var (face,index) in indices)

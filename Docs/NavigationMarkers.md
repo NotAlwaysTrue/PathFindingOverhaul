@@ -6,6 +6,7 @@ Use `Show NavMesh` in the submarine editor or test mode to display the navigatio
 
 | Command | Effect |
 | --- | --- |
+| `navmesh invalid` | Toggle rejected indoor supports and gap labels on the visible mesh. Off by default. |
 | `navmesh select` | Select the character or steering terminal closest to the cursor within selection range. |
 | `navmesh <ID>` | Select a character, steering terminal, or submarine by entity ID. |
 | `navmesh clear` | Clear the current selection. |
@@ -82,3 +83,10 @@ Use the fields of `NavigationSample` to match a built-in marker type, position, 
 - `RequiresCrouch` and `OneWay` are independent flags. For example, a character may need to crouch while opening a door.
 
 The game can call `Matches` many times per frame. Keep it fast and avoid registering or unregistering rules or starting pathfinding queries inside it.
+
+
+### Diagnosing an indoor mesh
+
+Enable the mesh display and zoom in before using `navmesh invalid`. Red lines show the nominal center of the discarded walking band. The number after # identifies its support. **Buried** marks a physical edge inside another solid. **Occluded** means a solid interrupts the space between the floor and the center. **Clearance** indicates insufficient room for the profile. **Isolated** marks a disconnected island. A crouch-only strip stays pink.
+
+For gaps, **Impassable** identifies an intentional barrier with the gap and door IDs. **No support** means there is no adjoining walking or swimming band. **No link** means there is no usable connection after the other checks. Toggle the command again to drop the diagnostic overlay. This display does not enable movement through a barrier.

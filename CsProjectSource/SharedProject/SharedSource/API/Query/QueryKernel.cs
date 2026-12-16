@@ -249,6 +249,21 @@ internal sealed partial class QueryKernel
         obstacle = null;
         transform = default;
         if (face.Sea && (Math.Min(a.Y,b.Y)+box.Bottom < world.Bottom || Math.Max(a.Y,b.Y)+box.Top > world.Top)) { return true; }
+        bool capsule = false;
+        if (face.Ramps != null && (face.Tags & NavTag.Walk) != 0 &&
+            (Tags(face,a) & NavTag.Swim) == 0 && (Tags(face,b) & NavTag.Swim) == 0)
+        {
+            capsule = profile.Type == NavQueryType.Humanoid && box.Right <= box.Top;
+            if (!capsule)
+            {
+                var pose = world.Poses[face.Part];
+                foreach (var ramp in face.Ramps)
+                {
+                    if (ExteriorObstacles.SweepBounds(ramp.Extension,pose.Local(a),pose.Local(b),default,out _,0.01f))
+                    { return true; }
+                }
+            }
+        }
         int first = face.Sea || face.Id < 0 ? 0 : face.Part;
         int end = face.Sea || face.Id < 0 ? world.Map.Parts.Length : first+1;
         for (int i = first; i < end; i++)
@@ -283,7 +298,9 @@ internal sealed partial class QueryKernel
                     var points = Array.ConvertAll(solid.Points,pose.World);
                     if (!ExteriorObstacles.SweepBounds(points,a,b,box,out _,0.01f)) { continue; }
                 }
-                else if (!ExteriorObstacles.SweepBounds(solid.Points,a-pose.Origin,b-pose.Origin,box,out _,0.01f)) { continue; }
+                else if (capsule
+                    ? !ExteriorObstacles.SweepCapsule(solid.Points,a-pose.Origin,b-pose.Origin,box,out _)
+                    : !ExteriorObstacles.SweepBounds(solid.Points,a-pose.Origin,b-pose.Origin,box,out _,0.01f)) { continue; }
                 obstacle = solid;
                 transform = pose;
                 return true;

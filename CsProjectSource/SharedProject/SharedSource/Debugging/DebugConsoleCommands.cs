@@ -45,7 +45,7 @@ public sealed partial class PathFindingOverhaul
     {
         Console.RegisterCommand("navmeshstats", "Show NavMesh timings and managed heap usage.", CommandFlags.None, ShowPerformance);
 #if CLIENT
-        Console.RegisterCommand("navmesh", "With debugai enabled: navmesh select | clear | <character, helm or submarine ID>",
+        Console.RegisterCommand("navmesh", "With debugai enabled: navmesh select | clear | invalid | <character, helm or submarine ID>",
             CommandFlags.DoNotRelayToServer, SelectDebugRoute);
 #endif
     }

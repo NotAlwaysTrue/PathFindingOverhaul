@@ -317,6 +317,10 @@ internal static class LadderExitSteering
             if (TryExit(actor,path,out _)) { __result = false; }
             return;
         }
+        if (__instance.Target is OrderTarget target && target.Hull != actor.CurrentHull &&
+            Navigator.Routes.TryGetValue(path,out var ramp) && ramp.PendingRampEntry(actor,path) &&
+            path.Nodes[^1].CurrentHull == target.Hull)
+        { __result = false; return; }
         if (!anim.InWater && (!anim.OnGround || anim.Collider.LinearVelocity.Y <= -PlatformDrop.ReleaseSpeed(anim)) &&
             path.CurrentNode is WayPoint current && Navigator.Routes.TryGetValue(path,out var route) &&
             route.ActivePlatformDrop == current) { __result = false; }
@@ -667,9 +671,18 @@ internal static class VerticalWalkSteering
 
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
-        if (__instance.character is not { AnimController: HumanoidAnimController { InWater: false, CanWalk: true } anim, IsClimbing: false } actor ||
+        if (__instance.character is not { AnimController: HumanoidAnimController { CanWalk: true } anim, IsClimbing: false } actor ||
             __instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
             !Navigator.Routes.TryGetValue(path, out var route)) { return true; }
+        if (path.IsAtEndNode && route.PendingRampEntry(actor,path) &&
+            actor.AIController is HumanAIController ai &&
+            ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: OrderTarget target } &&
+            target.Hull == path.CurrentNode.CurrentHull)
+        {
+            __result = ConvertUnits.ToSimUnits(path.CurrentNode.WorldPosition - actor.WorldPosition);
+            return false;
+        }
+        if (anim.InWater) { return true; }
         while (path.CurrentIndex < route.Steps.Length && path.PrevNode is WayPoint previous)
         {
             var step = route.Steps[path.CurrentIndex];
