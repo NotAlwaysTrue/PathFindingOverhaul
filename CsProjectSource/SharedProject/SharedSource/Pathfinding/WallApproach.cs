@@ -71,10 +71,15 @@ internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vec
 
 internal static partial class Navigator
 {
+    private static bool CanClearObstacle(AgentShape shape, QueryPolicy policy) =>
+        NavigationSettings.ClearObstacles && policy.CanApproachBlockedDoors &&
+        shape.Actor is { IsBot: true } && GameMain.NetworkMember is not { IsClient: true };
+
     // Require two ordinary routes on opposite sides of one solid section.
     // Neither leg may end at a locked door or at a partial route handoff.
     private static SteeringPath? ApproachWall(Vector2 start, Vector2 end, AgentShape shape,
-        QueryPolicy policy, bool visibility, string reason)
+        QueryPolicy policy, bool visibility, string reason,
+        (Face? Face, Vector2 Point)? projectedStart = null, (Face? Face, Vector2 Point)? projectedEnd = null)
     {
         var actor = shape.Actor!;
         var destination = Hull.FindHull(end)?.Submarine;
@@ -85,8 +90,8 @@ internal static partial class Navigator
             goal is Gap or Entity { Removed: true } || Vector2.DistanceSquared(goal.WorldPosition,end) > 16)
         { return null; }
 
-        var source = Endpoint(start,shape,actor.CurrentHull,policy,true,visibility,preferred:sub);
-        var target = Endpoint(end,shape,null,policy,false,visibility,preferred:sub,requireReachability:false);
+        var source = projectedStart ?? Endpoint(start,shape,actor.CurrentHull,policy,true,visibility,preferred:sub);
+        var target = projectedEnd ?? Endpoint(end,shape,null,policy,false,visibility,preferred:sub,requireReachability:false);
         if (source.Face == null || target.Face == null) { return null; }
         var from = source.Point-sub.Position;
         var to = target.Point-sub.Position;
@@ -126,9 +131,8 @@ internal static partial class Navigator
             !QueryPolicy.BelowWater(near.Face.Region,near.Point))
         { return null; }
         policy.AllowSegments = false;
-        var onward = SearchRoute(far.Point,end,shape,policy,reason,false,sub,
-            (far.Face,far.Point),(target.Face,target.Point));
-        if (onward.Unreachable || policy.Budget.Exhausted) { return null; }
+        if (!CanReachBeyondWall(end,shape,policy,reason,sub,(far.Face,far.Point),(target.Face,target.Point)) ||
+            policy.Budget.Exhausted) { return null; }
         var path = SearchRoute(start,near.Point,shape,policy,$"Approach wall {wall.ID}/{section} ({reason})",
             false,sub,(source.Face,source.Point),(near.Face,near.Point));
         if (path.Unreachable || policy.Budget.Exhausted || !Routes.TryGetValue(path,out var route)) { return null; }
@@ -149,5 +153,19 @@ internal static partial class Navigator
                     !ExteriorObstacles.SegmentBlocked(key,p,p,shape) &&
                     policy.AllowsApproach(face.Region,p));
         }
+    }
+
+    // Only the near path is returned to steering. A fully checked walk on
+    // the far deck proves feasibility without allocating a second path,
+    // its waypoints or a route record. Keep the regular search for detours.
+    private static bool CanReachBeyondWall(Vector2 end, AgentShape shape, QueryPolicy policy, string reason,
+        Submarine sub, (Face Face, Vector2 Point) far, (Face Face, Vector2 Point) target)
+    {
+        var room = far.Face.Region;
+        if (room == target.Face.Region && room.Key.Hull != null && policy.PlainInterior &&
+            !room.Blocked(far.Point,target.Point,shape) &&
+            float.IsFinite(policy.DirectCost(new(room,far.Point),new(room,target.Point),checkWallExit:true)))
+        { return true; }
+        return !SearchRoute(far.Point,end,shape,policy,reason,false,sub,far,target).Unreachable;
     }
 }

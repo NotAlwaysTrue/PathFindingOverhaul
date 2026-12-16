@@ -55,7 +55,10 @@ internal sealed partial class NavigationWorld
             var room = Geometry(RegionKey.Room(side.Room), shape);
             foreach (var anchor in SideAnchors(room,side.Hatch,shape))
             {
-                if (Reachable(anchor.Face,shape)) { return new(approach,side.Hatch,anchor,middle); }
+                // The temporary docking hull has no baked faces. Its own
+                // checked hatch and middle gap supply the actor's origins.
+                if (shape.Actor != null ? anchor.Face.Allows(shape) : Reachable(anchor.Face,shape))
+                { return new(approach,side.Hatch,anchor,middle); }
             }
             return null;
         }

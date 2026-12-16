@@ -58,11 +58,7 @@ internal sealed partial class Region
                 var low = run.Offset(Vector2.UnitY * minimum);
                 var top = run.Offset(Vector2.UnitY * WalkOffset);
                 Path64 band = [MeshMath.Pt(low.A),MeshMath.Pt(low.B),MeshMath.Pt(top.B),MeshMath.Pt(top.A)];
-                allowed.Add(band);
-                if (room.Conditions != null) { TrackFloor(band,room.Condition(index)); }
-                const NavTag tag = NavTag.Walk | NavTag.Floor;
-                if (!layers.TryGetValue(tag,out var mask)) { layers.Add(tag,mask = []); }
-                mask.Add(band);
+                AddWalkBand(band,NavTag.Walk | NavTag.Floor,room,index,allowed,layers);
                 var seam = top.Offset(bakeOffset - Vector2.UnitY * WalkBandHalfHeight);
                 (restricted ??= []).Add(new(run.Offset(bakeOffset),
                     [low.A+bakeOffset,low.B+bakeOffset,seam.B,seam.A]));

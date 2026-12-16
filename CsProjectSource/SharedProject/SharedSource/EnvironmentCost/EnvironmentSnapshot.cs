@@ -1,5 +1,4 @@
 ﻿using Barotrauma;
-using Microsoft.Xna.Framework;
 
 namespace PathFindingOverhaul;
 

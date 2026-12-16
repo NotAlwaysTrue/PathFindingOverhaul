@@ -42,9 +42,10 @@ internal static class DebugRoutes
     }
 
     // Capture only the active plan. Reading debug data must never ask the pathfinder to replan.
-    internal static RoutePacket Snapshot(Selection selection)
+    internal static RoutePacket Snapshot(Selection selection) => Snapshot(selection,Entity.FindEntityByID(selection.Target));
+
+    internal static RoutePacket Snapshot(Selection selection, Entity? entity)
     {
-        var entity = Entity.FindEntityByID(selection.Target);
         if (Helm(entity) is Steering helm)
         {
             var position = helm.ControlledSub?.WorldPosition ?? helm.Item.WorldPosition;

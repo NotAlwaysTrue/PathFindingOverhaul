@@ -150,7 +150,7 @@ internal sealed partial class Region
             if (line.B.X <= line.A.X || line.A.Y > maxY) { continue; }
             var a = line.A + bakeOffset;
             var b = line.B + bakeOffset;
-            var down = Vector2.UnitY * ((stair == null ? WalkBandHalfHeight : 14) + 0.5f);
+            var down = Vector2.UnitY * ((stair == null ? WalkBandHalfHeight : StairHalfHeight) + 0.5f);
             foreach (var obstacle in obstacles!)
             {
                 if (obstacle.Min.X >= b.X + shape.Right || obstacle.Max.X <= a.X + shape.Left ||
@@ -243,10 +243,16 @@ internal sealed partial class Region
             if (offset != Vector2.Zero && other.Region.Key.Frame == Key.Frame)
             { other.Region.Blocked(edge.A,edge.B,shape,other.Mode,spans); }
         }
+        AddFreeSpans(edge,spans,result,margin:0.02f);
+    }
+
+    // Portal endpoints need a small gap from blockers. Physical floors keep their full span.
+    private static void AddFreeSpans(Portal edge, List<(float Start,float End)> spans, List<Portal> result, float margin = 0)
+    {
         if (spans.Count == 0) { result.Add(edge); return; }
         spans.Sort();
         float start = 0;
-        float inset = 0.02f / Math.Max(0.02f,Vector2.Distance(edge.A,edge.B));
+        float inset = margin == 0 ? 0 : margin / Math.Max(margin,Vector2.Distance(edge.A,edge.B));
         foreach (var span in spans)
         {
             float end = span.Start - inset;
@@ -276,7 +282,7 @@ internal sealed partial class Region
             if (distance > range * range || distance > score) { continue; }
             if (!Blocked(point,point,shape,face.Mode))
             {
-                Consider(face,point);
+                Consider(face,point,distance);
                 if (score < 0.001f) { break; }
                 continue;
             }
@@ -292,11 +298,14 @@ internal sealed partial class Region
         }
         return (best,result);
 
-        void Consider(Face face, Vector2 candidate)
+        void Consider(Face face, Vector2 candidate, float distanceSquared = -1)
         {
-            float d = Vector2.DistanceSquared(candidate,world);
-            if (d > range * range) { return; }
-            float cost = d + (preference?.Invoke(candidate) ?? 0);
+            if (distanceSquared < 0)
+            {
+                distanceSquared = Vector2.DistanceSquared(candidate,world);
+                if (distanceSquared > range * range) { return; }
+            }
+            float cost = distanceSquared + (preference?.Invoke(candidate) ?? 0);
             if (cost > score || !allowed(face,candidate)) { return; }
             // Expensive nonnegative penalties (e.g. tool line of sight)
             // only apply to viable projections that could still win.

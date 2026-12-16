@@ -25,7 +25,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal bool HasContinuation { get; init; }
     // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
     internal float TravelCost { get; init; } = float.PositiveInfinity;
-    internal int RegionCount => byKey.Count;
+    internal int RegionCount => regions.Length;
 
     // A short final subdivision can fit completely inside GoTo's arrival
     // radius. Require crossing its open seam for a point on a compressed ramp.
@@ -34,7 +34,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         if (HasContinuation || IsApproach || path.Nodes.Count == 0 ||
             path.Nodes[^1] is not { CurrentHull: Hull room } end ||
             actor.CurrentHull == room || actor.CurrentHull == null ||
-            !byKey.TryGetValue(RegionKey.Room(room),out var region) || !region.Restricted ||
+            RegionFor(RegionKey.Room(room)) is not Region region || !region.Restricted ||
             !region.NearRamp(region.ToLocal(end.WorldPosition))) { return false; }
         foreach (var gap in room.ConnectedGaps)
         {
@@ -90,7 +90,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             var n = path.Nodes[i];
             var previous = i > 0 ? path.Nodes[i - 1] : null;
             if (shape.Walk && !n.IsInWater && n.CurrentHull is Hull hull &&
-                byKey.TryGetValue(RegionKey.Room(hull),out var room) && room.ItemFloors != null)
+                RegionFor(RegionKey.Room(hull)) is Region room && room.ItemFloors != null)
             {
                 var end = room.ToLocal(n.WorldPosition);
                 var start = previous == null ? end : room.ToLocal(previous.WorldPosition);
@@ -139,7 +139,12 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             };
         }
     }
-    private readonly Dictionary<RegionKey, Region> byKey = regions.ToDictionary(r => r.Key);
+    // A short approach typically stays in one room with no gates.
+    // Keep its region directly and only index multi-region routes.
+    private readonly Dictionary<RegionKey, Region>? byKey = regions.Length > 1 ? regions.ToDictionary(r => r.Key) : null;
+    private Region? RegionFor(RegionKey key) => regions.Length == 1
+        ? (regions[0].Key == key ? regions[0] : null) : byKey?.GetValueOrDefault(key);
+
     internal bool NeedsCrouch(SteeringPath path)
     {
         if (!shape.Crouches || Steps.Length == 0) { return false; }
@@ -181,7 +186,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
 
     private bool IsDirectAscent(WayPoint from, WayPoint to) =>
         from.CurrentHull != null && from.CurrentHull == to.CurrentHull &&
-        byKey.TryGetValue(RegionKey.Room(from.CurrentHull), out var region) &&
+        RegionFor(RegionKey.Room(from.CurrentHull)) is Region region &&
         Region.IsDirectAscent(new(region, from.WorldPosition, from.ConnectedGap), new(region, to.WorldPosition, to.ConnectedGap),shape.Actor);
 
     // The funnel can collapse a whole flight of platform steps into a single
@@ -190,16 +195,18 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     {
         if (!shape.Walk || from.CurrentHull == null || from.CurrentHull != to.CurrentHull ||
             from.ConnectedGap != null || from.Ladders != null || from.Stairs != null || from.IsInWater ||
-            !byKey.TryGetValue(RegionKey.Room(from.CurrentHull),out var region) ||
+            RegionFor(RegionKey.Room(from.CurrentHull)) is not Region region ||
             region.Platforms is not { Count: > 1 }) { return false; }
         return region.CoversWalkingSegment(from.WorldPosition,to.WorldPosition,actor:shape.Actor);
     }
 
-    private readonly Dictionary<Gap, (int State, Vector2 Location)> gates = gaps.ToDictionary(g => g, g => (DoorState(g), g.Position));
+    private Dictionary<Gap, (int State, Vector2 Location)>? gates = gaps.Length == 0
+        ? null : gaps.ToDictionary(g => g, g => (DoorState(g), g.Position));
     private Hull? dockingOrigin;
     internal void AddDockingExit(Hull origin, NavigationWorld.DockingExit exit, bool blocked)
     {
         dockingOrigin = origin;
+        gates ??= new();
         if (exit.Middle is Gap middle) { gates.TryAdd(middle, (DoorState(middle), middle.Position)); }
         if (!blocked) { gates.TryAdd(exit.Hatch, (DoorState(exit.Hatch), exit.Hatch.Position)); }
     }
@@ -253,7 +260,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 CurrentHull: Hull landed, AnimController: { InWater: false, Stairs: null } } walker &&
             path.CurrentNode is { CurrentHull: Hull intended } next && intended != landed &&
             next.Submarine == walker.Submarine && next.WorldPosition.Y - walker.WorldPosition.Y > shape.StandingOffset &&
-            !byKey.ContainsKey(RegionKey.Room(landed))) { return false; }
+            RegionFor(RegionKey.Room(landed)) == null) { return false; }
         if (shape.Vessel is Submarine sub)
         {
             var current = AgentShape.ForVessel(sub);
@@ -281,24 +288,28 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                     Math.Abs(anim.Collider.LinearVelocity.Y) < PlatformDrop.ReleaseSpeed(anim))
                 { return false; }
             }
-            if (n.ConnectedGap is Gap g && gates.TryGetValue(g,out var gate) &&
+            if (n.ConnectedGap is Gap g && gates != null && gates.TryGetValue(g,out var gate) &&
                 (!NavigationWorld.Usable(g,0,shape) || DoorState(g) != gate.State ||
                 !g.IsRoomToRoom && Vector2.DistanceSquared(g.Position,gate.Location) > 32*32)) { return false; }
             if (i > 0 && n.ConnectedGap is { ConnectedWall.Submarine: Submarine wallFrame } opening &&
                 path.Nodes[i - 1] is WayPoint approach && approach.ConnectedGap == opening &&
                 !ExteriorObstacles.BreachClear(wallFrame,approach.WorldPosition,n.WorldPosition,shape)) { return false; }
             var key = PathViews.RegionOf(n);
-            if (byKey.TryGetValue(key, out var r))
+            if (RegionFor(key) is Region r)
             {
                 if (!Current(r)) { return false; }
                 if (swimPassages != null && swimPassages.TryGetValue(n,out var span) &&
                     !NavigationWorld.CanSwimAcross(r,span,shape)) { return false; }
-                if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current &&
-                    !NavigationWorld.Instance.Reachable(current, shape) &&
-                    !(platformDrops != null && shape.Actor is { } actorOnPlatform &&
-                      NavigationWorld.Instance.CanLeavePlatform(current,shape,actorOnPlatform.WorldPosition)))
+                // While the actor is still on its verified corridor the live
+                // checks above suffice. Recheck from a displaced actor, never
+                // from the level origin or an unrelated docking port.
+                if (i == path.CurrentIndex && r.Project(n.WorldPosition, 2).Face is Face current)
                 {
-                    return false;
+                    if (!current.Allows(shape)) { return false; }
+                    bool displaced = shape.Actor?.CurrentHull is Hull actual &&
+                        RegionFor(RegionKey.Room(actual)) == null && !NavigationWorld.Instance.IsDockingPassage(actual);
+                    if ((shape.Actor == null || displaced) && !NavigationWorld.Instance.Reachable(current,shape))
+                    { return false; }
                 }
             }
         }
@@ -429,6 +440,9 @@ internal static partial class Navigator
                 path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
                     overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks, out var retry,
                     deferDoors: nodeFilter == null && shape.CanCrouch && shape.Actor is { AnimController.InWater: false });
+                // The isolated branch already tried the wall with the
+                // validated endpoints. Do not retry with another posture.
+                if (policy.IsolatedDestination) { break; }
                 Routes.TryGetValue(path, out var standing);
                 bool fallback = path.Unreachable || standing?.BlockedDoor != null;
                 // Linked hulls can be subdivisions of one room separated by a low beam.
@@ -477,11 +491,9 @@ internal static partial class Navigator
         }
         // Only the live steering request may substitute an approach for a
         // failed route. A feasibility query must not promise a future breach.
-        if (path.Unreachable && allowSegments && NavigationSettings.ClearObstacles &&
-            policy.CanApproachBlockedDoors && shape.Actor is { IsBot: true } &&
-            GameMain.NetworkMember is not { IsClient: true })
+        if (path.Unreachable && !policy.IsolatedDestination && allowSegments && CanClearObstacle(shape,policy))
         {
-            if (shape.Actor.Submarine == null && Hull.FindHull(b) == null)
+            if (shape.Actor!.Submarine == null && Hull.FindHull(b) == null)
             { path = ApproachExterior(a,b,shape,policy,description) ?? path; }
             else if (!budget.Exhausted)
             { path = ApproachWall(a,b,shape,policy,visibility,description) ?? path; }
@@ -654,6 +666,10 @@ internal static partial class Navigator
     {
         var h = workRoom ?? (shape.Character ? Hull.FindHull(p, hint) : null);
         var world = NavigationWorld.Instance;
+        // For an AI these are candidates for the forward search, not
+        // independent queries from the map's spawn points. This also lets
+        // a prospective wall breach test the onward leg from its far side.
+        requireReachability &= shape.Actor == null;
         var access = h == null ? default : world.DockingAccess(shape);
         if (workRoom == null && h != null && preferred != null && h.Submarine != preferred && preferred.entityGrid?.GetEntities(p-preferred.Position) is { } nearby)
         {
@@ -730,18 +746,16 @@ internal static partial class Navigator
                 return penalty;
             }
             float range = h == null ? Math.Max(140, (shape.High - shape.Low).Length()) : Math.Max(180, h.Rect.Height);
-            FaceIsland? departure = null;
-            bool Allowed(Face face,Vector2 point) => face.Allows(shape) &&
-                (departure != null ? face.Island == departure : access.Allows(face)) &&
+            bool Allowed(Face face,Vector2 point) =>
+                access.Allows(face) &&
                 !ExteriorObstacles.SegmentBlocked(key,point,point,shape) &&
                 policy.Endpoint(face, point, first) && (!visibility || Visible(p, point, region));
             // Points inside an excluded island must never snap through its wall.
-            var occupied = region.Project(p,0.04f).Face;
+            var occupied = shape.Actor == null ? region.Project(p,0.04f).Face : null;
             if (occupied?.Allows(shape) == true && (!access.Allows(occupied) ||
                 requireReachability && workRoom == null && !world.Reachable(occupied,shape)))
             {
-                if (!first || !world.CanLeavePlatform(occupied,shape,p)) { return (null,default); }
-                departure = occupied.Island;
+                return (null,default);
             }
             range = Math.Min(range, reach);
             var best = region.ProjectFor(shape,inset ?? p,range,Allowed,stairs != null || current != null ? Preference : null);
@@ -756,10 +770,10 @@ internal static partial class Navigator
             {
                 var landing = region.ProjectFor(shape,p,Math.Min(range,50), (face,point) =>
                     face.Mode == NavAction.Walk && point.Y > best.Point.Y && !QueryPolicy.BelowWater(region,point) &&
-                    !Buried(point) && Allowed(face,point) && world.Reachable(face,shape));
+                    !Buried(point) && Allowed(face,point) && (!requireReachability || world.Reachable(face,shape)));
                 if (landing.Face != null) { return landing; }
             }
-            if (departure != null || !requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
+            if (!requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
             return region.ProjectFor(shape,inset ?? p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
                 stairs != null || current != null ? Preference : null);
 
@@ -1030,6 +1044,15 @@ internal static partial class Navigator
         {
             target = Endpoint(end,shape,null,policy,false,visibility,preferred:home,workRoom:room,reach:approach.CloseEnough);
         }
+        if (shape.Actor != null && target.Face != null && workRoom == null && dockingSource == null &&
+            NavigationWorld.Instance.IsolatedDestination(source.Face,target.Face,shape))
+        {
+            policy.IsolatedDestination = true;
+            if (policy.AllowSegments && CanClearObstacle(shape,policy) &&
+                ApproachWall(start,end,shape,policy,visibility,reason,source,target) is { } approachPath)
+            { return approachPath; }
+            return NoPath("Destination isolated from the current room");
+        }
         if (target.Face != null && target.Face.Region != source.Face.Region && policy.CanApproachBlockedDoors &&
             NavigationWorld.Instance.IsSealedByDoors(target.Face.Region,shape,policy.GapWidth))
         {
@@ -1143,13 +1166,10 @@ internal static partial class Navigator
                     shape.Actor.CurrentHull == room && Vector2.DistanceSquared(shape.Actor.WorldPosition,start) <= 4;
                 var entry = layer.Project(crouchedStart ? start : src.World + shift,tolerance);
                 RoutePoint a = new(layer,crouchedStart ? entry.Point : src.World + shift), b = new(layer,dst.World + shift);
-                var access = world.DockingAccess(low);
                 if ((!policy.HasEndFilter || src.World == start && dst.World == end) &&
-                    entry.Face is { Mode: NavAction.Walk } first &&
+                    entry.Face is { Mode: NavAction.Walk } first && first.Allows(low) &&
                     !layer.Blocked(a.World,b.World,low) &&
-                    layer.Project(b.World,tolerance).Face is { Mode: NavAction.Walk } last &&
-                    access.Allows(first) && access.Allows(last) &&
-                    world.Reachable(first,low) && world.Reachable(last,low))
+                    layer.Project(b.World,tolerance).Face is { Mode: NavAction.Walk } last && last.Allows(low))
                 {
                     float cost = policy.DirectCrouchCost(a,b);
                     if (float.IsFinite(cost)) { direct = Straight(cost,[layer],low,a,b); }
@@ -1374,8 +1394,9 @@ internal static partial class Navigator
             foreach (ref readonly var crossing in CollectionsMarshal.AsSpan(buffers.Clipped))
             {
                 // Give open portals a crossing on the direct course as well as their midpoint.
-                if (shape.Character && !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
-                    crossing.To.Mode == face.Mode && crossing.Via == crossing.Landing)
+                bool plain = !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
+                    crossing.Via == crossing.Landing;
+                if (plain && shape.Character && crossing.To.Mode == face.Mode)
                 {
                     // A refresh can start on a shared edge. TryIntersect excludes
                     // endpoint hits, and the midpoint may be several decks away.
@@ -1396,7 +1417,7 @@ internal static partial class Navigator
                         { output.Add(crossing with { Entry = point, Landing = point }); }
                     }
                 }
-                if (!crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null && crossing.Via == crossing.Landing)
+                if (plain)
                 {
                     foreach (var line in lines)
                     {

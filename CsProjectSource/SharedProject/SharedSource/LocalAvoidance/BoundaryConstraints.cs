@@ -1,6 +1,5 @@
 ﻿using Barotrauma;
 using FarseerPhysics;
-using FarseerPhysics.Collision;
 using FarseerPhysics.Collision.Shapes;
 using FarseerPhysics.Dynamics;
 using Microsoft.Xna.Framework;

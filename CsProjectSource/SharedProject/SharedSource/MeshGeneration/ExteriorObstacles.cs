@@ -359,6 +359,28 @@ internal sealed class ExteriorObstacles
         out (float Start,float End) interval, float tolerance = 0)
         => SweepBounds(polygon,a,b,new(shape.Left,shape.Bottom,shape.Right,shape.Top),out interval,tolerance);
 
+    private static (float Min,float Max) ProjectAxis(ReadOnlySpan<Vector2> vertices, Vector2 axis)
+    {
+        float min = float.PositiveInfinity, max = float.NegativeInfinity;
+        foreach (var v in vertices)
+        {
+            float d = Vector2.Dot(axis,v);
+            min = Math.Min(min,d);
+            max = Math.Max(max,d);
+        }
+        return (min,max);
+    }
+
+    private static bool ClipSweep(Vector2 a, Vector2 b, Vector2 axis, float min, float max, ref float enter, ref float leave)
+    {
+        float start = Vector2.Dot(a,axis), speed = Vector2.Dot(b-a,axis);
+        if (Math.Abs(speed) < 0.00001f) { return start >= min && start <= max; }
+        float t1 = (min-start)/speed, t2 = (max-start)/speed;
+        enter = Math.Max(enter,Math.Min(t1,t2));
+        leave = Math.Min(leave,Math.Max(t1,t2));
+        return enter <= leave;
+    }
+
     internal static bool SweepBounds(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,NavBounds shape,
         out (float Start,float End) interval, float tolerance = 0)
     {
@@ -366,9 +388,7 @@ internal sealed class ExteriorObstacles
         interval = default;
         bool Clip(Vector2 axis, ReadOnlySpan<Vector2> vertices)
         {
-            float min=float.PositiveInfinity,max=float.NegativeInfinity;
-            foreach (var v in vertices)
-            { float d=Vector2.Dot(axis,v); min=Math.Min(min,d); max=Math.Max(max,d); }
+            var (min,max) = ProjectAxis(vertices,axis);
             float x1=axis.X*shape.Left,x2=axis.X*shape.Right,y1=axis.Y*shape.Bottom,y2=axis.Y*shape.Top;
             min-=Math.Max(x1,x2)+Math.Max(y1,y2);
             max-=Math.Min(x1,x2)+Math.Min(y1,y2);
@@ -376,11 +396,7 @@ internal sealed class ExteriorObstacles
             float inset = tolerance * axis.Length();
             min += inset; max -= inset;
             if (min >= max) { return false; }
-            float start=Vector2.Dot(a,axis), speed=Vector2.Dot(b-a,axis);
-            if (Math.Abs(speed)<0.00001f) { return start>=min && start<=max; }
-            float t1=(min-start)/speed,t2=(max-start)/speed;
-            enter=Math.Max(enter,Math.Min(t1,t2)); leave=Math.Min(leave,Math.Max(t1,t2));
-            return enter<=leave;
+            return ClipSweep(a,b,axis,min,max,ref enter,ref leave);
         }
         if (!Clip(Vector2.UnitX,polygon) || !Clip(Vector2.UnitY,polygon)) { return false; }
         for (int i=0;i<polygon.Length;i++)
@@ -403,23 +419,10 @@ internal sealed class ExteriorObstacles
         var (enter,leave) = interval;
         bool Clip(Vector2 axis, ReadOnlySpan<Vector2> vertices)
         {
-            float min = float.PositiveInfinity, max = float.NegativeInfinity;
-            foreach (var v in vertices)
-            {
-                float d = Vector2.Dot(axis,v);
-                min = Math.Min(min,d);
-                max = Math.Max(max,d);
-            }
+            var (min,max) = ProjectAxis(vertices,axis);
             // Support function of a vertical segment swept by a disc.
             float pad = (shape.Right-0.01f)*axis.Length() + (shape.Top-shape.Right)*Math.Abs(axis.Y);
-            float origin = Vector2.Dot(a,axis), speed = Vector2.Dot(b-a,axis);
-            min -= pad;
-            max += pad;
-            if (Math.Abs(speed) < 0.00001f) { return origin >= min && origin <= max; }
-            float t1 = (min-origin)/speed, t2 = (max-origin)/speed;
-            enter = Math.Max(enter,Math.Min(t1,t2));
-            leave = Math.Min(leave,Math.Max(t1,t2));
-            return enter <= leave;
+            return ClipSweep(a,b,axis,min-pad,max+pad,ref enter,ref leave);
         }
         for (int i = 0; i < polygon.Length; i++)
         {

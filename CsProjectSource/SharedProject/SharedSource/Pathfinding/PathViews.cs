@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Reflection;
 using System.Reflection.Emit;
 using Barotrauma;
@@ -140,6 +140,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal float GapWidth => width;
     internal SearchBudget Budget { get; } = budget ?? new(finder.isCharacter);
     internal bool AllowSegments { get; set; }
+    internal bool IsolatedDestination { get; set; }
     internal string? BlockedReason { get; private set; }
 
     private static bool UsesNativePenalty(Delegate? callback, MethodInfo method) =>
@@ -195,7 +196,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         var point = new RoutePoint(region, p);
         var endpointFilter = first ? start : end;
         return (endpointFilter == null || endpointFilter(View(point))) &&
-            (region.Key.Hull?.Submarine != null && PlainInterior || Allowed(point));
+            AllowsApproach(region,p);
     }
 
     internal static bool BelowWater(Region region, Vector2 point) =>
@@ -231,7 +232,10 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return true;
     }
 
-    internal bool AllowsApproach(Region region, Vector2 p) => Allowed(new(region,p));
+    // As for endpoints, a plain interior needs no temporary waypoint to
+    // run the native obstruction predicate. Custom callbacks still get one.
+    internal bool AllowsApproach(Region region, Vector2 p) =>
+        region.Key.Hull?.Submarine != null && PlainInterior || Allowed(new(region,p));
 
     private bool Allowed(RoutePoint n) => PassesFilter(n) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);
@@ -245,10 +249,10 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
 
-    // A direct crouch stays in one hull, satisfying GoTo's inside-only
-    // predicate. Keep other filtered queries on the full search.
-    private bool CanUseShortcut(bool forCrouch) => NativeActor != null &&
-        (filter == null || forCrouch && InsideOnly) && NativeNodes;
+    // Direct crouches and far-side walk checks stay in one hull and
+    // satisfy GoTo's inside-only predicate. Keep other filters intact.
+    private bool CanUseShortcut(bool allowInsideOnly) => NativeActor != null &&
+        (filter == null || allowInsideOnly && InsideOnly) && NativeNodes;
 
     internal bool CanApproachBlockedDoors => NativeActor?.AIController is HumanAIController && NativeNodes;
 
@@ -359,7 +363,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // Both endpoints are on the crouched support layer. The
         // environment review must see hazards encountered in either posture.
         var delta = to.World - from.World;
-        if (!CanUseShortcut(forCrouch:true) || !NativeInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
+        if (!CanUseShortcut(allowInsideOnly:true) || !NativeInterior || Math.Abs(delta.Y) > Math.Abs(delta.X) || EnvironmentAction(from,to).HasValue)
         { return float.PositiveInfinity; }
         var low = new QueryPolicy(finder,frame,width,outside,start,end,filter,crouching:true) { evaluator = Environment };
         if (start != null && !low.Endpoint(from.Region,from.World,true) ||
@@ -372,9 +376,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             ? cost : float.PositiveInfinity;
     }
 
-    internal float DirectCost(RoutePoint from, RoutePoint to)
+    internal float DirectCost(RoutePoint from, RoutePoint to, bool checkWallExit = false)
     {
-        if (!CanUseShortcut(crouching) || NativeActor is not { AnimController.CanWalk: true } actor ||
+        if (!CanUseShortcut(crouching || checkWallExit) || NativeActor is not { AnimController.CanWalk: true } actor ||
             from.Region != to.Region || from.Region.Key.Hull == null || from.Gap != null || to.Gap != null)
         { return float.PositiveInfinity; }
         var action = EnvironmentAction(from,to);

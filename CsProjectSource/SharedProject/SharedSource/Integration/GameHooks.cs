@@ -614,14 +614,14 @@ internal static class ObstacleSteering
         return true;
     }
 
-    private static bool CanClear(IndoorsSteeringManager steering, AIObjective objective, RouteRecord route)
+    private static bool CanClear(IndoorsSteeringManager steering, AIObjectiveGoTo objective, RouteRecord route)
     {
         var actor = steering.character;
         var door = route.BlockedDoor;
         if (!NavigationSettings.ClearObstacles || GameMain.NetworkMember is { IsClient: true } ||
             !actor.IsBot || actor.Removed || actor.IsDead || !actor.CanInteract || actor.IsClimbing ||
             actor.IsIncapacitated || !actor.CanMove || actor.BothHandsDisabled || actor.IsRagdolled ||
-            objective is not AIObjectiveGoTo { Abandon: false, IsCompleted: false, Target: { } target } ||
+            objective is not { Abandon: false, IsCompleted: false, Target: { } target } ||
             target is Entity { Removed: true } || target == door?.Item || target == door?.LinkedGap)
         { return false; }
 

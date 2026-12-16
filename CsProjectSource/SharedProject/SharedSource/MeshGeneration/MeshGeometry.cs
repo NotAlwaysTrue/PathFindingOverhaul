@@ -63,7 +63,7 @@ internal sealed class Face
         return false;
     }
     internal bool Allows(in AgentShape shape) => Allows(
-        Floor == null || Supported(shape.Actor) ? Tags : Tags & ~NavTag.Walk,shape);
+        Supported(shape.Actor) ? Tags : Tags & ~NavTag.Walk,shape);
     internal static bool Allows(NavTag tags, in AgentShape shape) => (tags & NavTag.Swim) != 0 ||
         shape.Walk && (tags & NavTag.Walk) != 0 || shape.Climb && (tags & NavTag.Climb) != 0;
     internal FaceIsland Island = null!;

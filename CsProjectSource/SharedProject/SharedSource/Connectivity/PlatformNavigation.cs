@@ -112,30 +112,6 @@ internal sealed partial class NavigationWorld
         }
     }
 
-    // A one-way platform may have no incoming path from a spawn. Only its
-    // actual occupant can use it as a departure, and only into the known mesh.
-    internal bool CanLeavePlatform(Face face, AgentShape shape, Vector2 start)
-    {
-        var room = face.Region;
-        if (!face.Has(NavTag.Walk | NavTag.Platform) || face.Has(NavTag.Swim) ||
-            shape.Actor is not { } actor || !shape.Walk || room.Obsolete ||
-            actor.CurrentHull != room.Key.Hull || Vector2.DistanceSquared(actor.WorldPosition,start) > 1)
-        { return false; }
-        var local = room.ToLocal(start);
-        if (!face.Island.Faces.Exists(f => f.Has(NavTag.Platform) &&
-            Vector2.DistanceSquared(f.Closest(local),local) < 1)) { return false; }
-        PreparePlatformDrops(room);
-        foreach (var source in room.Drops.Keys)
-        {
-            if (source.Island != face.Island) { continue; }
-            foreach (var exit in PlatformExits(source,shape))
-            {
-                if (exit.To.Island != face.Island && Reachable(exit.To,shape)) { return true; }
-            }
-        }
-        return false;
-    }
-
     internal IEnumerable<Crossing> PlatformExits(Face face, AgentShape shape)
     {
         var room = face.Region;

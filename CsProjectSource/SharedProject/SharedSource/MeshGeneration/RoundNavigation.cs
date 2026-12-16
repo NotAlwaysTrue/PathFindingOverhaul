@@ -53,9 +53,11 @@ internal sealed partial class NavigationWorld
 
     // Cross-room drops and seams are indexed with the baked passages. Exterior,
     // docking and breach connections can acquire new entry points at runtime.
-    internal bool HasOnlyBakedEntrances(Region room)
+    internal bool HasOnlyBakedEntrances(Region room) => breachedWalls.Count == 0 && IsBakedInterior(room);
+
+    private bool IsBakedInterior(Region room)
     {
-        if (!frozen || room.HeightVariant && !room.PassagesPrepared || breachedWalls.Count != 0 || room.Key.Hull is not Hull hull ||
+        if (!frozen || room.HeightVariant && !room.PassagesPrepared || room.Key.Hull is not Hull hull ||
             dockingRooms.ContainsKey(hull) || !bakedPassages.ContainsKey(hull)) { return false; }
         foreach (var gap in room.Openings.Keys)
         {

@@ -63,6 +63,13 @@ internal sealed partial class NavigationWorld
         InvalidateReachability();
     }
 
+    private static void AddWaterState(ref HashCode stamp, Hull hull)
+    {
+        stamp.Add((int)Math.Floor((hull.Surface - hull.Rect.Y) / 12));
+        stamp.Add(hull.WaterVolume > 0);
+        stamp.Add(hull.WaterPercentage > 99);
+    }
+
     private void AddWallState(ref HashCode stamp)
     {
         foreach (var wall in level!.ExtraWalls)
@@ -83,8 +90,7 @@ internal sealed partial class NavigationWorld
         foreach (var hull in Hull.HullList)
         {
             stamp.Add(hull.ID);
-            stamp.Add((int)Math.Floor((hull.Surface - hull.Rect.Y) / 12));
-            stamp.Add(hull.WaterVolume > 0); stamp.Add(hull.WaterPercentage > 99);
+            AddWaterState(ref stamp,hull);
         }
         foreach (var gap in Gap.GapList)
         {
@@ -163,14 +169,19 @@ internal sealed partial class NavigationWorld
 #endif
         var station = editorTestSub ?? level?.StartOutpost;
         var origin = level?.StartPosition ?? station!.WorldPosition;
+        void Seed(Face face, Vector2 world, bool project)
+        {
+            map.Known[face.Island] = true;
+#if CLIENT
+            var local = face.Region.ToLocal(world);
+            map.Seeds.Add((face, project ? face.Closest(local) : local));
+#endif
+        }
         void SeedRoom(Hull hull, Vector2 point)
         {
             var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape));
             if (face == null || face.Region.RequiresDockingAccess && vesselReachable?.Invoke(face.Island) == false) { return; }
-            map.Known[face.Island] = true;
-#if CLIENT
-            map.Seeds.Add((face,face.Region.ToLocal(at)));
-#endif
+            Seed(face,at,project:false);
         }
         if (station != null && shape.Character && shape.Walk)
         {
@@ -198,10 +209,7 @@ internal sealed partial class NavigationWorld
         var key = RegionKey.Ocean(origin);
         if (Geometry(key, shape).Project(origin, 0.05f).Face is Face exact)
         {
-            map.Known[exact.Island] = true;
-#if CLIENT
-            map.Seeds.Add((exact,exact.Closest(exact.Region.ToLocal(origin))));
-#endif
+            Seed(exact,origin,project:true);
             return map;
         }
         Face? nearest = null;
@@ -217,13 +225,7 @@ internal sealed partial class NavigationWorld
                 if (d >= distance) { continue; }
                 nearest = candidate.Face; distance = d;
             }
-        if (nearest != null)
-        {
-            map.Known[nearest.Island] = true;
-#if CLIENT
-            map.Seeds.Add((nearest,nearest.Closest(nearest.Region.ToLocal(origin))));
-#endif
-        }
+        if (nearest != null) { Seed(nearest,origin,project:true); }
         return map;
     }
 

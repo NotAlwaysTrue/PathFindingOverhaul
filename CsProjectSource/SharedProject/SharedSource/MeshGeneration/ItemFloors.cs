@@ -47,9 +47,15 @@ internal sealed partial class Region
     private Dictionary<FloorCondition,Paths64>? floorMasks;
     private Paths64? fixedBands;
 
-    private void TrackFloor(Path64 band, FloorCondition? condition)
+    private void AddWalkBand(Path64 band, NavTag tag, RoomGeometry room, int index,
+        Paths64 allowed, Dictionary<NavTag,Paths64> layers)
     {
-        if (condition is not { } rule) { (fixedBands ??= []).Add(band); return; }
+        allowed.Add(band);
+        if (!layers.TryGetValue(tag,out var layer)) { layers.Add(tag,layer = []); }
+        layer.Add(band);
+
+        if (room.Conditions == null) { return; }
+        if (room.Condition(index) is not { } rule) { (fixedBands ??= []).Add(band); return; }
         floorMasks ??= [];
         if (!floorMasks.TryGetValue(rule,out var mask)) { floorMasks.Add(rule,mask = []); }
         mask.Add(band);
@@ -57,10 +63,10 @@ internal sealed partial class Region
 
     // Split only where the required contact changes. Permanent ground always
     // wins, including a platform crossing an operable hatch.
-    private void SplitFloors(Paths64 area, NavTag tags, Action<Paths64,NavTag,FloorCondition[]?> emit)
+    private void SplitFloors(Paths64 area, NavTag tags, (FloorCondition,Paths64,Rect64)[]? masks,
+        Action<Paths64,NavTag,FloorCondition[]?> emit)
     {
-        if (floorMasks == null || (tags & NavTag.Walk) == 0) { emit(area,tags,null); return; }
-        var masks = floorMasks.Select(pair => (pair.Key,pair.Value,Bounds:Clipper.GetBounds(pair.Value))).ToArray();
+        if (masks == null || (tags & NavTag.Walk) == 0) { emit(area,tags,null); return; }
         if (fixedBands != null)
         {
             emit(Clipper.Intersect(area,fixedBands,FillRule.NonZero),tags,null);

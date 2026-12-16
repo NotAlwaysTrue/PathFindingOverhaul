@@ -33,10 +33,11 @@ public sealed partial class PathFindingOverhaul
             {
                 if (!GameMain.Server.ConnectedClients.Contains(client) || !Authorized(client))
                 { subscriptions.Remove(client); continue; }
-                Network.SendToClient(client, DebugHeader.Route, DebugRoutes.Snapshot(selection));
-                if (Entity.FindEntityByID(selection.Target) is Character c && !c.IsDead)
+                var entity = Entity.FindEntityByID(selection.Target);
+                Network.SendToClient(client, DebugHeader.Route, DebugRoutes.Snapshot(selection,entity));
+                if (entity is Character c && !c.IsDead)
                 { Network.SendToClient(client,DebugHeader.Local,LocalDiagnostics.Capture(selection,c)); }
-                if (Entity.FindEntityByID(selection.Target) == null) { subscriptions.Remove(client); }
+                if (entity == null) { subscriptions.Remove(client); }
             }
         }
     }

@@ -233,16 +233,17 @@ internal sealed partial class Region
             // Each patch has a uniform set of tags. Split only at tag changes,
             // never at every individual fixture or internal triangle edge.
             var masks = layers.ToArray();
+            var floorBounds = floorMasks?.Select(pair => (pair.Key,pair.Value,Clipper.GetBounds(pair.Value))).ToArray();
             Partition(free,baseTags,0);
             void Partition(Paths64 area, NavTag tags, int index)
             {
                 if (area.Count == 0) { return; }
-                if (index == masks.Length) { SplitFloors(area,tags,AddTriangles); return; }
+                if (index == masks.Length) { SplitFloors(area,tags,floorBounds,AddTriangles); return; }
                 var (tag,mask) = masks[index];
                 if (tags == NavTag.None && index == masks.Length - 1)
                 {
                     // Only rooms derive their free space from the union of the masks.
-                    SplitFloors(area,tag,AddTriangles);
+                    SplitFloors(area,tag,floorBounds,AddTriangles);
                     return;
                 }
                 Partition(Clipper.Intersect(area,mask,FillRule.NonZero),tags | tag,index+1);
@@ -596,7 +597,6 @@ internal sealed partial class Region
         var r = h.Rect;
         float bottom = r.Y - r.Height;
         var room = new RoomGeometry(r,water);
-        var floors = new List<Portal>();
         var candidates = new List<(Portal Edge, Structure? Platform, ushort Owner, FloorSource? Source)>();
         var treads = new List<(Structure Stair,Portal Surface)>();
         // Capture once, including floors below a Hull seam and the ends of split staircases.
@@ -706,20 +706,18 @@ internal sealed partial class Region
             var key = (run.A.X,run.B.X,platform,source);
             if (seen.TryGetValue(key,out int index))
             {
-                var prior = floors[index];
+                var prior = room.Supports[index].Line;
                 if (Math.Abs(prior.A.Y-run.A.Y) <= 1 && Math.Abs(prior.B.Y-run.B.Y) <= 1)
                 {
                     if (run.Middle.Y > prior.Middle.Y)
                     {
-                        floors[index] = run;
                         room.Supports[index] = (run,null,platform,float.PositiveInfinity);
                     }
                     return;
                 }
             }
-            seen[key] = floors.Count;
-            room.Require(floors.Count,source);
-            floors.Add(run);
+            seen[key] = room.Supports.Count;
+            room.Require(room.Supports.Count,source);
             room.Supports.Add((run,null,platform,float.PositiveInfinity));
         }
         foreach (var (edge,platform,owner,source) in candidates)
@@ -752,6 +750,7 @@ internal sealed partial class Region
             }
             if (rejected != null && x < edge.B.X) { rejected(Slice(edge,x,edge.B.X),owner); }
         }
+        // Synthetic supports must never become inputs to later seams or landings.
         room.PhysicalCount = room.Supports.Count;
         // A ladder can end over a steep hull bevel, just short of the flat
         // deck. Allow a short step at the foot only.
@@ -761,9 +760,9 @@ internal sealed partial class Region
             var item = ladder.Item;
             float x = item.Position.X;
             float foot = item.Rect.Y - item.Rect.Height;
-            for (int i=0; i<floors.Count; i++)
+            for (int i=0; i<room.PhysicalCount; i++)
             {
-                var floor = floors[i];
+                var floor = room.Supports[i].Line;
                 if (x >= floor.A.X && x <= floor.B.X) { continue; }
                 var edge = x < floor.A.X ? floor.A : floor.B;
                 if (Math.Abs(edge.X - x) > 32 || Math.Abs(edge.Y - foot) > 32) { continue; }
@@ -775,12 +774,12 @@ internal sealed partial class Region
         // Adjacent deck sections can have a small lip or a narrow break between
         // their fixtures. Join their standing bands over one step; clipping below
         // still removes the character footprint wherever a solid wall intervenes.
-        for (int i=0; i<floors.Count; i++)
+        for (int i=0; i<room.PhysicalCount; i++)
         {
-            var leftFloor = floors[i];
-            for (int j=0; j<floors.Count; j++)
+            var leftFloor = room.Supports[i].Line;
+            for (int j=0; j<room.PhysicalCount; j++)
             {
-                var rightFloor = floors[j];
+                var rightFloor = room.Supports[j].Line;
                 if (rightFloor.B.X <= leftFloor.B.X || rightFloor.A.X <= leftFloor.A.X) { continue; }
                 float gap = rightFloor.A.X - leftFloor.B.X;
                 if (gap is < -32 or > MaxHorizontalSeamGap) { continue; }
@@ -808,9 +807,9 @@ internal sealed partial class Region
             // both surfaces can overlap horizontally. Clip against solids below.
             foreach (var (end,side) in new[]{(surface.A,-1),(surface.B,1)})
             {
-                for (int i=0; i<floors.Count; i++)
+                for (int i=0; i<room.PhysicalCount; i++)
                 {
-                    var floor = floors[i];
+                    var floor = room.Supports[i].Line;
                     float x = Math.Clamp(end.X + side * 32, floor.A.X, floor.B.X);
                     float dx = (x-end.X)*side;
                     if (dx < 0 || dx > 48) { continue; }
@@ -864,15 +863,7 @@ internal sealed partial class Region
             if (ExteriorObstacles.SweepBounds(solid.Points,a,b,new(0,1,0,height),out var span,0.01f))
             { cuts.Add(span); }
         }
-        if (cuts.Count == 0) { result.Add(line); return; }
-        cuts.Sort();
-        float start = 0;
-        foreach (var (lo,hi) in cuts)
-        {
-            if (lo > start) { result.Add(new(Vector2.Lerp(line.A,line.B,start),Vector2.Lerp(line.A,line.B,lo))); }
-            start = Math.Max(start,hi);
-        }
-        if (start < 1) { result.Add(new(Vector2.Lerp(line.A,line.B,start),line.B)); }
+        AddFreeSpans(line,cuts,result);
     }
 
     private Paths64 Indoor(RoomGeometry room, Dictionary<NavTag, Paths64> layers)
@@ -902,15 +893,11 @@ internal sealed partial class Region
             if (b.X <= a.X || a.Y > maxY) { return; }
             if (stair != null) { StairRuns.Add((stair,run.Offset(bakeOffset))); }
             if (platform != null) { (Platforms ??= []).Add((run.Offset(bakeOffset),platform)); }
-            var up = new Vector2(0,stair == null ? WalkBandHalfHeight : 14);
-            if (Math.Min(a.Y,b.Y) - up.Y >= r.Y || Math.Max(a.Y,b.Y) + up.Y <= bottom) { return; }
-            var band = WalkBand(run,stair != null);
-            allowed.Add(band);
-            if (room.Conditions != null) { TrackFloor(band,room.Condition(index)); }
+            float halfHeight = stair == null ? WalkBandHalfHeight : StairHalfHeight;
+            if (Math.Min(a.Y,b.Y) - halfHeight >= r.Y || Math.Max(a.Y,b.Y) + halfHeight <= bottom) { return; }
             var tag = NavTag.Walk | (stair != null ? NavTag.Stairs :
                 platform != null ? NavTag.Platform : NavTag.Floor);
-            if (!layers.TryGetValue(tag,out var mask)) { layers.Add(tag,mask = []); }
-            mask.Add(band);
+            AddWalkBand(WalkBand(run,stair != null),tag,room,index,allowed,layers);
         }
         if (room.Ladders.Count > 0) { layers.Add(NavTag.Climb,room.Ladders); }
         if (room.Water is float surface)

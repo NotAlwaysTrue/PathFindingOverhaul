@@ -1,4 +1,3 @@
-using Barotrauma;
 using Clipper2Lib;
 using Microsoft.Xna.Framework;
 

@@ -64,6 +64,7 @@ internal sealed partial class NavigationWorld
 
     internal void Clear()
     {
+        ClearActorReachability();
         foreach (var entry in regions.Values) { entry.Mesh.Obsolete = true; }
         QueryRevision++;
         regions.Clear();
@@ -202,6 +203,7 @@ internal sealed partial class NavigationWorld
     internal bool Reachable(Face face, AgentShape shape)
     {
         if (face.Region.Obsolete || !face.Allows(shape)) { return false; }
+        if (shape.Actor != null) { return ReachableFromActor(face,shape); }
         if (level == null && !IsEditorTest) { return true; }
         var origins = Reachability(shape);
         if (frozen && face.Region.RequiresDockingAccess && !origins.Known.GetValueOrDefault(face.Island) &&
@@ -218,7 +220,9 @@ internal sealed partial class NavigationWorld
             reconnected?.Contains(face.Island) == true || Instance.ReachedFromStart(face.Island,origins);
     }
 
-    internal DockAccess DockingAccess(AgentShape shape) => frozen && shape.Character
+    // Docking/spawn exclusions apply to unowned queries. A live search
+    // proves each crossing from its own source, including isolated rooms.
+    internal DockAccess DockingAccess(AgentShape shape) => frozen && shape.Character && shape.Actor == null
         ? new(Reachability(shape), ReconnectedVesselRooms(shape)) : default;
 
     internal IEnumerable<Face> AvailableFaces(Region region,AgentShape shape)
@@ -342,12 +346,7 @@ internal sealed partial class NavigationWorld
         if (key.Hull is Hull h)
         {
             hash.Add(h.Rect);
-            if (includeWater)
-            {
-                hash.Add((int)Math.Floor((h.Surface - h.Rect.Y) / 12));
-                hash.Add(h.WaterVolume > 0);
-                hash.Add(h.WaterPercentage > 99);
-            }
+            if (includeWater) { AddWaterState(ref hash,h); }
             foreach (var g in h.ConnectedGaps)
             {
                 hash.Add(g.ID);
@@ -561,9 +560,9 @@ internal sealed partial class NavigationWorld
                     (region.RequiresDockingAccess || HiddenInteriorDoor(gap))
                     ? DockingOpening(gap,gapWidth,shape) : Usable(gap,gapWidth,shape,ignoreDoorAccess);
                 if (!usable) { continue; }
-                Hull from = upstream ? gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) ?? hull : hull;
-                if (gap.IsRoomToRoom && gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) is Hull peer &&
-                    peer.Submarine == hull.Submarine)
+                var peer = upstream || gap.IsRoomToRoom ? gap.linkedTo.OfType<Hull>().FirstOrDefault(h => h != hull) : null;
+                Hull from = upstream ? peer ?? hull : hull;
+                if (gap.IsRoomToRoom && peer != null && peer.Submarine == hull.Submarine)
                 {
                     foreach (var band in PassageOverlaps(face,gap,Neighbor(RegionKey.Room(peer))))
                     {
