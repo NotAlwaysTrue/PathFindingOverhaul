@@ -347,7 +347,7 @@ internal static partial class Navigator
         {
             var region = new Region(new(null,i,0), default, empty:true);
             var face = new Face(region, Vector2.Zero, Vector2.UnitX, Vector2.UnitY, NavTag.Walk);
-            buffers.Open.Enqueue(i, -i);
+            buffers.Open.Enqueue(i, new(-i));
             buffers.Visits.Add(default);
             buffers.Bounds.Add(default);
             buffers.Exits.Add(default);
@@ -782,9 +782,24 @@ internal static partial class Navigator
             customPredicate: f => r.Key.Hull == null || f.Body.UserData is Structure { IsPlatform: false, StairDirection: Direction.None }) == null;
     }
 
+    // A speculative shortcut must not add an extra door to clear just to
+    // save walking time. Keep the count separate from travel cost so it
+    // also orders competing labels at a merge, regardless of route length.
+    private readonly record struct SearchCost(float Travel, int Doors = 0) : IComparable<SearchCost>
+    {
+        internal static readonly SearchCost Infinity = new(float.PositiveInfinity,int.MaxValue);
+        public int CompareTo(SearchCost other) =>
+            Doors == other.Doors ? Travel.CompareTo(other.Travel) : Doors.CompareTo(other.Doors);
+        public static SearchCost operator +(SearchCost cost, float travel) => new(cost.Travel + travel,cost.Doors);
+        public static bool operator <(SearchCost a, SearchCost b) => a.CompareTo(b) < 0;
+        public static bool operator >(SearchCost a, SearchCost b) => a.CompareTo(b) > 0;
+        public static bool operator <=(SearchCost a, SearchCost b) => a.CompareTo(b) <= 0;
+        public static bool operator >=(SearchCost a, SearchCost b) => a.CompareTo(b) >= 0;
+    }
+
     // Parents and crossings are indices into this search's append-only lists.
     // A cheaper label must not overwrite a parent already used by another path.
-    private readonly record struct Visit(Face Face, RoutePoint Node, float G, int Parent, int Exit, Door? BlockedDoor = null);
+    private readonly record struct Visit(Face Face, RoutePoint Node, SearchCost G, int Parent, int Exit, Door? BlockedDoor = null);
 
     private readonly record struct ExitBounds(int Label, float Crossing, float Remaining);
     private readonly record struct ExitRange(int Start, int End, Region.ClearBox Clear);
@@ -796,11 +811,11 @@ internal static partial class Navigator
         // Loading and simulation can run on different threads. Only the idle,
         // cleared buffer may transfer between them.
         private static SearchBuffers? idle;
-        internal readonly PriorityQueue<int, float> Open = new(), Alternatives = new();
+        internal readonly PriorityQueue<int, SearchCost> Open = new(), Alternatives = new();
         internal readonly List<Visit> Visits = [];
         internal readonly List<int> Trail = [];
         internal readonly Dictionary<(Face, Vector2, Gap?), int> Labels = new();
-        internal readonly List<float> Best = [];
+        internal readonly List<SearchCost> Best = [];
         internal readonly List<ExitBounds> Bounds = [];
         internal readonly Dictionary<Face, ExitRange> Ranges = new();
         internal readonly List<Crossing> Exits = [], Clipped = [];
@@ -1171,7 +1186,7 @@ internal static partial class Navigator
         var budget = policy.Budget;
         if (budget.Exhausted) { return direct ?? NoPath(budget.Failure); }
         int finish = -1;
-        float finalCost = direct?.Cost ?? float.PositiveInfinity;
+        var bestFinish = direct == null ? SearchCost.Infinity : new SearchCost(direct.Cost);
         var targetFrame = dst.Region.Key.Frame;
         bool preferVessel = home != null && src.Region.Key.Frame == home && targetFrame != null && (targetFrame == home || home.IsConnectedTo(targetFrame));
         var corridor = preferVessel ? null : NavigationWorld.Instance.Corridor(src.Region.Key,dst.Region.Key,shape,policy.GapWidth,start,end,
@@ -1193,9 +1208,9 @@ internal static partial class Navigator
         var alternatives = buffers.Alternatives;
         var best = buffers.Best;
         var visits = buffers.Visits;
-        visits.Add(new(source.Face, src, 0, -1, -1));
+        visits.Add(new(source.Face, src, default, -1, -1));
         buffers.Labels.Add((source.Face,src.World,src.Gap),0);
-        best.Add(0);
+        best.Add(default);
         var crossings = buffers.Ranges;
         // Exits are fully materialized for one face before the next expansion.
         var parts = buffers.Parts;
@@ -1204,8 +1219,8 @@ internal static partial class Navigator
         var incoming = dst.Region.IncomingFaces;
         bool checkEntries = incoming != null && src.Region == dst.Region && policy.CanBoundEntries &&
             NavigationWorld.Instance.HasOnlyBakedEntrances(dst.Region);
-        float entryBound = float.PositiveInfinity;
-        open.Enqueue(0,policy.MinimumTravelCost(source.Point,target.Point));
+        var entryBound = SearchCost.Infinity;
+        open.Enqueue(0,new(policy.MinimumTravelCost(source.Point,target.Point)));
         Explore(open, true);
         // The guide is only an ordering hint. Restore ordinary A* priorities
         // before comparing any remaining detours with the first complete path.
@@ -1399,7 +1414,7 @@ internal static partial class Navigator
                 ref readonly var c = ref CollectionsMarshal.AsSpan(output)[i];
                 ref int label = ref CollectionsMarshal.GetValueRefOrAddDefault(buffers.Labels,
                     (c.To,c.Landing,c.ArrivalGap ?? c.Gap),out bool known);
-                if (!known) { label = best.Count; best.Add(float.PositiveInfinity); }
+                if (!known) { label = best.Count; best.Add(SearchCost.Infinity); }
                 buffers.Bounds.Add(new(label,policy.MinimumTravelCost(c.Via,c.Landing),
                     policy.MinimumTravelCost(c.Landing,target.Point)));
             }
@@ -1415,28 +1430,29 @@ internal static partial class Navigator
         // Every detour must return through one of these exact landing states.
         // Once all have labels, a more expensive prefix cannot improve any of
         // them, even if the rest of the detour were free.
-        float EntryBound()
+        SearchCost EntryBound()
         {
-            float bound = 0;
+            SearchCost bound = default;
             foreach (var face in incoming!)
             {
                 if (!face.Allows(shape) || !access.Allows(face)) { continue; }
-                if (!crossings.TryGetValue(face,out var range)) { return float.PositiveInfinity; }
+                if (!crossings.TryGetValue(face,out var range)) { return SearchCost.Infinity; }
                 for (int i = range.Start; i < range.End; i++)
                 {
                     var c = buffers.Exits[i];
                     if (c.To.Region != dst.Region) { continue; }
-                    bound = Math.Max(bound,best[buffers.Bounds[i].Label]);
+                    var cost = best[buffers.Bounds[i].Label];
+                    if (cost > bound) { bound = cost; }
                 }
             }
             return bound;
         }
 
-        void Explore(PriorityQueue<int,float> queue, bool preferCorridor)
+        void Explore(PriorityQueue<int,SearchCost> queue, bool preferCorridor)
         {
-            while (queue.TryDequeue(out int current, out float priority))
+            while (queue.TryDequeue(out int current, out var priority))
             {
-                if (priority >= finalCost) { break; }
+                if (priority >= bestFinish) { break; }
                 var v = visits[current];
                 if (v.Exit >= 0 && v.G != best[buffers.Bounds[v.Exit].Label]) { continue; }
                 if (v.Face.Region != dst.Region && v.G >= entryBound) { continue; }
@@ -1444,24 +1460,24 @@ internal static partial class Navigator
                 if (canSegment && preferCorridor && CanHandOff(v))
                 {
                     finish = current;
-                    finalCost = v.G;
+                    bestFinish = v.G;
                     dst = v.Node;
                     partial = true;
                     break;
                 }
                 if (v.Face == target.Face)
                 {
-                    float cost = v.Face.Region.Blocked(v.Node.World,dst.World,shape,v.Face.Mode) ||
+                    var cost = v.Face.Region.Blocked(v.Node.World,dst.World,shape,v.Face.Mode) ||
                         ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,dst.World,shape)
-                        ? float.PositiveInfinity : v.G + policy.Step(v.Node, dst);
-                    if (cost < finalCost) { finish = current; finalCost = cost; }
+                        ? SearchCost.Infinity : v.G + policy.Step(v.Node, dst);
+                    if (float.IsFinite(cost.Travel) && cost < bestFinish) { finish = current; bestFinish = cost; }
                     if (guided && preferCorridor && finish >= 0)
                     {
                         // There may be a safer final approach within the target face.
                         alternatives.Enqueue(current,v.G + buffers.Bounds[v.Exit].Remaining);
                         break;
                     }
-                    if (v.G >= finalCost) { continue; }
+                    if (v.G >= bestFinish) { continue; }
                 }
                 if (!crossings.TryGetValue(v.Face, out var exits))
                 {
@@ -1481,12 +1497,12 @@ internal static partial class Navigator
                 for (int index = exits.Start; index < exits.End; index++)
                 {
                     ref readonly var bounds = ref boundSpan[index];
-                    ref float knownCost = ref costs[bounds.Label];
+                    ref var knownCost = ref costs[bounds.Label];
                     if (knownCost <= v.G) { continue; }
                     ref readonly var c = ref exitSpan[index];
                     var crossingPoint = c.Via;
-                    float lowerBound = v.G + policy.ApproachBound(v.Node,crossingPoint) + bounds.Crossing;
-                    if (lowerBound + bounds.Remaining >= finalCost || knownCost <= lowerBound) { continue; }
+                    var lowerBound = v.G + policy.ApproachBound(v.Node,crossingPoint) + bounds.Crossing;
+                    if (lowerBound + bounds.Remaining >= bestFinish || knownCost <= lowerBound) { continue; }
                     if (!c.To.Allows(shape) || !access.Allows(c.To) && c.To.Island != source.Face.Island) { continue; }
                     RoutePoint via = new(v.Face.Region, crossingPoint, c.Gap);
                     RoutePoint landing = new(c.To.Region, c.Landing, c.ArrivalGap ?? c.Gap);
@@ -1519,8 +1535,8 @@ internal static partial class Navigator
                         crossing = float.IsFinite(step) && via != landing
                             ? policy.Step(via,landing,v.Node,ignoreDoorAccess:true) : 0;
                     }
-                    float score = v.G + step + crossing;
-                    if (!float.IsFinite(score) || knownCost <= score) { continue; }
+                    var score = new SearchCost(v.G.Travel + step + crossing, v.G.Doors + (blockedDoor == null ? 0 : 1));
+                    if (!float.IsFinite(score.Travel) || knownCost <= score) { continue; }
                     knownCost = score;
                     int next = visits.Count;
                     visits.Add(new(c.To, landing, score, current, index, blockedDoor));
@@ -1541,7 +1557,7 @@ internal static partial class Navigator
                 if (checkEntries && incoming!.Contains(v.Face))
                 {
                     entryBound = EntryBound();
-                    checkEntries = !float.IsFinite(entryBound);
+                    checkEntries = !float.IsFinite(entryBound.Travel);
                 }
             }
         }
@@ -1561,14 +1577,14 @@ internal static partial class Navigator
         }
         trail.Reverse();
         var last = visits[finish];
-        if (terminalDoor != null) { finalCost = last.G + policy.Step(last.Node,dst); }
+        float finalCost = terminalDoor == null ? bestFinish.Travel : last.G.Travel + policy.Step(last.Node,dst);
         // The vanilla public Cost accumulates F along the parent chain. Consumers use
         // its scale for path-switch hysteresis; geometric length is a separate property.
         double accumulated = 0;
         foreach (int i in trail)
         {
             var v = visits[i];
-            accumulated += v.G + policy.MinimumTravelCost(v.Node.World,dst.World);
+            accumulated += v.G.Travel + policy.MinimumTravelCost(v.Node.World,dst.World);
         }
         var result = new SteeringPath { Cost = finalCost + (float)accumulated };
         Dictionary<WayPoint, PlatformDrop>? platformDrops = null;

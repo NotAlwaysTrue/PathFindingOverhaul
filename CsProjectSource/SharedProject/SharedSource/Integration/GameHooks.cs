@@ -594,6 +594,12 @@ internal static class ObstacleSteering
             else { RouteInvalidation.Discard(steering); }
             return true;
         }
+        // The leader can move between path refreshes. Pause tool use until
+        // the next check above confirms the approach for the new position.
+        // A stale destination says nothing about whether this door can open.
+        if (move.Target is { } goal && goal is not Entity { Removed: true } &&
+            Vector2.DistanceSquared(steering.character.GetRelativeSimPosition(goal),steering.currentTargetPos) > 0.04f * 0.04f)
+        { return true; }
         if (!CanClear(steering,move,route) ||
             !attempt.Tool.Operate(steering.character,route,now,out bool progress))
         {
@@ -616,8 +622,7 @@ internal static class ObstacleSteering
             !actor.IsBot || actor.Removed || actor.IsDead || !actor.CanInteract || actor.IsClimbing ||
             actor.IsIncapacitated || !actor.CanMove || actor.BothHandsDisabled || actor.IsRagdolled ||
             objective is not AIObjectiveGoTo { Abandon: false, IsCompleted: false, Target: { } target } ||
-            target is Entity { Removed: true } || target == door?.Item || target == door?.LinkedGap ||
-            Vector2.DistanceSquared(actor.GetRelativeSimPosition(target),steering.currentTargetPos) > 0.04f * 0.04f)
+            target is Entity { Removed: true } || target == door?.Item || target == door?.LinkedGap)
         { return false; }
 
         if (route.BlockedWall is { } w) { return target != w.Barrier && w.Intact && w.InReach(actor); }
