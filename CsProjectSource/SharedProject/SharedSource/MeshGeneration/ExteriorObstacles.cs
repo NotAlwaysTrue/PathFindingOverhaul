@@ -16,7 +16,7 @@ internal sealed class ExteriorObstacles
     private static readonly Dictionary<Submarine, ExteriorObstacles> cache = new();
     private static ExteriorObstacles[] mobile = [];
     private static readonly HashSet<Submarine> fixedScenes = new();
-    private readonly Dictionary<(int, int), List<Vector2[]>> buckets = new();
+    private readonly Dictionary<(int, int), List<(Vector2[] Points, bool Platform)>> buckets = new();
     private Vector2 min = new(float.PositiveInfinity), max = new(float.NegativeInfinity);
     private readonly Submarine sub;
 
@@ -37,12 +37,12 @@ internal sealed class ExteriorObstacles
             max = Vector2.Max(max,new(rect.Right,rect.Y));
             if (!wall.HasBody) { continue; }
             foreach (var (body,polygon) in MeshMath.SolidPolygons(wall))
-            { Index(MeshMath.WorldVertices(body,polygon)); }
+            { Index(MeshMath.WorldVertices(body,polygon),wall.IsPlatform); }
         }
     }
 
     private static int Bucket(float p) => (int)Math.Floor(p / RegionKey.TileSize);
-    private void Index(Vector2[] vertices)
+    private void Index(Vector2[] vertices, bool platform = false)
     {
         if (vertices.Length < 3) { return; }
         var lo = vertices[0]; var hi = lo;
@@ -53,7 +53,7 @@ internal sealed class ExteriorObstacles
             for (int y = bottom; y <= top; y++)
             {
                 if (!buckets.TryGetValue((x, y), out var list)) { buckets[(x, y)] = list = []; }
-                list.Add(vertices);
+                list.Add((vertices,platform));
             }
     }
 
@@ -84,8 +84,10 @@ internal sealed class ExteriorObstacles
         var solid=new Paths64();
         // Support exposure uses the actual hull, before inflating it for a vessel.
         physical = shape.Low == Vector2.Zero && shape.High == Vector2.Zero ? solid : new Paths64();
-        foreach (var polygon in outline.buckets.Values.SelectMany(b=>b).Distinct())
+        foreach (var (polygon,platform) in outline.buckets.Values.SelectMany(b=>b).Distinct())
         {
+            // Ragdoll ignores one-way platforms while the character is outside a hull.
+            if (shape.Character && platform) { continue; }
             solid.Add(MeshMath.Expand(polygon,shape.Low,shape.High));
             if (physical != solid) { physical.Add(MeshMath.Expand(polygon,Vector2.Zero,Vector2.Zero)); }
         }
@@ -232,8 +234,8 @@ internal sealed class ExteriorObstacles
             for (int x=Bucket(lo.X-offset.X); x<=Bucket(hi.X-offset.X); x++)
                 for (int y=Bucket(lo.Y-offset.Y); y<=Bucket(hi.Y-offset.Y); y++)
                     if (outline.buckets.TryGetValue((x,y),out var candidates))
-                        foreach (var poly in candidates)
-                        { if (seen.Add(poly)) { Add(poly.Select(p => p+offset)); } }
+                        foreach (var (poly,platform) in candidates)
+                        { if ((!shape.Character || !platform) && seen.Add(poly)) { Add(poly.Select(p => p+offset)); } }
         }
         return result;
     }
@@ -323,8 +325,9 @@ internal sealed class ExteriorObstacles
                 for (int y=Bucket(lo.Y-offset.Y);y<=top;y++)
                     if (outline.buckets.TryGetValue((x,y),out var polygons))
                     {
-                        foreach (var polygon in polygons)
+                        foreach (var (polygon,platform) in polygons)
                         {
+                            if (shape.Character && platform) { continue; }
                             if (!SweptBoxIntersects(polygon,a-offset,b-offset,shape,out var interval)) { continue; }
                             if (spans == null) { return vessel; }
                             spans.Add(interval);
@@ -409,9 +412,9 @@ internal sealed class ExteriorObstacles
                 for (int y = Bucket(lo.Y); y <= Bucket(hi.Y); y++)
                 {
                     if (!outline.buckets.TryGetValue((x, y), out var local)) { continue; }
-                    foreach (var points in local)
+                    foreach (var (points,platform) in local)
                     {
-                        if (seen.Add(points)) { blocked.Add(MeshMath.Expand(points.Select(p => p + offset), shape.Low, shape.High)); }
+                        if ((!shape.Character || !platform) && seen.Add(points)) { blocked.Add(MeshMath.Expand(points.Select(p => p + offset), shape.Low, shape.High)); }
                     }
                 }
         }

@@ -656,7 +656,8 @@ internal static class Navigator
         var water = world.OpenWaterKey(p,shape);
         if (water == tried) { return Project(RegionKey.Ocean(p)); }
         var bestWater = Project(water);
-        return preferred != null && water.IsShell && bestWater.Face == null ? Project(RegionKey.Ocean(p)) : bestWater;
+        // A shell projection can fail the caller's filters even without a preferred vessel.
+        return water.IsShell && bestWater.Face == null ? Project(RegionKey.Ocean(p)) : bestWater;
 
         (Face? Face,Vector2 Point) Project(RegionKey key, Vector2? inset = null)
         {

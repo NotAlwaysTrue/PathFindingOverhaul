@@ -75,6 +75,10 @@ internal static class ExteriorTaskRoutes
             rescue.Target == patient && rescue.goToObjective == move;
         if (!mayLeave || source == null) { return mayLeave; }
 
+        // A path point can be attached to a vessel for movement while lying in open water.
+        if (move.AllowGoingOutside && target is WayPoint { CurrentHull: null, ConnectedGap: null } point &&
+            Hull.FindHull(point.WorldPosition) == null) { return true; }
+
         // A wall, leak or hatch may be centered outside its room.
         var destination = target.Submarine ?? Hull.FindHull(target.WorldPosition)?.Submarine;
         return destination == null || !DockingRoute.CanTraverse(source, destination, move.character);
