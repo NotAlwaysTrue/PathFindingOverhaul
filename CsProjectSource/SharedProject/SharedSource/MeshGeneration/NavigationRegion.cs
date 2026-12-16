@@ -165,24 +165,6 @@ internal sealed partial class Region
     private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches;
     internal bool SwitchesChanged => switches.Any(s => s.Component.Item.Removed || s.Component.ColliderEnabled != s.Enabled);
     internal bool Obsolete;
-    private readonly Dictionary<(int, int, Level.Cave?), Level.Tunnel?> tunnels = new();
-    internal Level.Tunnel? TunnelAt(Level level, Vector2 world, Level.Cave? cave)
-    {
-        var key = ((int)Math.Floor(world.X / 512), (int)Math.Floor(world.Y / 512), cave);
-        if (tunnels.TryGetValue(key, out var found)) { return found; }
-        Vector2 sample = new(key.Item1 * 512 + 256, key.Item2 * 512 + 256);
-        float best = float.PositiveInfinity;
-        foreach (var tunnel in cave?.Tunnels ?? level.Tunnels)
-        {
-            for (int i = 1; i < tunnel.Nodes.Count; i++)
-            {
-                var a = tunnel.Nodes[i - 1]; var b = tunnel.Nodes[i];
-                float d = Vector2.DistanceSquared(sample, MeshMath.Closest(new(a.X, a.Y), new(b.X, b.Y), sample));
-                if (d < best) { best = d; found = tunnel; }
-            }
-        }
-        return tunnels[key] = found;
-    }
     internal readonly bool FixedRoom;
     private readonly Vector2 bakeOffset;
 #if CLIENT
@@ -742,14 +724,18 @@ internal sealed partial class Region
         void AddBody(Body? body, SelectiveColliderComponent? selective = null)
         {
             if (body == null) { return; }
+            // At round preparation the component may not have run its first
+            // Update yet. Bake the transform it will use in the item's frame.
+            Vector2 WorldPoint(Vector2 point) => selective == null ? body.GetWorldPoint(point) :
+                selective.Item.SimPosition + Vector2.Transform(point,Matrix.CreateRotationZ(selective.Item.Rotation));
             foreach (var fixture in body.FixtureList)
             {
                 if (fixture.IsSensor || (fixture.CollidesWith & Physics.CollisionCharacter) == 0) { continue; }
                 IEnumerable<Vector2> points;
-                if (fixture.Shape is PolygonShape polygon) { points = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(body.GetWorldPoint(v))); }
+                if (fixture.Shape is PolygonShape polygon) { points = polygon.Vertices.Select(v => ConvertUnits.ToDisplayUnits(WorldPoint(v))); }
                 else if (fixture.Shape is CircleShape circle)
                 {
-                    var center = ConvertUnits.ToDisplayUnits(body.GetWorldPoint(circle.Position));
+                    var center = ConvertUnits.ToDisplayUnits(WorldPoint(circle.Position));
                     float radius = ConvertUnits.ToDisplayUnits(circle.Radius) / MathF.Cos(MathF.PI / 16);
                     points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
                 }

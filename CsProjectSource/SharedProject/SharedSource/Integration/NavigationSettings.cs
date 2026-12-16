@@ -15,7 +15,7 @@ internal static class NavigationSettings
     {
         if (GameMain.NetworkMember == null) { return true; }
         // Only order selection can change without rebuilding the round's navigation state.
-        if (GameMain.NetworkMember.GameStarted && setting is not OrderScoreSetting) { return false; }
+        if (GameMain.NetworkMember.GameStarted && setting != orderScore) { return false; }
 #if SERVER
         return client == null || client.Connection == GameMain.Server?.OwnerConnection ||
             client.HasPermission(ClientPermissions.ManageSettings);
@@ -24,16 +24,20 @@ internal static class NavigationSettings
 #endif
     }
 
-    private sealed class OrderScoreSetting : IntSetting
+    private sealed class NumberSetting : IntSetting
     {
-        internal OrderScoreSetting() : base((SettingPrefix + "OrderScore").ToIdentifier(), 75, "Crew Order Score (-1 to 110)")
+        internal NumberSetting(string key, int initial, int min, int max, string label, string description)
+            : base((SettingPrefix + key).ToIdentifier(), initial, label)
         {
             ShowInUI = true;
-            Range = new(-1, 110);
+            Range = new(min, max);
             SyncMode = SettingSyncMode.ServerAuthority;
             IsAllowedToSet = CanEdit;
-            ToolTip = "Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.";
+            ToolTip = description;
         }
+
+        // XML and network input can bypass the UI limits.
+        internal int BoundedValue => Math.Clamp(Value, Range.X, Range.Y);
 
 #if CLIENT
         public override void CreateUI()
@@ -85,7 +89,13 @@ internal static class NavigationSettings
         "Let swimming crew and creatures steer around obstacles and each other, spread out when following and swim in formation.");
     private static readonly Feature crew = new("Crew", "Crew AI Improvements",
         "Improve outdoor tasks, reactor selection and repair positions. Stuck crew call for help and try ragdolling to get free.");
-    private static readonly OrderScoreSetting orderScore = new();
+    private static readonly Feature clearObstacles = new("ClearObstacles", "Crew Can Break Doors and Walls",
+        "With Crew AI Improvements enabled, bots may use a carried cutter and its supplies to clear blocking doors, walls, ice and breakable objects when no route is found. This includes their own submarine.");
+    private static readonly NumberSetting breakTime = new("ObstacleBreakSeconds", 20, 1, 120,
+        "Maximum Obstacle Breaking Time (seconds)",
+        "Allow 1 to 120 seconds per obstacle and task, starting with the first damage. Waiting for a door does not count. All sections of a wall share the same limit." + TimingHint);
+    private static readonly NumberSetting orderScore = new("OrderScore", 75, -1, 110, "Crew Order Score (-1 to 110)",
+        "Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.");
     private static readonly Feature creatures = new("Creatures", "Creature Pathfinding",
         "Use NavMesh routes for creatures indoors and when roaming, pursuing targets or fleeing in open water.");
     private static readonly Feature autopilot = new("Autopilot", "Autopilot Pathfinding",
@@ -93,7 +103,7 @@ internal static class NavigationSettings
 
     internal static void Register(ISettingsService service)
     {
-        foreach (var setting in new ISetting[] { core, environment, avoidance, crew, orderScore, creatures, autopilot })
+        foreach (var setting in new ISetting[] { core, environment, avoidance, crew, clearObstacles, breakTime, orderScore, creatures, autopilot })
         { service.RegisterSetting(setting); }
         service.RegisterSetting(NavigationCompilation.JitWarmup);
     }
@@ -104,11 +114,12 @@ internal static class NavigationSettings
     internal static bool Environment { get; private set; } = true;
     internal static bool Avoidance { get; private set; } = true;
     internal static bool Crew { get; private set; } = true;
+    internal static bool ClearObstacles { get; private set; } = true;
+    internal static int ObstacleBreakSeconds { get; private set; } = breakTime.BoundedValue;
     internal static bool Creatures { get; private set; } = true;
     internal static bool Autopilot { get; private set; } = true;
 
-    // IntSetting limits UI input but can also be loaded from XML or the network.
-    internal static int OrderScore => Math.Clamp(orderScore.Value, orderScore.Range.X, orderScore.Range.Y);
+    internal static int OrderScore => orderScore.BoundedValue;
 
     internal static void BeginRound()
     {
@@ -116,6 +127,8 @@ internal static class NavigationSettings
         Environment = Core && environment.Value;
         Avoidance = Core && avoidance.Value;
         Crew = Core && crew.Value;
+        ClearObstacles = Crew && clearObstacles.Value;
+        ObstacleBreakSeconds = breakTime.BoundedValue;
         Creatures = Core && creatures.Value;
         Autopilot = Core && autopilot.Value;
     }

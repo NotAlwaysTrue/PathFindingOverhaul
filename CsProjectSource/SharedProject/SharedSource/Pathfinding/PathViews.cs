@@ -56,7 +56,7 @@ internal static class PathViews
             if (hull == null)
             {
                 wp.Cave = level.Caves?.Find(c => c.Area.Contains(world));
-                wp.Tunnel = region.TunnelAt(level, world, wp.Cave);
+                if (!level.Generating) { wp.Tunnel = TunnelIndex.Find(wp.Cave?.Tunnels ?? level.Tunnels,world); }
             }
         }
         return wp;
@@ -220,6 +220,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         insidePredicate = method;
         return true;
     }
+
+    internal bool AllowsApproach(Region region, Vector2 p) => Allowed(new(region,p));
 
     private bool Allowed(RoutePoint n) => PassesFilter(n) &&
         (finder.GetSingleNodePenalty == null || finder.GetSingleNodePenalty(View(n)).HasValue);

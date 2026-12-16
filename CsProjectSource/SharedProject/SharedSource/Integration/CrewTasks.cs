@@ -16,6 +16,9 @@ internal static class ExteriorTaskRoutes
     static void Prefix(AIObjectiveGoTo __instance)
     {
         if (!NavigationSettings.Crew) { return; }
+        if (__instance.SourceObjective is AIObjectiveFixLeak repair && repair.gotoObjective == __instance)
+        { LeakRepairProgress.ApproachFloor(__instance, repair.Leak); }
+
         // HumanAIController takes the speed from the root order. Honor
         // walking on a short repair approach only while that leg is active.
         if (__instance is { ForceWalkPermanently: true, Target: OrderTarget,
@@ -257,6 +260,29 @@ internal static class OperationClaims
 internal static class LeakRepairProgress
 {
     private const float AlignmentGrace = 0.35f;
+
+    // FixLeak stops requesting a crouch while GoTo is acting. A standing
+    // shoulder can stay out of range even directly over the breach.
+    internal static void ApproachFloor(AIObjectiveGoTo move, Gap leak)
+    {
+        if (leak is not { IsHorizontal: false, Removed: false, Open: > 0 } || move.Target != leak ||
+            move.character is not { CurrentHull: { } room,
+                AnimController: HumanoidAnimController { InWater: false } anim } actor ||
+            leak.Submarine != actor.Submarine || !leak.linkedTo.Contains(room)) { return; }
+
+        var delta = actor.Position - leak.Position;
+        if (Math.Abs(delta.X) >= 100 || delta.Y <= 0 || delta.Y >= move.CloseEnough) { return; }
+        // Verify footing at the bottom rung before releasing the ladder.
+        if (actor.IsClimbing)
+        {
+            anim.ForceRefreshFloorY();
+            anim.RefreshFloorY(0, ignoreStairs: true);
+        }
+        // Finish dropping through a platform before welding the deck below.
+        if (!anim.OnGround || anim.floorFixture?.Body.UserData is not Structure { IsPlatform: false }) { return; }
+        if (actor.IsClimbing) { actor.StopClimbing(); }
+        anim.Crouch();
+    }
 
     // A tool may change hands or move to another section. Keep the working
     // position only for this operation, in the submarine's local coordinates.

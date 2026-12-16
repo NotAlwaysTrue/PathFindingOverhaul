@@ -38,14 +38,34 @@ internal sealed class MovingSurface
     internal MovingSurface(Body body)
     {
         Body = body;
-        polygons = body.FixtureList.Where(f => !f.IsSensor).Select(f => f.Shape).OfType<PolygonShape>()
-            .Select(p => p.Vertices.Select(ConvertUnits.ToDisplayUnits).ToArray()).ToArray();
+        polygons = body.FixtureList.Where(IsSolid).Select(f => f.Shape is CircleShape c
+            ? CircleVertices(c) : ((PolygonShape)f.Shape).Vertices.Select(ConvertUnits.ToDisplayUnits).ToArray()).ToArray();
         min = new(float.PositiveInfinity);
         max = new(float.NegativeInfinity);
         foreach (var polygon in polygons)
             foreach (var vertex in polygon)
             { min = Vector2.Min(min,vertex); max = Vector2.Max(max,vertex); }
         radius = Vector2.Distance(min,max)*0.5f;
+    }
+
+    internal static bool IsSolid(Fixture f) => !f.IsSensor && f.Shape is PolygonShape or CircleShape &&
+        (f.Body.UserData is not LevelObject || (f.CollidesWith & Physics.CollisionCharacter) != 0);
+
+    private static readonly Vector2[] unitCircle = Enumerable.Range(0,16).Select(i =>
+        new Vector2(MathF.Cos(i * MathF.Tau / 16),MathF.Sin(i * MathF.Tau / 16)) / MathF.Cos(MathF.PI / 16)).ToArray();
+
+    private static Vector2[] CircleVertices(CircleShape c)
+    {
+        var center = ConvertUnits.ToDisplayUnits(c.Position);
+        float radius = ConvertUnits.ToDisplayUnits(c.Radius);
+        return unitCircle.Select(v => center + radius*v).ToArray();
+    }
+
+    internal static void CircleVertices(Body body, CircleShape circle, Span<Vector2> vertices)
+    {
+        var center = ConvertUnits.ToDisplayUnits(body.GetWorldPoint(circle.Position));
+        float radius = ConvertUnits.ToDisplayUnits(circle.Radius);
+        for (int i=0; i<unitCircle.Length; i++) { vertices[i] = center + radius*unitCircle[i]; }
     }
 
     internal bool Near(Vector2 point, float margin)
@@ -105,8 +125,10 @@ internal sealed partial class NavigationWorld
         }
         foreach (var body in observedWorld.BodyList)
         {
-            if (body.BodyType == BodyType.Static && !iceBodies.Contains(body) || !(wallBodies.Contains(body) || body.UserData is LevelObject) ||
-                !body.FixtureList.Any(f => !f.IsSensor && f.Shape is PolygonShape)) { continue; }
+            if (body.BodyType == BodyType.Static && !iceBodies.Contains(body) &&
+                    body.UserData is not LevelObject { Prefab.TakeLevelWallDamage:true } ||
+                !(wallBodies.Contains(body) || body.UserData is LevelObject) ||
+                !body.FixtureList.Any(MovingSurface.IsSolid)) { continue; }
             var surface = new MovingSurface(body);
             movingSurfaces.Add(body,surface);
             if (body.BodyType != BodyType.Static) { mobileTerrain.Add(surface); continue; }

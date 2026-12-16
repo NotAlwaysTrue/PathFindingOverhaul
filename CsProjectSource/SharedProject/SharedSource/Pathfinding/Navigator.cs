@@ -19,6 +19,9 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal string Reason { get; } = reason;
     internal AgentShape Shape => shape;
     internal Door? BlockedDoor => blockedDoor;
+    internal WallApproach? BlockedWall { get; set; }
+    internal ExteriorApproach? BlockedExterior { get; set; }
+    internal bool IsApproach => blockedDoor != null || BlockedWall != null || BlockedExterior != null;
     internal bool HasContinuation { get; init; }
     // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
     internal float TravelCost { get; init; } = float.PositiveInfinity;
@@ -204,6 +207,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         if (BrokenFooting(path)) { return false; }
         if (dockingOrigin is { } origin && !NavigationWorld.Instance.IsDockingPassage(origin)) { return false; }
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
+        if (BlockedWall is { } wall && !wall.Intact) { return false; }
+        if (BlockedExterior is { } ice && !ice.Intact) { return false; }
         if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor &&
             AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
         // A broken floor can drop a walker below an otherwise valid, baked
@@ -219,7 +224,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
             if (current.Left != shape.Left || current.Right != shape.Right ||
                 current.Top != shape.Top || current.Bottom != shape.Bottom) { return false; }
         }
-        if (path.CurrentNode is WayPoint at && at.CurrentHull == null)
+        if (path.CurrentNode is WayPoint at && at.CurrentHull == null &&
+            !(BlockedExterior is { } contact && shape.Actor is { } swimmer && contact.InReach(swimmer)))
         {
             var pos = shape.Actor?.WorldPosition ?? shape.Vessel?.WorldPosition;
             if (pos.HasValue && ExteriorObstacles.SegmentBlocked(PathViews.RegionOf(at),pos.Value,at.WorldPosition,shape)) { return false; }
@@ -266,7 +272,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     }
 }
 
-internal static class Navigator
+internal static partial class Navigator
 {
     // Reserve most of the budget for finding a feasible path and for
     // alternatives around hazards, rather than polishing a safe route.
@@ -427,9 +433,22 @@ internal static class Navigator
                 }
                 else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path); }
             }
-            if (!path.Unreachable || !budget.DeferredDrop || budget.AllowForcedDrops || budget.Exhausted) { break; }
+            if (!budget.DeferredDrop || budget.AllowForcedDrops || budget.Exhausted) { break; }
+            if (!path.Unreachable && !(allowSegments && NavigationSettings.ClearObstacles &&
+                Routes.TryGetValue(path,out var approachRoute) && approachRoute.BlockedDoor != null)) { break; }
             budget.AllowForcedDrops = true;
             description = $"[Forced drop] {description}";
+        }
+        // Only the live steering request may substitute an approach for a
+        // failed route. A feasibility query must not promise a future breach.
+        if (path.Unreachable && allowSegments && NavigationSettings.ClearObstacles &&
+            policy.CanApproachBlockedDoors && shape.Actor is { IsBot: true } &&
+            GameMain.NetworkMember is not { IsClient: true })
+        {
+            if (shape.Actor.Submarine == null && Hull.FindHull(b) == null)
+            { path = ApproachExterior(a,b,shape,policy,description) ?? path; }
+            else if (!budget.Exhausted)
+            { path = ApproachWall(a,b,shape,policy,visibility,description) ?? path; }
         }
         if (path.Unreachable && budget.Exhausted) { path = NoPath(budget.Failure); }
         if (Routes.TryGetValue(path, out var record))
@@ -992,7 +1011,8 @@ internal static class Navigator
                 bool blocked = !NavigationWorld.Usable(exit.Hatch, policy.GapWidth, shape) ||
                     !float.IsFinite(policy.Step(new(region, approachPoint), new(region, portal, exit.Hatch),
                         new RoutePoint(region, exit.Approach.WorldPosition)));
-                if (blocked && (!policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false })) { continue; }
+                if (blocked && (!policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false } door ||
+                    ObstacleSteering.AlreadyTried(shape.Actor,door.Item))) { continue; }
                 var path = blocked ? new SteeringPath() :
                     Search(landing, end, shape, region.Key.Hull, policy, visibility, reason, null, null,
                         directSwim, out _, workRoom, reach, (anchor.Face, landing), welding: welding);
@@ -1439,6 +1459,7 @@ internal static class Navigator
                     if (approachBlockedDoors && c.Gap?.ConnectedDoor is { CanBeTraversed: false } door &&
                         (!float.IsFinite(step + crossing) || !NavigationWorld.Usable(c.Gap,policy.GapWidth,shape)))
                     {
+                        if (ObstacleSteering.AlreadyTried(shape.Actor,door.Item)) { continue; }
                         blockedDoor = door;
                         step = policy.Step(v.Node,via,ignoreDoorAccess:true);
                         crossing = float.IsFinite(step) && via != landing
@@ -1545,7 +1566,9 @@ internal static class Navigator
                 // Keep a single actionable door node; the next node lies on the far side.
                 var old = result.Nodes[^1];
                 old.ConnectedGap = gap;
-                old.Ladders ??= v.Face.Region.LadderAt(crossing.Landing - v.Face.Region.Offset);
+                // A ladder on the far deck cannot be grabbed through the breach.
+                if (gap.ConnectedWall == null || !gap.IsHorizontal)
+                { old.Ladders ??= v.Face.Region.LadderAt(crossing.Landing - v.Face.Region.Offset); }
             }
             region = v.Face.Region; anchor = crossing.Landing;
             AddLanding(result, crossing, ref platformDrops, ref swimPassages);

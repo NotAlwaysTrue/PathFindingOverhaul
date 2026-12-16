@@ -776,6 +776,7 @@ internal sealed partial class NavigationWorld
                 HumanAIController human => human.PathSteering,
                 _ => null
             };
+        bool hasButton = false;
         bool ButtonAccessible(Controller button)
         {
             var offset = button.Item.WorldPosition - door.Item.WorldPosition;
@@ -783,9 +784,18 @@ internal sealed partial class NavigationWorld
                 !ISpatialEntity.IsTargetVisible(button.Item,door.Item)) { return false; }
             // This cache is for connectivity. A path search checks the actual
             // side of approach on each directed crossing.
+            hasButton = true;
             return true;
         }
         bool allowed = manager?.CanAccessDoor(door,ButtonAccessible) == true;
+        // Vanilla also returns true when there is no controller at all.
+        // A crew route may only promise a closed door if it has a manual
+        // action. Otherwise the search can still end at its near side.
+        if (allowed && NavigationSettings.Crew && actor.AIController is HumanAIController && !door.CanBeTraversed)
+        {
+            allowed = hasButton || door.HasIntegratedButtons && (door.ToggleWhenClicked ||
+                door.Item.Connections?.Any(static c => c.Name == "activate_out" && c.Recipients.Count > 0) == true);
+        }
         if (cached && allowed != entry.Allowed) { access.Revision++; }
         access.Doors[door] = (Timing.TotalTime,allowed);
         return allowed;

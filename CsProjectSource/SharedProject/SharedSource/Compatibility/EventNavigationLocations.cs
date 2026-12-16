@@ -35,7 +35,13 @@ internal static class EventNavigationLocations
             (face,p) => NavigationWorld.Instance.Reachable(face,PointShape) && !ExteriorObstacles.Blocked(p,p,PointShape));
         if (candidate.Face == null) { return null; }
         var point = PathViews.Create(mesh, candidate.Point);
-        if (tunnel != null) { point.Tunnel = tunnel; }
+        if (tunnel != null && point.Tunnel != tunnel)
+        {
+            // Projection can move a blocked node outside its requested tunnel.
+            if (Level.Loaded is not { Generating: false } level ||
+                TunnelIndex.Find(level.Tunnels,candidate.Point,tunnel) == null) { return null; }
+            point.Tunnel = tunnel;
+        }
         return point;
     }
 

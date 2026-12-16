@@ -11,6 +11,7 @@ namespace PathFindingOverhaul;
 internal static class StuckRecovery
 {
     private const float Radius = 40;
+    private const float InputGrace = 0.3f;
     private static readonly Identifier Message = "pfo.stuck".ToIdentifier();
     private static readonly ConditionalWeakTable<HumanAIController, Attempt> attempts = new();
 
@@ -19,8 +20,13 @@ internal static class StuckRecovery
         internal ISpatialEntity? Target;
         internal Submarine? Frame;
         internal Vector2 Anchor;
-        internal float MovingTime;
-        internal float IdleTime;
+        internal Vector2? StillPosition;
+        internal double StillSince;
+        internal double? PauseAt;
+        internal float Furthest, PreviousFurthest;
+        internal double NextSample;
+        internal bool Advanced;
+        internal double HoldingAt = -1;
         internal int Count;
         internal double ReleaseAt;
         internal double LastUpdate;
@@ -28,6 +34,70 @@ internal static class StuckRecovery
 
     internal static void Clear() => attempts.Clear();
 
+    // At the obstacle the bot may steer against a current to stay in tool range.
+    internal static void HoldPosition(HumanAIController ai)
+        => attempts.GetOrCreateValue(ai).HoldingAt = Timing.TotalTimeUnpaused;
+
+    private static bool HasDistantEndpoint(HumanAIController ai)
+    {
+        return ai.SteeringManager is IndoorsSteeringManager
+            { CurrentPath: { Unreachable: false, Finished: false, Nodes.Count: > 0 } path } &&
+            path.Nodes[^1] is { Removed: false } end &&
+            Vector2.DistanceSquared(ai.Character.WorldPosition,end.WorldPosition) > Radius * Radius;
+    }
+
+    private static bool IsStalled(Attempt state, Character actor, double now)
+    {
+        var position = actor.Position;
+        var movement = actor.AnimController.TargetMovement;
+        if (!actor.AnimController.InWater && !actor.IsClimbing) { movement.Y = 0; }
+        // Crossing the radius during a pause still ends the attempt.
+        if (state.StillPosition is { } origin &&
+            (Vector2.DistanceSquared(position,origin) > Radius * Radius || now - state.PauseAt > InputGrace))
+        {
+            state.StillPosition = null;
+        }
+        if (movement.LengthSquared() < 0.01f)
+        {
+            state.PauseAt ??= now;
+            return false;
+        }
+        if (state.PauseAt is { } paused)
+        {
+            state.StillSince += now - paused;
+            state.NextSample += now - paused;
+            state.PauseAt = null;
+        }
+        if (state.StillPosition is not { } start)
+        {
+            state.StillPosition = position;
+            state.StillSince = now;
+            state.Furthest = state.PreviousFurthest = 0;
+            state.Advanced = false;
+            state.NextSample = now + 1;
+            return false;
+        }
+
+        // Require two successive samples of new ground in the direction of
+        // travel. A shove or repeated passes over the same spot don't qualify.
+        var displacement = position - start;
+        if (Vector2.Dot(displacement,movement) > 0)
+        {
+            state.Furthest = Math.Max(state.Furthest,displacement.Length());
+        }
+        if (now >= state.NextSample)
+        {
+            bool advancing = state.Furthest > state.PreviousFurthest + 0.1f;
+            if (advancing && state.Advanced) { state.StillSince = now; }
+            state.Advanced = advancing;
+            state.PreviousFurthest = state.Furthest;
+            state.NextSample = now + 1;
+        }
+        double delay = state.Count switch { 0 => 10, 1 => 15, 2 => 8, _ => 3 };
+        return now - state.StillSince >= delay;
+    }
+
+    [HarmonyPriority(Priority.Last)]
     static void Postfix(HumanAIController __instance, float deltaTime)
     {
         if (!NavigationSettings.Crew || GameMain.NetworkMember is { IsClient: true }) { return; }
@@ -55,17 +125,27 @@ internal static class StuckRecovery
         {
             offset.Y = Math.Min(0,offset.Y + AgentShape.StandingHeight(actor.AnimController));
         }
-        if (state.Target != target || state.Frame != actor.Submarine || now - state.LastUpdate > 1 ||
+        double interval = now - state.LastUpdate;
+        if (state.Target != target || state.Frame != actor.Submarine || interval > 1 ||
             offset.LengthSquared() > Radius * Radius)
         {
             state.Target = target;
             state.Frame = actor.Submarine;
             state.Anchor = position;
             state.Count = 0;
-            state.MovingTime = state.IdleTime = 0;
+            state.StillPosition = null;
             if (state.ReleaseAt > 0) { state.ReleaseAt = now; }
         }
         state.LastUpdate = now;
+
+        // A partial route can end next to the bot even when the GoTo target
+        // is far away. Recheck during recovery, including while awaiting help.
+        if (!HasDistantEndpoint(ai))
+        {
+            state.StillPosition = null;
+            if (state.ReleaseAt > 0) { attempts.Remove(ai); }
+            return;
+        }
 
         // Use the game's one-tick bot input. Stopping the input releases
         // only our request, including on takeover, unload or a new order.
@@ -82,18 +162,14 @@ internal static class StuckRecovery
             return;
         }
 
-        if (!actor.CanMove || actor.IsRagdolled || actor.AnimController.TargetMovement.LengthSquared() < 0.01f)
+        if (state.HoldingAt == now || !actor.CanMove || actor.IsRagdolled)
         {
-            state.IdleTime += deltaTime;
-            if (state.IdleTime > 1) { state.MovingTime = 0; }
+            state.StillPosition = null;
             return;
         }
-        state.IdleTime = 0;
-        state.MovingTime += deltaTime;
-        // Cooldowns count time spent trying to move after getting up.
-        float delay = state.Count switch { 0 => 10, 1 => 15, 2 => 8, _ => 3 };
-        if (state.MovingTime < delay) { return; }
-        state.MovingTime = 0;
+        if (interval > 1.5 * deltaTime) { state.StillPosition = null; }
+        if (!IsStalled(state,actor,now)) { return; }
+        state.StillPosition = null;
         if (move.IsCloseEnough) { return; }
 
         state.Count++;

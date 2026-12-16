@@ -17,6 +17,7 @@ internal sealed partial class NavigationWorld
     }
 
     internal IEnumerable<MovingSurface> QuerySurfaces => movingSurfaces.Values;
+    internal IEnumerable<Region> QueryShells => GetShellIndex(MinimumCharacterShape).Shells.Keys;
     internal IEnumerable<(Face Face,Vector2 Point)> QueryContacts()
     {
         if (!shellIndexes.TryGetValue((0,0,0,0,true,null),out var index)) { yield break; }
@@ -140,6 +141,9 @@ internal sealed class QueryCapture
             return i;
         }
         Part(null,null);
+        // Reserve partition numbers in OpenWaterKey order (vessels, then moving terrain).
+        // Room and face baking order must not decide which overlapping shell owns a point.
+        foreach (var shell in world.QueryShells) { Part(shell.Key.Exterior,shell.Key.Surface); }
         var indices = new Dictionary<Face,int>();
         var faces = new List<QFace>();
         var layers = new Dictionary<NavBounds,int>();

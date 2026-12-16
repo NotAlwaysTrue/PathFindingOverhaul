@@ -105,6 +105,12 @@ internal sealed class ExteriorObstacles
     internal static bool BreachClear(Submarine sub,Vector2 a,Vector2 b,AgentShape shape) =>
         !QueryWalls(a-sub.Position,b-sub.Position,shape,null,WallKind.Structure,sub);
 
+    internal static bool ClearWithoutBody(Vector2 start, Vector2 end, AgentShape shape, Body body) =>
+        BlockingVessel(start,end,shape) == null &&
+        !NavigationWorld.Instance.OceanClearanceBlocked(start,end,shape,null) &&
+        !QueryWalls(start,end,shape,null,WallKind.Terrain,ignore:body) &&
+        !QueryWalls(start,end,shape,null,WallKind.MovingTerrain,ignore:body);
+
     // A Hull describes a room, not necessarily a solid wall. Sweep live fixtures so
     // that open decks and destroyed wall sections do not create phantom contacts.
     internal static Vector2? FirstWallContact(Submarine vessel, Vector2 from, Vector2 to, AgentShape shape)
@@ -253,7 +259,7 @@ internal sealed class ExteriorObstacles
             WallKind.Structure => (fixture.CollisionCategories & Physics.CollisionWall) != 0 &&
                 fixture.Body.UserData is Structure { HasBody:true, Removed:false, IsPlatform:false, StairDirection:Direction.None } wall &&
                 wall.Submarine == owner,
-            WallKind.MovingTerrain => NavigationWorld.Instance.IsMovingSurface(fixture.Body),
+            WallKind.MovingTerrain => NavigationWorld.Instance.IsMovingSurface(fixture.Body) && MovingSurface.IsSolid(fixture),
             _ => (fixture.CollisionCategories & Physics.CollisionLevel) != 0 &&
                 (fixture.UserData is VoronoiCell || fixture.Body.UserData is LevelWall)
         });
@@ -294,11 +300,22 @@ internal sealed class ExteriorObstacles
 
         private bool Visit(Fixture fixture)
         {
-            if (fixture.Body == ignore || fixture.Shape is not PolygonShape polygon || !Solid(fixture,kind,owner))
-            { return true; }
+            if (fixture.Body == ignore || !Solid(fixture,kind,owner)) { return true; }
+            if (fixture.Shape is CircleShape circle && kind == WallKind.MovingTerrain)
+            {
+                Span<Vector2> outline = stackalloc Vector2[16];
+                MovingSurface.CircleVertices(fixture.Body,circle,outline);
+                return Test(outline);
+            }
+            if (fixture.Shape is not PolygonShape polygon) { return true; }
             Span<Vector2> vertices = stackalloc Vector2[polygon.Vertices.Count];
             for (int i = 0; i < vertices.Length; i++)
             { vertices[i] = ConvertUnits.ToDisplayUnits(fixture.Body.GetWorldPoint(polygon.Vertices[i])); }
+            return Test(vertices);
+        }
+
+        private bool Test(Span<Vector2> vertices)
+        {
             if (!SweptBoxIntersects(vertices,a,b,shape,out var interval)) { return true; }
             hit = true;
             if (nearest) { First = Math.Min(First, interval.Start); return First > 0; }

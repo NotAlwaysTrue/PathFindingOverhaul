@@ -158,38 +158,50 @@ internal sealed partial class QueryKernel
     {
         var pose = world.Poses[f.Part];
         var rise = Rise(f,mode);
-        return pose.World(f.Closest(pose.Local(point-rise)))+rise;
+        var local = pose.Local(point-rise);
+        var closest = f.Closest(local);
+        // A rotation round trip can turn exact containment into a nonzero projection.
+        return closest == local ? point : pose.World(closest)+rise;
     }
+
+    // At equal distance prefer rooms, then OpenWaterKey's shell order, then open sea.
+    private static int ProjectionOrder(QFace face) => !face.Sea ? 0 : face.Part == 0 ? int.MaxValue : face.Part;
 
     private bool Project(Vector2 point,float radius,out Location result)
     {
         world.Nearby(point,radius+Math.Max(256,profile.GroundCenterHeight),nearby);
         result = default;
         float best = radius*radius;
+        int bestOrder = int.MaxValue;
         bool found = false;
         foreach (int i in nearby)
         {
             Check();
             var f = world.Face(i);
             if (!Visible(f)) { continue; }
+            int order = ProjectionOrder(f);
+            if (found && best == 0 && order >= bestOrder) { continue; }
             var at = Closest(f,point,NavAction.Swim);
             for (int k = 0; k < (profile.CanCrouch && !Vessel ? 2 : 1); k++)
             {
                 if (Mode(f,at,k == 1) is not { } mode) { continue; }
                 var p = Closest(f,point,mode);
                 float d = Vector2.DistanceSquared(point,p);
-                if (d > best || found && d == best && f.Id >= world.Face(result.Face).Id) { continue; }
+                if (d > best) { continue; }
                 if (!Clear(f,p,p,Box(mode)))
                 {
-                    if (radius == 0 || !ProjectClear(f,point,mode,ref p)) { continue; }
+                    if (best == 0 || !ProjectClear(f,point,mode,ref p)) { continue; }
                     d = Vector2.DistanceSquared(point,p);
                     if (d > best) { continue; }
                 }
+                if (found && d == best && (order > bestOrder ||
+                    order == bestOrder && f.Id >= world.Face(result.Face).Id)) { continue; }
                 if (mode == NavAction.Climb && !CanOperate(world.Ladders[f.Ladder!.Value],p,f)) { continue; }
                 best = d;
+                bestOrder = order;
                 result = new(i,p,mode);
                 found = true;
-                if (d == 0) { return true; }
+                if (d == 0 && (Vessel || !f.Sea)) { return true; }
             }
         }
         return found;

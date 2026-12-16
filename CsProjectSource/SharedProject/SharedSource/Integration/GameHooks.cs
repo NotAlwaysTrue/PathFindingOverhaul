@@ -156,6 +156,8 @@ internal static class RouteInvalidation
         {
             if (!route.Valid(previous))
             {
+                if (route.BlockedDoor is { CanBeTraversed: true } opened)
+                { ObstacleSteering.ClearArrival(__instance.character,opened); }
                 Discard(__instance);
                 previous = null;
             }
@@ -172,7 +174,7 @@ internal static class RouteInvalidation
             {
                 if (route.HasContinuation && !previous.Unreachable)
                 { __instance.findPathTimer = Math.Max(__instance.findPathTimer,0); }
-                if (NavigationSettings.Environment && route.BlockedDoor == null)
+                if (NavigationSettings.Environment && !route.IsApproach)
                 {
                     EnvironmentReview.TryImprove(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,nodeFilter,
                         checkVisibility,outsideNodePenalty,route);
@@ -193,8 +195,10 @@ internal static class RouteInvalidation
         if (previous == null && __instance.findPathTimer < 0 &&
             retries.TryGetValue(__instance,out var retry) && retry.Pending)
         {
-            if (__instance.character is not { CurrentHull: Hull room } actor)
-            { retries.Remove(__instance); return true; }
+            var actor = __instance.character;
+            var room = actor.CurrentHull;
+            // A swimmer has no room. Keep the steering query marker below
+            // so an on-site replan can still return an ice approach.
             if (Timing.TotalTime < retry.Next && retry.Room == room &&
                 Vector2.DistanceSquared(actor.Position,retry.Origin) < 50 * 50 &&
                 Vector2.DistanceSquared(target,retry.Target) < 0.04f * 0.04f)
@@ -209,7 +213,7 @@ internal static class RouteInvalidation
         // Never let a periodic cost comparison pit a short leg against an
         // existing complete route. Only segment mandatory replacements.
         if (__instance.character?.AIController is HumanAIController && __instance.findPathTimer < 0 &&
-            (previous == null || previous.Unreachable || previous.IsAtEndNode ||
+            (previous == null || previous.Unreachable || previous.Finished || previous.IsAtEndNode ||
              __instance.character.Params.PathFinderPriority > 0.5f && Vector2.DistanceSquared(target,__instance.currentTargetPos) > 1))
         { seeking = __instance; }
         return true;
@@ -484,31 +488,161 @@ internal static class DoorRejection
 }
 
 [HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
-internal static class DoorApproachSteering
+internal static class ObstacleSteering
 {
+    // Replanning or widening a breach must not restart the damage window.
+    private const double ResponseTime = 5;
+    private sealed class Attempt(double until)
+    {
+        internal double WaitUntil = until;
+        internal int Section = -1;
+        internal double NextCheck;
+        internal readonly ObstacleTool Tool = new();
+        internal bool Failed;
+    }
+
+    private static readonly ConditionalWeakTable<AIObjective, Dictionary<object,Attempt>> arrivals = new();
+    // A task can recreate its GoTo after a failed route. Keep the damage
+    // budget on the task, but never carry its aiming or waiting state over.
+    private static readonly ConditionalWeakTable<AIObjective, Dictionary<object,double>> deadlines = new();
+    internal static void Clear()
+    {
+        arrivals.Clear();
+        deadlines.Clear();
+    }
+
+    private static double? Deadline(AIObjective move, object obstacle) =>
+        deadlines.TryGetValue(move.objectiveManager.CurrentObjective,out var limits) &&
+        limits.TryGetValue(obstacle,out var end) ? end : null;
+
+    // Avoid an extra use if fixed-step accumulation falls just short of the deadline.
+    private static bool Expired(AIObjective move, object obstacle) =>
+        Timing.TotalTimeUnpaused + 0.0001 >= Deadline(move,obstacle);
+
+    private static AIObjective? Movement(Character? actor) =>
+        NavigationSettings.Crew && actor?.AIController is HumanAIController ai
+            ? ai.ObjectiveManager.GetActiveObjective() : null;
+
+    internal static void ClearArrival(Character actor, Door door)
+    {
+        if (Movement(actor) is not { } move || !arrivals.TryGetValue(move,out var attempts) ||
+            !attempts.TryGetValue(door.Item,out var attempt)) { return; }
+        if (Deadline(move,door.Item) == null) { attempts.Remove(door.Item); }
+        else { attempt.WaitUntil = Timing.TotalTimeUnpaused + ResponseTime; }
+    }
+
+    // Only exclude another speculative approach. Open doors and newly
+    // usable controls still participate in the normal search immediately.
+    internal static bool AlreadyTried(Character? actor, object obstacle) =>
+        Movement(actor) is { } move && (Expired(move,obstacle) ||
+            arrivals.TryGetValue(move,out var attempts) && attempts.TryGetValue(obstacle,out var attempt) && attempt.Failed);
+
+    private static bool Reconsider(IndoorsSteeringManager steering, RouteRecord route)
+    {
+        if (Movement(steering.character) is not AIObjectiveGoTo move) { return false; }
+        var door = route.BlockedDoor;
+        var wall = route.BlockedWall;
+        var attempts = arrivals.GetOrCreateValue(move);
+        double now = Timing.TotalTimeUnpaused;
+        object key = wall is { } section ? section.Barrier :
+            route.BlockedExterior is { } exterior ? exterior.Obstacle : door!.Item;
+        if (Expired(move,key)) { return false; }
+        if (!attempts.TryGetValue(key,out var attempt))
+        {
+            attempt = new(door is { IsStuck: false, IsJammed: false } ? now + ResponseTime : now);
+            attempts.Add(key,attempt);
+            // Replan on arrival, then once more after waiting for automation.
+            if (now < attempt.WaitUntil) { RouteInvalidation.Discard(steering); return true; }
+        }
+        if (attempt.Failed) { return false; }
+        if (now < attempt.WaitUntil) { return true; }
+        if (route.BlockedExterior is { } surface)
+        { attempt.Tool.HoldPosition(steering,move,surface); }
+        if (wall is { } next && attempt.Section != next.Section)
+        {
+            attempt.Section = next.Section;
+            attempt.NextCheck = 0;
+        }
+        // Discard forces a fresh search with the actual request's filters.
+        // Only a replacement that still ends here can take the next action.
+        if (now >= attempt.NextCheck)
+        {
+            attempt.NextCheck = now + 1;
+            // A null path makes an outdoor GoTo swim straight at the ice.
+            // At the last node vanilla accepts a forced replacement anyway.
+            if (route.BlockedExterior != null && steering.CurrentPath is { IsAtEndNode: true } or { Finished: true })
+            { steering.findPathTimer = -1; }
+            else { RouteInvalidation.Discard(steering); }
+            return true;
+        }
+        if (!CanClear(steering,move,route) ||
+            !attempt.Tool.Operate(steering.character,route,now,out bool progress))
+        {
+            attempt.Failed = true;
+            return false;
+        }
+        if (progress)
+        {
+            deadlines.GetOrCreateValue(move.objectiveManager.CurrentObjective)
+                .TryAdd(key,now + NavigationSettings.ObstacleBreakSeconds);
+        }
+        return true;
+    }
+
+    private static bool CanClear(IndoorsSteeringManager steering, AIObjective objective, RouteRecord route)
+    {
+        var actor = steering.character;
+        var door = route.BlockedDoor;
+        if (!NavigationSettings.ClearObstacles || GameMain.NetworkMember is { IsClient: true } ||
+            !actor.IsBot || actor.Removed || actor.IsDead || !actor.CanInteract || actor.IsClimbing ||
+            actor.IsIncapacitated || !actor.CanMove || actor.BothHandsDisabled || actor.IsRagdolled ||
+            objective is not AIObjectiveGoTo { Abandon: false, IsCompleted: false, Target: { } target } ||
+            target is Entity { Removed: true } || target == door?.Item || target == door?.LinkedGap ||
+            Vector2.DistanceSquared(actor.GetRelativeSimPosition(target),steering.currentTargetPos) > 0.04f * 0.04f)
+        { return false; }
+
+        if (route.BlockedWall is { } w) { return target != w.Barrier && w.Intact && w.InReach(actor); }
+        if (route.BlockedExterior is { } exterior) { return !ReferenceEquals(target,exterior.Obstacle) && exterior.InReach(actor); }
+        return door is { IsFullyClosed: true, Impassable: false, IsBroken: false } &&
+            door.LinkedGap is { } gap && NavigationWorld.Usable(gap,0,route.Shape,ignoreDoorAccess:true) &&
+            WallApproach.CanCut(door.Item) && door.Item.IsInteractable(actor) && actor.CanSeeTarget(door.Item);
+    }
+
     [HarmonyPriority(Priority.First)]
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
         if (__instance.CurrentPath is not { Unreachable: false } path ||
-            !Navigator.Routes.TryGetValue(path,out var route) || route.BlockedDoor is not Door door ||
+            !Navigator.Routes.TryGetValue(path,out var route) || !route.IsApproach ||
             __instance.character is not Character actor) { return true; }
         var approach = path.Nodes[^1];
-        if (actor.CurrentHull == approach.CurrentHull && route.IsNearDoor(actor,door,approach.WorldPosition))
+        var door = route.BlockedDoor;
+        if (actor.CurrentHull == approach.CurrentHull && (door != null ? route.IsNearDoor(actor,door,approach.WorldPosition)
+            : route.BlockedExterior is { } ice ? ice.InReach(actor)
+            : Vector2.DistanceSquared(actor.WorldPosition,approach.WorldPosition) < 32*32))
         {
             __result = Vector2.Zero;
-            var gap = door.LinkedGap;
-            if (NavigationWorld.Usable(gap,0,route.Shape))
+            // GoTo otherwise adds manual swimming and avoidance every tick
+            // while waiting at a valid end node for the next path refresh.
+            if (route.BlockedExterior != null) { __instance.IsPathDirty = false; }
+            if (door?.LinkedGap is { } gap && NavigationWorld.Usable(gap,0,route.Shape))
             {
                 var waypoint = PathViews.Location(approach.WorldPosition,approach.Submarine,approach.CurrentHull);
                 waypoint.ConnectedGap = gap;
                 if (__instance.PathFinder.GetSingleNodePenalty(new PathNode(waypoint)).HasValue)
                 {
+                    ClearArrival(actor,door);
                     RouteInvalidation.Discard(__instance);
                     return false;
                 }
             }
+            if (Reconsider(__instance,route))
+            {
+                StuckRecovery.HoldPosition((HumanAIController)actor.AIController);
+                return false;
+            }
             path.Unreachable = true;
-            Navigator.Failures.AddOrUpdate(path,$"[Abandoned] Door {door.Item.ID} cannot be crossed");
+            Navigator.Failures.AddOrUpdate(path,route.BlockedExterior != null ? "[Abandoned] Cannot clear exterior obstacle" :
+                $"[Abandoned] Cannot clear obstacle {door?.Item.ID ?? route.BlockedWall?.Barrier.ID}");
             return false;
         }
         if (!path.Finished) { return true; }

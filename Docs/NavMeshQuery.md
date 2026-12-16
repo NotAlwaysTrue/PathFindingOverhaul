@@ -61,6 +61,8 @@ All methods below accept two optional trailing arguments, `NavQueryOptions? opti
 
 Local mesh queries evaluate posture and clearance at each face center and test outgoing edges from that center toward the destination. Use a path or segment query to test a specific starting point. Check combined tags with bitwise operations. Face IDs last only as long as the baked geometry in the current round. Temporary water surfaces have negative IDs. Include the round in any cache keyed by face ID.
 
+Character queries project onto the nearest traversable face. At equal distance, a room takes priority, followed by vessel exteriors (`Exterior`), moving terrain (`Terrain`), and open water (`Sea`). Overlapping exteriors use the same vessel order as the internal AI when it has no preferred vessel. All three outdoor layers have a null `HullId`. Only `Exterior` carries a `SubmarineId` outdoors. Vessel queries use the world mesh, and local mesh queries can return multiple overlapping faces.
+
 ## Configure a profile
 
 - **Character size.** Supply positive `Width` and `Height`. Optional `GroundedSize` and `SwimSize` override the base dimensions. `GroundCenterHeight` measures the distance from the supporting surface to the center. Zero uses the baked height. Crouching requires `CanWalk`, `CanCrouch`, and `CrouchSize`. You can also set `CrouchCenterHeight`.

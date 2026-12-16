@@ -1,0 +1,153 @@
+using Barotrauma;
+using Barotrauma.Items.Components;
+using FarseerPhysics;
+using FarseerPhysics.Dynamics;
+using Microsoft.Xna.Framework;
+
+namespace PathFindingOverhaul;
+
+internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vector2 LocalPoint)
+{
+    // The game's cutter can contact a neighbouring section first. Start
+    // the shared deadline on damage anywhere on this structure.
+    internal double Damage
+    {
+        get
+        {
+            if (Barrier is Item item) { return -item.Condition; }
+            double total = 0;
+            foreach (var section in ((Structure)Barrier).Sections) { total += section.damage; }
+            return total;
+        }
+    }
+
+    internal bool Intact => Barrier is Item item ? CanCut(item) :
+        Barrier is Structure { Removed: false, HasBody: true, Indestructible: false,
+            IsPlatform: false, StairDirection: Direction.None, Submarine.GodMode: false, Prefab.MinHealth: <= 0 } wall &&
+        Section >= 0 && Section < wall.SectionCount &&
+        !wall.Sections[Section].NoPhysicsBody && !wall.SectionBodyDisabled(Section);
+
+    internal static bool CanCut(Item item) => item is { Removed:false, ParentInventory:null,
+        Indestructible:false, InvulnerableToDamage:false, Condition: > 0, Prefab.DamagedByRepairTools:true }
+        && item.Submarine?.GodMode != true;
+
+    private static bool ClearsPassage(Item item, Body body, Character actor)
+    {
+        if (!CanCut(item) || item.GetComponent<Door>() != null || !item.IsInteractable(actor)) { return false; }
+        if (item.GetComponent<SelectiveColliderComponent>() is { } gate && gate.collider?.FarseerBody == body)
+        { return gate.ColliderEnabled && gate.DisableColliderIfBroken && gate.ShouldBlockCharacter(actor); }
+        if (body.BodyType != BodyType.Static || item.body?.FarseerBody != body) { return false; }
+        // A generic item's zero condition does not normally remove its body.
+        foreach (var component in item.GetComponents<ItemComponent>())
+        {
+            foreach (var effect in component.GetStatusEffectsOfType(ActionType.OnBroken))
+            {
+                if (effect.removeItem && effect.TargetTypes.HasFlag(StatusEffect.TargetType.This)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    internal static MapEntity? FirstWall(Vector2 from, Vector2 to, Character actor)
+    {
+        var body = Submarine.PickBody(ConvertUnits.ToSimUnits(from),ConvertUnits.ToSimUnits(to),
+            collisionCategory: Physics.CollisionWall | Physics.CollisionItemBlocking | Physics.CollisionItem | Physics.CollisionCharacter,
+            customPredicate: f => !f.IsSensor && (f.CollidesWith & Physics.CollisionCharacter) != 0 &&
+                f.Body.UserData is Item or Structure &&
+                (f.Body.UserData is not Structure s || !s.IsPlatform && s.StairDirection == Direction.None));
+        if (body?.UserData is Item item && ClearsPassage(item,body,actor)) { return item; }
+        return body?.UserData as Structure;
+    }
+
+    internal bool InReach(Character actor)
+    {
+        var from = actor.WorldPosition - Barrier.Submarine.Position;
+        return Vector2.DistanceSquared(from,LocalPoint) <= 130 * 130 &&
+            FirstWall(from,LocalPoint,actor) == Barrier &&
+            (Barrier is not Structure wall ||
+                wall.FindSectionIndex(ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition)) == Section);
+    }
+}
+
+internal static partial class Navigator
+{
+    // Require two ordinary routes on opposite sides of one solid section.
+    // Neither leg may end at a locked door or at a partial route handoff.
+    private static SteeringPath? ApproachWall(Vector2 start, Vector2 end, AgentShape shape,
+        QueryPolicy policy, bool visibility, string reason)
+    {
+        var actor = shape.Actor!;
+        var destination = Hull.FindHull(end)?.Submarine;
+        if ((actor.CurrentHull?.Submarine ?? destination) is not { } sub ||
+            destination != null && destination != sub ||
+            actor.AIController is not HumanAIController ai ||
+            ai.ObjectiveManager.GetActiveObjective() is not AIObjectiveGoTo { Target: { } goal } ||
+            goal is Gap or Entity { Removed: true } || Vector2.DistanceSquared(goal.WorldPosition,end) > 16)
+        { return null; }
+
+        var source = Endpoint(start,shape,actor.CurrentHull,policy,true,visibility,preferred:sub);
+        var target = Endpoint(end,shape,null,policy,false,visibility,preferred:sub,requireReachability:false);
+        if (source.Face == null || target.Face == null) { return null; }
+        var from = source.Point-sub.Position;
+        var to = target.Point-sub.Position;
+        // A ray through an existing hole can clear the center but clip a
+        // shoulder. Only widen that same opening, never a parallel wall.
+        var offset = Vector2.Zero;
+        var wall = WallApproach.FirstWall(from,to,actor);
+        if (wall == null)
+        {
+            var delta = to-from;
+            var side = Math.Abs(delta.X) > Math.Abs(delta.Y)
+                ? Vector2.UnitY*(shape.Top-1) : Vector2.UnitX*(shape.Right-1);
+            offset = side;
+            wall = WallApproach.FirstWall(from+side,to+side,actor);
+            if (wall == null) { offset = -side; wall = WallApproach.FirstWall(from-side,to-side,actor); }
+        }
+        if (wall == null || wall.Submarine != sub || goal == wall) { return null; }
+        var hit = ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition);
+        var normal = Submarine.LastPickedNormal;
+        int section = wall is Structure structure ? structure.FindSectionIndex(hit) : -1;
+        if (ObstacleSteering.AlreadyTried(actor,wall)) { return null; }
+        if (offset != Vector2.Zero && (wall is not Structure pierced ||
+            !pierced.SectionBodyDisabled(pierced.FindSectionIndex(hit-offset)))) { return null; }
+        // Find the opposite surface in the wall's physics frame, including
+        // rotated structures and prefabs with an offset collision body.
+        if (WallApproach.FirstWall(hit-normal*160,hit+normal*2,actor) != wall) { return null; }
+        var opposite = ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition);
+        var middle = (hit+opposite)*0.5f;
+        var obstacle = new WallApproach(wall,section,middle);
+        if (!obstacle.Intact || Vector2.Dot(target.Point-sub.Position-opposite,normal) >= 0) { return null; }
+
+        var near = Project(hit-offset,normal);
+        var far = Project(opposite-offset,-normal);
+        if (near.Face == null || far.Face == null || near.Face == far.Face ||
+            near.Face.Region.Key.Hull == null && far.Face.Region.Key.Hull == null ||
+            far.Point.Y - near.Point.Y > 50 && near.Face.Mode == NavAction.Walk &&
+            !QueryPolicy.BelowWater(near.Face.Region,near.Point))
+        { return null; }
+        policy.AllowSegments = false;
+        var onward = SearchRoute(far.Point,end,shape,policy,reason,false,sub,
+            (far.Face,far.Point),(target.Face,target.Point));
+        if (onward.Unreachable || policy.Budget.Exhausted) { return null; }
+        var path = SearchRoute(start,near.Point,shape,policy,$"Approach wall {wall.ID}/{section} ({reason})",
+            false,sub,(source.Face,source.Point),(near.Face,near.Point));
+        if (path.Unreachable || policy.Budget.Exhausted || !Routes.TryGetValue(path,out var route)) { return null; }
+        route.BlockedWall = obstacle;
+        return path;
+
+        (Face? Face, Vector2 Point) Project(Vector2 surface, Vector2 side)
+        {
+            var extent = Math.Abs(side.X)*shape.Right + Math.Abs(side.Y)*shape.Top;
+            var point = surface + side*(extent+8) + sub.Position;
+            var world = NavigationWorld.Instance;
+            var room = Hull.FindHull(point);
+            if (room != null && room.Submarine != sub) { return default; }
+            var key = room != null ? RegionKey.Room(room) : world.OpenWaterKey(point,shape,sub);
+            return world.Geometry(key,shape).ProjectFor(shape,point,80,
+                (face,p) => Vector2.Dot(p-sub.Position-surface,side) > 0 &&
+                    Vector2.DistanceSquared(p-sub.Position,middle) < 110*110 &&
+                    !ExteriorObstacles.SegmentBlocked(key,p,p,shape) &&
+                    policy.AllowsApproach(face.Region,p));
+        }
+    }
+}
