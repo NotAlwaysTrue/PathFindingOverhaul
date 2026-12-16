@@ -2,6 +2,12 @@
 
 PathFinding Overhaul keeps the submarine's original waypoints and links in the game. NavMesh routes use temporary points that have no entity IDs and are never saved. A submarine with a working vanilla waypoint graph keeps that graph when you save with the mod enabled.
 
+## Temporary tunnel waypoints
+
+Temporary outdoor waypoints use the generated tunnel cells at their world position. At a shared junction the closest tunnel path wins. A point outside all tunnel cells can have a null `Tunnel`, even when a tunnel runs nearby.
+
+When an event requests a specific tunnel, the projected point must still lie in that tunnel. A shared cell can satisfy the request. If projection moves a blocked node outside the tunnel, the search tries the next candidate and can return no waypoint. This affects event spawns, monster offsets and the cave teleport fallback. Saved waypoint links are unchanged.
+
 ## Saves made with earlier releases
 
 1. Back up the campaign and keep the original submarine package installed.

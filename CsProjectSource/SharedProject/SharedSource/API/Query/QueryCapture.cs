@@ -36,6 +36,16 @@ internal sealed partial class NavigationWorld
     }
 }
 
+internal sealed partial class MovingSurface
+{
+    // Fixed ice and destructible objects have no shell. Use the same filtered
+    // body-local outlines as the simulation, including circular fixtures.
+    internal void CopyQuerySolids(QPart part)
+    {
+        foreach (var polygon in polygons) { part.Add(new(polygon.ToArray(),true)); }
+    }
+}
+
 internal sealed partial class Region
 {
     internal void CopyQuerySolids(QPart part, Dictionary<ushort,SelectiveColliderComponent> selective)
@@ -203,12 +213,7 @@ internal sealed class QueryCapture
         foreach (var surface in world.QuerySurfaces)
         {
             if (owners.ContainsKey(surface)) { continue; }
-            var part = parts[Part(null,surface)];
-            foreach (var fixture in surface.Body.FixtureList)
-            {
-                if (!fixture.IsSensor && fixture.Shape is FarseerPhysics.Collision.Shapes.PolygonShape poly)
-                { part.Add(new(poly.Vertices.Select(FarseerPhysics.ConvertUnits.ToDisplayUnits).ToArray(),true)); }
-            }
+            surface.CopyQuerySolids(parts[Part(null,surface)]);
         }
         // Late arrivals have no baked shell. Keep them as obstacles in the base mesh.
         foreach (var sub in Submarine.Loaded)

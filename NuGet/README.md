@@ -18,7 +18,15 @@ Install the matching mod separately, load it above your plugin and declare the d
 <Dependency identifier="pfo" names="PathFinding Overhaul" order="Above" />
 ```
 
-To build the package from the mod repository root, run the following command. It builds all six projects and writes one package to `bin/Packages`.
+## API guides
+
+- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Check path node tags and owner IDs when mesh layers overlap. Crew obstacle clearing runs separately from queries.
+- [VesselNavigation](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/VesselNavigation.md) covers game-thread routing and collision prediction.
+- [Navigation markers](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavigationMarkers.md) covers client overlays and custom markers.
+
+## Build locally
+
+Run the following command from the mod repository root. It builds all six projects and writes one package to `bin/Packages`.
 
 ```powershell
 dotnet pack NuGet/PathFindingOverhaul.ReferenceAssemblies.csproj -c Release

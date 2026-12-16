@@ -1,12 +1,14 @@
 # NavMeshQuery API
 
-Reference the assembly for your platform and build target. The Windows Release build produces separate [client](../bin/Windows/Client/PathFindingOverhaulClient.dll) and [server](../bin/Windows/Server/PathFindingOverhaulServer.dll) assemblies. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
+Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
 ## Submit a batch
 
 Enable the mod and let it prepare the navigation mesh for the round or editor test. Open a session when the round starts and wait for one full game update before submitting queries. You can submit from any thread. Always await the result asynchronously. Blocking the simulation thread with `Wait()`, `Result`, or `GetAwaiter().GetResult()` can prevent the frame from completing.
 
 ```csharp
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using PathFindingOverhaul;
 
@@ -54,14 +56,42 @@ All methods below accept two optional trailing arguments, `NavQueryOptions? opti
 | Method | Behavior |
 | --- | --- |
 | `ProjectPointAsync(profile, point, radius)` | Returns the projected `Point` and the distance to it in `Cost`. The default radius is 256. |
-| `CanTraverseAsync(profile, start, end)` | Tests a straight segment. Both endpoints must lie on traversable faces. Only interactions along the segment are allowed. |
+| `CanTraverseAsync(profile, start, end)` | Tests a straight segment with a fixed endpoint tolerance of 0.05 display units. Only interactions along the segment are allowed. |
 | `IsReachableAsync`, `GetPathCostAsync`, `FindPathAsync` | Each takes `profile, start, end` and uses projected endpoints. Path cost is the length of the polyline. Use `FindPathAsync` for the full path. |
 | `QueryLocalMeshAsync(profile, center, radius, maxFaces)` | Returns world-space triangles, tags, face and owner IDs, and outgoing edges in `Faces`. The face limit defaults to 512. Check `Truncated` for omitted faces. Edges can lead outside the result set. |
-| `QueryBatchAsync(requests, options, cancellationToken)` | Copies requests on submission and returns one status per request. An empty batch returns an empty array. Set `NavQueryRequest.Radius` to control endpoint projection. |
+| `QueryBatchAsync(requests, options, cancellationToken)` | Copies requests on submission and returns one status per request. An empty batch returns an empty array. |
 
 Local mesh queries evaluate posture and clearance at each face center and test outgoing edges from that center toward the destination. Use a path or segment query to test a specific starting point. Check combined tags with bitwise operations. Face IDs last only as long as the baked geometry in the current round. Temporary water surfaces have negative IDs. Include the round in any cache keyed by face ID.
 
-Character queries project onto the nearest traversable face. At equal distance, a room takes priority, followed by vessel exteriors (`Exterior`), moving terrain (`Terrain`), and open water (`Sea`). Overlapping exteriors use the same vessel order as the internal AI when it has no preferred vessel. All three outdoor layers have a null `HullId`. Only `Exterior` carries a `SubmarineId` outdoors. Vessel queries use the world mesh, and local mesh queries can return multiple overlapping faces.
+## Endpoint projection
+
+Character queries choose the nearest traversable face that fits the profile. Distance takes priority. An exact open-water match wins over a more distant submarine exterior. When distances tie, the following order applies.
+
+| Priority | Surface | How to recognize it on a path node or local face |
+| --- | --- | --- |
+| 1 | Room, including a flooded room | `HullId` has a value. |
+| 2 | Submarine exterior | `NavTag.Exterior` and a `SubmarineId`. |
+| 3 | Moving terrain | `NavTag.Terrain`. Both owner IDs are null. |
+| 4 | Open water | `NavTag.Sea`. Both owner IDs are null. |
+
+Overlapping exteriors follow the same vessel order as the built-in AI when it has no preferred vessel. All outdoor layers have a null `HullId`. Vessel profiles use the world mesh. `QueryLocalMeshAsync` can return several overlapping faces, so its first result does not identify the projected face.
+
+`ProjectPointAsync(profile, point, radius: 0)` tests exact placement. A valid point on rotated terrain retains its original coordinates and costs zero. A blocked point with no valid match returns `NoProjection`. For `FindPath`, `IsReachable` and `GetPathCost`, use a batch to change the default projection radius of 256 for both endpoints.
+
+```csharp
+// With an active session, require both endpoints to fit at their supplied positions.
+static async Task<NavQueryResult> FindExactPath(
+    NavQueryProfile profile, Vector2 start, Vector2 end, CancellationToken ct)
+{
+    var request = new NavQueryRequest(NavQueryKind.FindPath, profile, start, end, Radius: 0);
+    var results = await NavMeshQuery.QueryBatchAsync(new[] { request }, cancellationToken: ct);
+    return results[0];
+}
+```
+
+On success, inspect `result.Path[0]` and `result.Path[^1]` for the two owners. For example, `(result.Path[^1].Tags & NavTag.Exterior) != 0` identifies a destination on a submarine exterior even when the node also has `Swim`. `ProjectPointAsync` returns only the projected position and distance as its payload.
+
+**Obstacle clearance.** A clear projection also requires room for the profile. Fixed ice and destructible level objects can block a route without adding a `Terrain` face. For level objects, the snapshot skips sensors and fixtures that do not collide with characters. Circular obstacles use a circumscribed 16-sided polygon, so a narrow gap can fail clearance near a corner. Selective colliders use the item's position and rotation at round setup.
 
 ## Configure a profile
 
@@ -69,6 +99,17 @@ Character queries project onto the nearest traversable face. At equal distance, 
 - **Abilities.** All abilities default to off. Doors, buttons, controllers, and ladders require a positive `InteractionRange`, `CanInteract`, and the corresponding ability. `Species` controls selective collisions. Custom items can allow multiple species by adding one `navspecies:<name>` tag per species. Untagged items impose no additional species restriction.
 - **Doors.** Passable open or broken doors require no action. Manual operation requires an integrated button that toggles the door on click. Remote operation requires a verifiable direct connection from a controller output to `toggle` or `set_state`. The query checks output values, power, and state. Controllers tagged `button` or with `button` in their identifier count as buttons. Recheck complex wiring, credentials, equipment, and mission requirements before acting. The query does not simulate these conditions.
 - **Vessels.** `NavBounds(left, bottom, right, top)` uses signed offsets from the origin. Virtual vessels use `DockedBounds` when supplied and otherwise use `Bounds`. Setting `VesselId` selects the actual docked bounds for that frame and excludes vessels in the same group. An unknown ID returns `InvalidInput`. `SafetyMargin` expands all four sides. A feasible route still requires steering, inertia prediction, and live action checks.
+
+## Crew obstacle clearing
+
+`NavMeshQuery` evaluates a snapshot. It can plan a door interaction or a crossing through an existing breach. `NavAction.Breach` describes that crossing. The query never schedules cutting, waits for automation, or returns a partial crew approach to a blocked objective. If an automatic door opens or an obstacle disappears, submit a new query after the change reaches a later snapshot.
+
+The built-in crew AI can wait for a door, recheck the route and use a carried cutter when no route is available. This can damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| Crew Can Break Doors and Walls (`PathFindingRework.ClearObstacles`) | On | Allows bots to clear blocking doors, walls, ice and destructible objects. |
+| Maximum Obstacle Breaking Time (`PathFindingRework.ObstacleBreakSeconds`) | 20 seconds | Accepts 1–120 seconds per obstacle and task. The timer starts with the first damage. Door waiting time is excluded and all sections of one wall share the limit. |
 
 ## Sessions and scheduling
 

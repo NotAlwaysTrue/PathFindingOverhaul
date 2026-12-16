@@ -9,7 +9,7 @@ namespace PathFindingOverhaul;
 
 // Coordinates are relative to the rigid body. Its transform is the only part
 // that changes after the round's clearance meshes have been prepared.
-internal sealed class MovingSurface
+internal sealed partial class MovingSurface
 {
     internal readonly Body Body;
     private readonly Vector2[][] polygons;
