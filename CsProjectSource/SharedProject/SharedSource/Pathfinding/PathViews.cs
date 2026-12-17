@@ -249,7 +249,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool NativeNodes => nativeNodes ??= UsesNativePenalty(finder.GetSingleNodePenalty, CharacterNodePenalty) &&
         finder.GetSingleNodePenalty?.Target == finder.GetNodePenalty?.Target;
 
-    // Direct crouches and far-side walk checks stay in one hull and
+    // Direct crouches stay in one hull and
     // satisfy GoTo's inside-only predicate. Keep other filters intact.
     private bool CanUseShortcut(bool allowInsideOnly) => NativeActor != null &&
         (filter == null || allowInsideOnly && InsideOnly) && NativeNodes;
@@ -304,7 +304,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     }
 
     internal bool AllowsStack(Region from, Vector2 at, List<Gap> doors, AgentShape shape,
-        out Door? blocker, out int cuts)
+        out Door? blocker, out int cuts, ISpatialEntity? protectedGoal = null)
     {
         blocker = null;
         cuts = 0;
@@ -323,7 +323,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
                 NavigationWorld.Instance.DoorAllowed(door,actor) &&
                 (gap.Open < 0.9f || NavigationWorld.CheckDoor(door,actor,approach)) &&
                 SinglePenalty(point,approach) is float cost && float.IsFinite(cost)) { continue; }
-            if (!shape.PlanStackCuts || !NavigationWorld.CanCutSection(door,actor)) { return false; }
+            if (!shape.PlanStackCuts || protectedGoal == door.Item || protectedGoal == gap ||
+                !NavigationWorld.CanCutSection(door,actor)) { return false; }
             blocker ??= door;
             cuts++;
         }
@@ -403,9 +404,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             ? cost : float.PositiveInfinity;
     }
 
-    internal float DirectCost(RoutePoint from, RoutePoint to, bool checkWallExit = false)
+    internal float DirectCost(RoutePoint from, RoutePoint to)
     {
-        if (!CanUseShortcut(crouching || checkWallExit) || NativeActor is not { AnimController.CanWalk: true } actor ||
+        if (!CanUseShortcut(crouching) || NativeActor is not { AnimController.CanWalk: true } actor ||
             from.Region != to.Region || from.Region.Key.Hull == null || from.Gap != null || to.Gap != null)
         { return float.PositiveInfinity; }
         var action = EnvironmentAction(from,to);

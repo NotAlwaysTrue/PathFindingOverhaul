@@ -48,7 +48,7 @@ internal sealed partial class QueryKernel
             { return new(NavQueryStatus.Success,round,frame,frame) { Point = from.Point, Cost = Vector2.Distance(input.Start,from.Point) }; }
             if (!Project(input.End,range,out var to)) { return Result(NavQueryStatus.NoProjection); }
             NavDestructionTarget? obstacle = null;
-            if (!Route(from,to,straight))
+            if (!Route(from,to,straight,profile.CanInteract && Allows(NavDestruction.Door)))
             {
                 if (layer != 0)
                 {

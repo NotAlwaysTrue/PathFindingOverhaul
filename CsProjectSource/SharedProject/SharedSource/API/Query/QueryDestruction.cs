@@ -5,31 +5,21 @@ namespace PathFindingOverhaul;
 internal sealed partial class QueryKernel
 {
     private bool breakingDoors;
+    private int doorVisit;
+    private float doorScore;
     private bool Allows(NavDestruction kind) => (request.AllowedDestruction & kind) != 0;
 
     private NavDestructionTarget? DestructiveApproach(Location from,Location to)
     {
         if (!profile.CanInteract) { return null; }
-        if (Allows(NavDestruction.Door))
+        if (doorVisit >= 0)
         {
-            // Search through breakable doors only after all ordinary detours failed.
-            // The speculative tail is never handed to the caller.
-            breakingDoors = true;
-            try
-            {
-                if (Route(from,to,false))
-                {
-                    int i = path.FindIndex(static n => n.Action == NavAction.BreakDoor);
-                    if (i >= 0 && path[i].Interaction is { } op)
-                    {
-                        var gate = world.Gates[op.PassageId];
-                        path.RemoveRange(i+1,path.Count-i-1);
-                        path[i] = path[i] with { Interaction = null };
-                        return new(NavDestruction.Door,gate.Door.Id,null,gate.Door.Position);
-                    }
-                }
-            }
-            finally { breakingDoors = false; }
+            Check(true);
+            AppendVisits(doorVisit);
+            Smooth();
+            var gate = world.Gates[path[^1].Interaction!.Value.PassageId];
+            path[^1] = path[^1] with { Interaction = null };
+            return new(NavDestruction.Door,gate.Door.Id,null,gate.Door.Position);
         }
         if (world.Face(from.Face).Sea && world.Face(to.Face).Sea)
         { return ExteriorTarget(from,to); }
@@ -39,19 +29,21 @@ internal sealed partial class QueryKernel
 
     private bool BreakDoor(Location at,QGate gate,Vector2 via)
     {
-        if (!breakingDoors || !gate.Breakable || at.Mode == NavAction.Climb) { return false; }
+        if (!breakingDoors || !gate.Breakable || at.Mode == NavAction.Climb ||
+            gate.Door.Species is { } species && !QTarget.Matches(species,profile.Species)) { return false; }
         var face = world.Face(at.Face);
         var box = Box(at.Mode);
-        var axis = gate.Horizontal ? Vector2.UnitX : Vector2.UnitY;
-        float side = Vector2.Dot(at.Point-gate.Center,axis);
-        if (side == 0) { return false; }
-        float inset = (gate.Horizontal ? box.Right : box.Top)+8;
-        var desired = via+axis*(Math.Sign(side)*inset);
+        var normal = ApproachNormal(at,gate,false);
+        if (normal == Vector2.Zero || Vector2.Dot(request.End-gate.Center,normal) >= 0 ||
+            Vector2.DistanceSquared(via,request.End) >= Vector2.DistanceSquared(request.Start,request.End))
+        { return false; }
+        float inset = -Vector2.Dot(normal,normal.X+normal.Y > 0 ? box.Low : box.High)+8;
+        var desired = via+normal*Math.Max(0,inset-Vector2.Dot(via-gate.Center,normal));
         var point = Closest(face,desired,at.Mode);
         if (Vector2.DistanceSquared(point,desired) > 0.01f && face.Hull is ushort room &&
             Supported(room,at.Point,desired,at.Mode) && Supported(room,desired,via,at.Mode))
         { point = desired; }
-        if (Vector2.Dot(point-gate.Center,axis)*Math.Sign(side) < inset-1 ||
+        if (Vector2.Dot(point-gate.Center,normal) < inset-1 ||
             Vector2.DistanceSquared(point,gate.Door.Position) > 130*130 ||
             !Clear(face,at.Point,point,box) || !Clear(face,point,via,box) ||
             !Clear(face,point,gate.Door.Position,default)) { return false; }
@@ -90,7 +82,26 @@ internal sealed partial class QueryKernel
         return null;
     }
 
-    // As in Navigator.ApproachWall, verify both legs but return only the approach.
+    private QSolid? FirstSolid(QPart part,Vector2 start,Vector2 end,out (float Start,float End) interval)
+    {
+        solids.Clear();
+        part.Obstacles.Collect(Vector2.Min(start,end),Vector2.Max(start,end),solids);
+        QSolid? first = null;
+        interval = (1,1);
+        foreach (int i in solids)
+        {
+            Check();
+            var solid = part.Solids[i];
+            if (solid.Outside || !Blocks(solid) ||
+                !ExteriorObstacles.SweepBounds(solid.Points,start,end,default,out var hit,0.01f) ||
+                hit.Start >= interval.Start) { continue; }
+            first = solid;
+            interval = hit;
+        }
+        return first;
+    }
+
+    // Only the current obstruction and the route to its near side are known.
     private bool TryIndoorTarget(Location from,Location to,out NavDestructionTarget? result)
     {
         result = default;
@@ -108,22 +119,26 @@ internal sealed partial class QueryKernel
         var pose = world.Poses[index];
         var a = pose.Local(from.Point);
         var b = pose.Local(to.Point);
-        solids.Clear();
-        part.Obstacles.Collect(Vector2.Min(a,b),Vector2.Max(a,b),solids);
-        QSolid? barrier = null;
-        float enter = 1, exit = 0;
-        foreach (int i in solids)
+        var box = Box(from.Mode);
+        var offset = Vector2.Zero;
+        var barrier = FirstSolid(part,a,b,out var hit);
+        if (barrier == null && Allows(NavDestruction.Wall))
         {
-            Check();
-            var solid = part.Solids[i];
-            if (!Blocks(solid) || !ExteriorObstacles.SweepBounds(solid.Points,a,b,default,out var hit,0.01f) ||
-                hit.Start >= enter) { continue; }
-            enter = hit.Start;
-            exit = hit.End;
-            barrier = solid;
+            // A shoulder may clip the edge of a hole. Only widen that same structure.
+            offset = Math.Abs(b.X-a.X) > Math.Abs(b.Y-a.Y)
+                ? Vector2.UnitY*Math.Max(0,box.Top-1) : Vector2.UnitX*Math.Max(0,box.Right-1);
+            barrier = FirstSolid(part,a+offset,b+offset,out hit);
+            if (barrier == null)
+            {
+                offset = -offset;
+                barrier = FirstSolid(part,a+offset,b+offset,out hit);
+            }
+            if (barrier?.Wall is not { } pierced) { return false; }
+            int center = pierced.Section(Vector2.Lerp(a,b,hit.Start));
+            if ((uint)center >= pierced.Intact.Length || pierced.Intact[center]) { return false; }
         }
-        if (barrier == null || enter <= 0 || exit >= 1) { return false; }
-        var contact = Vector2.Lerp(a,b,enter);
+        if (barrier == null || hit.Start <= 0 || hit.End >= 1) { return false; }
+        var contact = Vector2.Lerp(a,b,hit.Start)+offset;
         int? section = null;
         Vector2 normal;
         if (barrier.Wall is { } wall && Allows(NavDestruction.Wall))
@@ -136,35 +151,19 @@ internal sealed partial class QueryKernel
         { normal = Vector2.Normalize(b-a); }
         else { return false; }
         if (Vector2.Dot(normal,b-a) < 0) { normal = -normal; }
-        var opposite = contact + normal*Vector2.Dot(normal,(b-a)*(exit-enter));
-        var aim = pose.World((contact+opposite)*0.5f);
-        var box = Box(from.Mode);
+        var aim = pose.World(contact+normal*Math.Min(2,Vector2.Dot(normal,(b-a)*(hit.End-hit.Start))*0.5f));
         float pad = Math.Abs(normal.X)*box.Right + Math.Abs(normal.Y)*box.Top + 8;
-        if (!Project(pose.World(contact)-normal*pad,80,out var near) ||
-            !Project(pose.World(opposite)+normal*pad,80,out var far) ||
-            !Inside(near) || !Inside(far) ||
-            Vector2.Dot(near.Point-pose.World(contact),normal) >= 0 ||
-            Vector2.Dot(far.Point-pose.World(opposite),normal) <= 0 ||
-            near.Mode == NavAction.Walk && far.Point.Y-near.Point.Y > 50) { return false; }
+        if (!Project(pose.World(contact-offset)-normal*pad,80,out var near) ||
+            !Inside(near) || near.Mode == NavAction.Climb ||
+            Vector2.Dot(near.Point-pose.World(contact),normal) >= 0) { return false; }
 
-        // Reject a second solid, including a different wall on the same partition.
+        // Another collider in front of the intended section still blocks the tool.
         var start = pose.Local(near.Point);
-        var end = pose.Local(far.Point);
-        if (!ExteriorObstacles.SweepBounds(barrier.Points,start,pose.Local(aim),default,out var reach) ||
-            barrier.Wall is { } structure && structure.Section(Vector2.Lerp(start,pose.Local(aim),reach.Start)) != section)
+        var end = pose.Local(aim);
+        if (FirstSolid(part,start,end,out var reach) != barrier ||
+            barrier.Wall is { } structure && structure.Section(Vector2.Lerp(start,end,reach.Start)) != section)
         { return false; }
-        solids.Clear();
-        part.Obstacles.Collect(Vector2.Min(start,end)+box.Low,Vector2.Max(start,end)+box.High,solids);
-        foreach (int i in solids)
-        {
-            Check();
-            var solid = part.Solids[i];
-            if (barrier.Wall != null && ReferenceEquals(solid.Wall,barrier.Wall) ||
-                barrier.Item != null && solid.Item == barrier.Item) { continue; }
-            if (Blocks(solid) &&
-                ExteriorObstacles.SweepBounds(solid.Points,start,end,box,out _,0.01f)) { return false; }
-        }
-        if (!Route(far,to,false) || !Route(from,near,false)) { return false; }
+        if (!Route(from,near,false)) { return false; }
         result = new(section.HasValue ? NavDestruction.Wall : NavDestruction.Item,
             barrier.Wall?.Id ?? barrier.Item,section,aim);
         return true;

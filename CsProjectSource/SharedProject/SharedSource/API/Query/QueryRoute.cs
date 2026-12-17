@@ -17,6 +17,8 @@ internal sealed partial class QueryKernel
 
     private void ClearSearch()
     {
+        doorVisit = -1;
+        breakingDoors = false;
         best.Clear();
         frontier.Clear();
         visits.Clear();
@@ -42,9 +44,20 @@ internal sealed partial class QueryKernel
         path.Add(new(at.Point,f.Id,Tags(f,at.Point),step.Action,f.Sub,f.Hull,step.Operation,cost));
     }
 
-    private bool Route(Location from,Location to,bool straight)
+    private void AppendVisits(int index)
+    {
+        for (int v = index; v > 0; v = visits[v].Previous) { reverse.Add(v); }
+        for (int i = reverse.Count-1; i >= 0; i--)
+        {
+            var visit = visits[reverse[i]];
+            for (int j = 0; j < visit.Count; j++) { Append(transitions[visit.First+j]); }
+        }
+    }
+
+    private bool Route(Location from,Location to,bool straight,bool collectDoors = false)
     {
         ClearSearch();
+        breakingDoors = collectDoors;
         var source = world.Face(from.Face);
         var target = world.Face(to.Face);
         NavInteraction? ladder = null;
@@ -75,12 +88,7 @@ internal sealed partial class QueryKernel
                 at.Mode == to.Mode && face.Sea && target.Sea && at.Mode == NavAction.Swim &&
                 Clear(face,at.Point,to.Point,Box(at.Mode)))
             {
-                for (int v = index; v > 0; v = visits[v].Previous) { reverse.Add(v); }
-                for (int i = reverse.Count-1; i >= 0; i--)
-                {
-                    var visit = visits[reverse[i]];
-                    for (int j = 0; j < visit.Count; j++) { Append(transitions[visit.First+j]); }
-                }
+                AppendVisits(index);
                 if (standAtGoal) { Append(new(new(to.Face,lowGoal,at.Mode),at.Mode)); }
                 Append(new(to,to.Mode));
                 Smooth();
@@ -155,10 +163,22 @@ internal sealed partial class QueryKernel
         Vector2 p = current.At.Point;
         foreach (var step in steps) { cost += Vector2.Distance(p,step.At.Point); p = step.At.Point; }
         var at = steps[^1].At;
-        var key = (at.Face,at.Mode);
-        if (best.TryGetValue(key,out int old) && visits[old].Cost <= cost+0.001f) { return; }
-        best[key] = visits.Count;
-        frontier.Enqueue(visits.Count,(cost+Vector2.Distance(p,to.Point),visits.Count));
+        // A cut competes only with other approaches. Never put a hypothetical
+        // landing in the frontier or supersede an ordinary route to this face.
+        if (steps[^1].Action == NavAction.BreakDoor)
+        {
+            float score = cost+Vector2.Distance(p,to.Point);
+            if (doorVisit >= 0 && score >= doorScore) { return; }
+            doorScore = score;
+            doorVisit = visits.Count;
+        }
+        else
+        {
+            var key = (at.Face,at.Mode);
+            if (best.TryGetValue(key,out int old) && visits[old].Cost <= cost+0.001f) { return; }
+            best[key] = visits.Count;
+            frontier.Enqueue(visits.Count,(cost+Vector2.Distance(p,to.Point),visits.Count));
+        }
         visits.Add(new(at,index,cost,transitions.Count,steps.Count));
         transitions.AddRange(steps);
     }
@@ -279,6 +299,7 @@ internal sealed partial class QueryKernel
             }
             else if (!BreakDoor(at,closed,via)) { return false; }
         }
+        if (steps.Count > 0 && steps[^1].Action == NavAction.BreakDoor) { return true; }
         if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
         if (afterExit is { } peerOp)
         {

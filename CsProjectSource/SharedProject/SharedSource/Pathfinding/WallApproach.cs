@@ -83,8 +83,14 @@ internal static partial class Navigator
         NavigationSettings.ClearObstacles && policy.CanApproachBlockedDoors &&
         shape.Actor is { IsBot: true } && GameMain.NetworkMember is not { IsClient: true };
 
-    // Require two ordinary routes on opposite sides of one solid section.
-    // Neither leg may end at a locked door or at a partial route handoff.
+    private static ISpatialEntity? ObstacleGoal(AgentShape shape, QueryPolicy policy, Vector2 end) =>
+        CanClearObstacle(shape,policy) && shape.Actor?.AIController is HumanAIController ai &&
+        ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: { } goal } &&
+        goal is not (Gap or Entity { Removed: true }) && Vector2.DistanceSquared(goal.WorldPosition,end) <= 16
+            ? goal : null;
+
+    // Only the actor-side approach is required. The next obstacle is unknown
+    // until this one opens and a new search starts in the updated geometry.
     private static SteeringPath? ApproachWall(Vector2 start, Vector2 end, AgentShape shape,
         QueryPolicy policy, bool visibility, string reason, SteeringRequest request,
         (Face? Face, Vector2 Point)? projectedStart = null, (Face? Face, Vector2 Point)? projectedEnd = null)
@@ -93,9 +99,7 @@ internal static partial class Navigator
         var destination = Hull.FindHull(end)?.Submarine;
         if ((actor.CurrentHull?.Submarine ?? destination) is not { } sub ||
             destination != null && destination != sub ||
-            actor.AIController is not HumanAIController ai ||
-            ai.ObjectiveManager.GetActiveObjective() is not AIObjectiveGoTo { Target: { } goal } ||
-            goal is Gap or Entity { Removed: true } || Vector2.DistanceSquared(goal.WorldPosition,end) > 16)
+            ObstacleGoal(shape,policy,end) is not { } goal)
         { return null; }
 
         var source = projectedStart ?? Endpoint(start,shape,actor.CurrentHull,policy,true,visibility,preferred:sub);
@@ -123,23 +127,17 @@ internal static partial class Navigator
         if (ObstacleSteering.AlreadyTried(actor,wall)) { return null; }
         if (offset != Vector2.Zero && (wall is not Structure pierced ||
             !pierced.SectionBodyDisabled(pierced.FindSectionIndex(hit-offset)))) { return null; }
-        // Find the opposite surface in the wall's physics frame, including
-        // rotated structures and prefabs with an offset collision body.
-        if (WallApproach.FirstWall(hit-normal*160,hit+normal*2,actor) != wall) { return null; }
-        var opposite = ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition);
-        var middle = (hit+opposite)*0.5f;
-        var obstacle = new WallApproach(wall,section,middle);
-        if (!obstacle.Intact || Vector2.Dot(target.Point-sub.Position-opposite,normal) >= 0) { return null; }
+        // Aim just inside the first surface. A reverse ray could hit the
+        // next barrier instead, even when the current section is cuttable.
+        var contact = hit - normal*2;
+        var obstacle = new WallApproach(wall,section,contact);
+        if (!obstacle.Intact) { return NoPath($"Cannot clear obstacle {wall.ID}"); }
+        if (Vector2.Dot(to-contact,normal) >= 0) { return null; }
 
         var near = Project(hit-offset,normal);
-        var far = Project(opposite-offset,-normal);
-        if (near.Face == null || far.Face == null || near.Face == far.Face ||
-            near.Face.Region.Key.Hull == null && far.Face.Region.Key.Hull == null ||
-            far.Point.Y - near.Point.Y > 50 && near.Face.Mode == NavAction.Walk &&
-            !QueryPolicy.BelowWater(near.Face.Region,near.Point))
-        { return null; }
+        if (near.Face == null) { return null; }
         var search = new WallSearch(sub,obstacle,goal,(source.Face,source.Point),(near.Face,near.Point),
-            (far.Face,far.Point),(target.Face,target.Point));
+            (target.Face,target.Point));
         return search.Search(start,end,shape,policy,reason,request);
 
         (Face? Face, Vector2 Point) Project(Vector2 surface, Vector2 side)
@@ -152,20 +150,16 @@ internal static partial class Navigator
             var key = room != null ? RegionKey.Room(room) : world.OpenWaterKey(point,shape,sub);
             return world.Geometry(key,shape).ProjectFor(shape,point,80,
                 (face,p) => Vector2.Dot(p-sub.Position-surface,side) > 0 &&
-                    Vector2.DistanceSquared(p-sub.Position,middle) < 110*110 &&
+                    Vector2.DistanceSquared(p-sub.Position,contact) < 110*110 &&
                     !ExteriorObstacles.SegmentBlocked(key,p,p,shape) &&
                     policy.AllowsApproach(face.Region,p));
         }
     }
 
-    // A wall needs two independent, ordinary paths. Only the approach starts
-    // at the actor. A far-side frontier cannot be handed to live steering.
     private sealed class WallSearch(Submarine sub, WallApproach obstacle, ISpatialEntity goal,
         (Face Face, Vector2 Point) source, (Face Face, Vector2 Point) near,
-        (Face Face, Vector2 Point) far, (Face Face, Vector2 Point) target)
+        (Face Face, Vector2 Point) target)
     {
-        private bool beyondVerified;
-        private RouteRecord? proof;
         private Vector2 actorPosition, destination, framePosition;
 
         internal bool Restore(Vector2 start, Vector2 delta, AgentShape shape, QueryPolicy policy)
@@ -176,78 +170,38 @@ internal static partial class Navigator
                 goal is Entity { Removed: true } || ObstacleSteering.AlreadyTried(shape.Actor,obstacle.Barrier) ||
                 Vector2.DistanceSquared(goal.WorldPosition,destination + delta) > 16 ||
                 Vector2.DistanceSquared(start,actorPosition + delta) > 150 * 150 ||
-                Vector2.DistanceSquared(sub.Position,framePosition + delta) > 0.01f ||
-                proof?.ProofCurrent(policy.GapWidth) == false) { return false; }
+                Vector2.DistanceSquared(sub.Position,framePosition + delta) > 0.01f) { return false; }
             source.Point += delta;
             near.Point += delta;
-            far.Point += delta;
             target.Point += delta;
             // The end filter belongs to the real goal, never the cutting point.
-            return Valid(source.Face) && Valid(near.Face) && Valid(far.Face) && Valid(target.Face) &&
+            return Valid(source.Face) && Valid(near.Face) && Valid(target.Face) &&
                 policy.Endpoint(target.Face,target.Point,false) &&
-                policy.AllowsApproach(near.Face.Region,near.Point) && policy.AllowsApproach(far.Face.Region,far.Point) &&
-                (!beyondVerified || proof != null || DirectExit(shape,policy));
+                policy.AllowsApproach(near.Face.Region,near.Point);
 
             bool Valid(Face face) => !face.Region.Obsolete && face.Region.Key.Hull?.Removed != true &&
                 !face.Region.SwitchesChanged && face.Allows(shape);
-        }
-
-        private bool DirectExit(AgentShape shape, QueryPolicy policy)
-        {
-            var room = far.Face.Region;
-            return room == target.Face.Region && room.Key.Hull != null && policy.PlainInterior &&
-                !room.Blocked(far.Point,target.Point,shape) &&
-                float.IsFinite(policy.DirectCost(new(room,far.Point),new(room,target.Point),checkWallExit:true));
         }
 
         internal SteeringPath? Search(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy,
             string reason, SteeringRequest request, SuspendedSearch? resume = null)
         {
             policy.AllowSegments = false;
-            if (!beyondVerified)
-            {
-                if (resume != null || !DirectExit(shape,policy))
-                {
-                    var beyond = resume == null
-                        ? SearchRoute(far.Point,end,shape,policy,reason,false,sub,far,target,request)
-                        : SearchCorridor(far.Point,end,shape,policy,reason,sub,far,target,request:request,resume:resume);
-                    if (!Routes.TryGetValue(beyond,out var exit) || exit.IsApproach) { return null; }
-                    if (exit.HasContinuation)
-                    {
-                        if (!suspended.TryGetValue(beyond,out var saved)) { return null; }
-                        suspended.Remove(beyond);
-                        var hold = new SteeringPath();
-                        Add(hold,source.Face.Region,source.Point);
-                        Routes.Add(hold,new(shape,[source.Face.Region],[],$"[Checking wall exit] {reason}")
-                            { HasContinuation = true, TravelCost = 0 });
-                        suspended.Add(hold,saved);
-                        return Pause(hold,saved);
-                    }
-                    if (exit.BrokenFooting(beyond)) { return null; }
-                    proof = exit;
-                }
-                beyondVerified = true;
-                resume = null;
-            }
-
             string label = $"Approach wall {obstacle.Barrier.ID}/{obstacle.Section} ({reason})";
             var path = resume == null
                 ? SearchRoute(start,near.Point,shape,policy,label,false,sub,source,near,request)
                 : SearchCorridor(start,near.Point,shape,policy,label,sub,source,near,request:request,resume:resume);
             if (!Routes.TryGetValue(path,out var route) || route.IsApproach) { return null; }
             if (route.HasContinuation)
-            { return suspended.TryGetValue(path,out var saved) ? Pause(path,saved) : null; }
-            route.BlockedWall = obstacle;
-            return path;
-
-            SteeringPath Pause(SteeringPath pending, SuspendedSearch state)
             {
+                if (!suspended.TryGetValue(path,out var saved)) { return null; }
                 actorPosition = start;
                 destination = end;
                 framePosition = sub.Position;
-                state.Wall = this;
-                return pending;
+                saved.Wall = this;
             }
+            else { route.BlockedWall = obstacle; }
+            return path;
         }
     }
 }

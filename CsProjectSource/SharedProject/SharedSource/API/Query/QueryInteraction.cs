@@ -9,12 +9,20 @@ internal sealed partial class QueryKernel
     {
         first = null;
         var box = Box(at.Mode);
+        Step? cut = null;
         if (primary is { } door && !Add(door)) { return false; }
         foreach (var leaf in stack.Leaves)
         {
             if (y+box.Bottom >= leaf.Bottom && y+box.Top <= leaf.Top) { continue; }
             if (!world.Gates.TryGetValue(leaf.Gate,out var gate) || !gate.Enabled ||
                 gate.PassageId == request.ExcludedPassageId || !Add(gate)) { return false; }
+        }
+        // The returned path ends at the first cut. Keep all normal controls ahead
+        // of it regardless of the order in which the hull enumerated its gaps.
+        if (cut is { } work)
+        {
+            if (steps.Count > 0 && steps[^1].At != at) { steps.Add(new(at,at.Mode)); }
+            steps.Add(work);
         }
         if (straight)
         {
@@ -37,7 +45,13 @@ internal sealed partial class QueryKernel
             int previous = steps.Count;
             if (!straight && previous > 0 && steps[^1].At != at) { steps.Add(new(at,at.Mode)); }
             int begin = steps.Count;
-            if (!Operate(at,gate,via,start,straight,out var op)) { return BreakDoor(at,gate,via); }
+            if (!Operate(at,gate,via,start,straight,out var op))
+            {
+                if (!BreakDoor(at,gate,via)) { return false; }
+                cut ??= steps[^1];
+                steps.RemoveRange(previous,steps.Count-previous);
+                return true;
+            }
             for (int i = 0; i < previous; i++)
             {
                 if (steps[i].Operation?.ObjectId != op.ObjectId) { continue; }
@@ -72,17 +86,23 @@ internal sealed partial class QueryKernel
             (inside || t.ThroughWalls || Clear(face,point,target,default));
     }
 
+    private Vector2 ApproachNormal(Location at,QGate gate,bool inPassage)
+    {
+        var face = world.Face(at.Face);
+        var normal = gate.Horizontal ? Vector2.UnitX : Vector2.UnitY;
+        float side = Vector2.Dot(normal,world.Poses[face.Part].World(face.Center)-gate.Center);
+        if (inPassage || Math.Abs(side) < 0.1f || face.Sea) { side = Vector2.Dot(normal,at.Point-gate.Center); }
+        return inPassage && Math.Abs(side) < 0.1f ? Vector2.Zero : normal*Math.Sign(side);
+    }
+
     private bool Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,out NavInteraction interaction,
         bool inPassage = false)
     {
         interaction = default;
         if (!profile.CanInteract || !gate.Door.Allows(profile.Species)) { return false; }
         var face = world.Face(at.Face);
-        var normal = gate.Horizontal ? Vector2.UnitX : Vector2.UnitY;
-        float side = Vector2.Dot(normal,world.Poses[face.Part].World(face.Center)-gate.Center);
-        if (inPassage || Math.Abs(side) < 0.1f || face.Sea) { side = Vector2.Dot(normal,at.Point-gate.Center); }
-        if (inPassage && Math.Abs(side) < 0.1f) { return false; }
-        normal *= Math.Sign(side);
+        var normal = ApproachNormal(at,gate,inPassage);
+        if (inPassage && normal == Vector2.Zero) { return false; }
         var box = Box(at.Mode);
         float inset = Math.Max(0,-Vector2.Dot(normal,normal.X+normal.Y > 0 ? box.Low : box.High));
         float bestDistance = float.PositiveInfinity;
