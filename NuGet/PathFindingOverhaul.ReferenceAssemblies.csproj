@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <PackageId>PathFindingOverhaul.ReferenceAssemblies</PackageId>
-    <PackageVersion>1.1.11</PackageVersion>
+    <PackageVersion>1.1.12</PackageVersion>
     <PackageOutputPath>../bin/Packages</PackageOutputPath>
     <Authors>NotAlwaysTrue</Authors>
     <Description>Barotrauma compile-time references for PathFinding Overhaul on Windows, Linux and macOS. Install the runtime mod separately.</Description>

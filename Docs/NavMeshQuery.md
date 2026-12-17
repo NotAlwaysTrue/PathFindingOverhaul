@@ -2,6 +2,8 @@
 
 Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
+**Upgrading from 1.1.11.** Version 1.1.12 improves how crew choose and recheck destinations for item and character interactions. The public query API is unchanged.
+
 **Upgrading from 1.1.10.** Version 1.1.11 adds `QueryAsync`, [passage exclusions](#passage-ids-and-stacked-doors) and [opt-in destructive paths](#destructive-paths). Existing calls continue to request ordinary routes. Check `IsPartial` when enabling destruction.
 
 **Changes in 1.1.10.** Indoor meshes now exclude walking surfaces buried in solids or blocked by a thin deck. When both ends of a walking segment are dry on a restricted ramp, PFO checks capsule clearance for humanoids whose active collider is at least as tall as it is wide. Other profiles cannot cross the restricted extension. For missing routes, enable the mesh display and run [`navmesh invalid`](NavigationMarkers.md) to inspect rejected surfaces and gap labels.
@@ -124,7 +126,7 @@ Vertically adjacent openings between the same two rooms can provide combined cle
 
 ## Destructive paths
 
-Use the 1.1.11 runtime and reference assembly for `NavQueryRequest.AllowedDestruction`. Existing request constructors, convenience methods and batch signatures remain available.
+Use the 1.1.12 runtime and reference assembly for `NavQueryRequest.AllowedDestruction`. Existing request constructors, convenience methods and batch signatures remain available.
 
 Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
 
