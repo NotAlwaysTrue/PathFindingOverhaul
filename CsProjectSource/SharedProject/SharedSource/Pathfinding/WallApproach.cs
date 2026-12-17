@@ -162,7 +162,7 @@ internal static partial class Navigator
     {
         private Vector2 actorPosition, destination, framePosition;
 
-        internal bool Restore(Vector2 start, Vector2 delta, AgentShape shape, QueryPolicy policy)
+        internal bool Restore(Vector2 start, Vector2 delta, AgentShape shape, QueryPolicy policy, bool visibility)
         {
             if (!CanClearObstacle(shape,policy) || !obstacle.Intact || obstacle.Barrier.Submarine != sub ||
                 shape.Actor?.AIController is not HumanAIController ai ||
@@ -176,7 +176,7 @@ internal static partial class Navigator
             target.Point += delta;
             // The end filter belongs to the real goal, never the cutting point.
             return Valid(source.Face) && Valid(near.Face) && Valid(target.Face) &&
-                policy.Endpoint(target.Face,target.Point,false) &&
+                ValidStoredDestination(target.Face,target.Point,shape,policy,destination + delta,visibility) &&
                 policy.AllowsApproach(near.Face.Region,near.Point);
 
             bool Valid(Face face) => !face.Region.Obsolete && face.Region.Key.Hull?.Removed != true &&

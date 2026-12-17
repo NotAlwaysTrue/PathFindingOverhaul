@@ -141,6 +141,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal SearchBudget Budget { get; } = budget ?? new(finder.isCharacter);
     internal bool AllowSegments { get; set; }
     internal bool IsolatedDestination { get; set; }
+    internal bool MissingDestination { get; set; }
     internal string? BlockedReason { get; private set; }
 
     private static bool UsesNativePenalty(Delegate? callback, MethodInfo method) =>

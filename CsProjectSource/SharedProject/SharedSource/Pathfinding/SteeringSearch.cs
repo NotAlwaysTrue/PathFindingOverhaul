@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Barotrauma;
+using FarseerPhysics;
 using Microsoft.Xna.Framework;
 
 namespace PathFindingOverhaul;
@@ -13,7 +14,8 @@ internal static partial class Navigator
 
     private readonly record struct SteeringRequest(PathFinder Finder, AgentShape Shape, Submarine? Host,
         Vector2 Goal, float Width, float Outside, bool Visibility, Delegate? StartFilter, Delegate? EndFilter,
-        Delegate? NodeFilter, Delegate? EdgePenalty, Delegate? NodePenalty, bool PenalizeOutside);
+        Delegate? NodeFilter, Delegate? EdgePenalty, Delegate? NodePenalty, bool PenalizeOutside,
+        ISpatialEntity? GoalEntity = null);
 
     private sealed class SuspendedSearch(SteeringRequest request, (Face Face, Vector2 Point) source,
         (Face Face, Vector2 Point) target, Vector2 start, SearchBuffers buffers, int nearest,
@@ -45,10 +47,12 @@ internal static partial class Navigator
             if (!Buffers.Current(delta) || !Source.Face.Allows(next.Shape) || !Target.Face.Allows(next.Shape)) { return false; }
             if (Wall != null)
             {
-                if (!Wall.Restore(from,delta,next.Shape,policy)) { return false; }
+                if (!Wall.Restore(from,delta,next.Shape,policy,next.Visibility)) { return false; }
             }
             else if (Vector2.DistanceSquared(from,position + delta) > 150 * 150 ||
-                !policy.Endpoint(Target.Face,Target.Point + delta,false)) { return false; }
+                !ValidStoredDestination(Target.Face,Target.Point + delta,next.Shape,policy,
+                    ConvertUnits.ToDisplayUnits(next.Goal) + (next.Host?.Position ?? Vector2.Zero),next.Visibility))
+            { return false; }
             Source.Point += delta;
             Target.Point += delta;
             if (delta != Vector2.Zero) { Buffers.Translate(delta); }

@@ -268,7 +268,7 @@ internal sealed partial class Region
     // triangle toward its vertices and edges before rejecting the whole face.
     internal (Face? Face, Vector2 Point) ProjectFor(AgentShape shape, Vector2 world, float range,
         Func<Face,Vector2,bool> allowed, Func<Vector2,float>? preference = null,
-        Func<Face,Vector2,float>? placementPenalty = null)
+        Func<Face,Vector2,float>? placementPenalty = null, QueryPolicy? crewDestination = null)
     {
         var local = ToLocal(world);
         Face? best = null;
@@ -281,7 +281,15 @@ internal sealed partial class Region
             var point = ToWorld(face.Closest(local));
             float distance = Vector2.DistanceSquared(point,world);
             if (distance > range * range || distance > score) { continue; }
-            if (!Blocked(point,point,shape,face.Mode))
+            var mode = crewDestination == null ? face.Mode : DestinationMode(face,point,shape,crewDestination);
+            if (mode == null)
+            {
+                if (!TryWaterLanding(face,world,point,shape,out point)) { continue; }
+                distance = Vector2.DistanceSquared(point,world);
+                if (distance > range * range || distance > score) { continue; }
+                mode = NavAction.Swim;
+            }
+            if (!Blocked(point,point,shape,mode))
             {
                 Consider(face,point,distance);
                 if (score < 0.001f) { break; }
@@ -291,9 +299,9 @@ internal sealed partial class Region
             for (int i = 0; i < 3; i++)
             {
                 var vertex = ToWorld(face.Vertices[i]);
-                ClearParts(new(point,vertex),shape,face.Mode,parts);
+                ClearParts(new(point,vertex),shape,mode.Value,parts);
                 foreach (var part in parts) { Consider(face,part.A); }
-                ClearParts(new(vertex,ToWorld(face.Vertices[(i+1)%3])),shape,face.Mode,parts);
+                ClearParts(new(vertex,ToWorld(face.Vertices[(i+1)%3])),shape,mode.Value,parts);
                 foreach (var part in parts) { Consider(face,MeshMath.Closest(part.A,part.B,world)); }
             }
         }
@@ -305,6 +313,9 @@ internal sealed partial class Region
             {
                 distanceSquared = Vector2.DistanceSquared(candidate,world);
                 if (distanceSquared > range * range) { return; }
+                // Clipping away a blocker can move the point across the waterline.
+                if (crewDestination != null && (DestinationMode(face,candidate,shape,crewDestination) is not { } mode ||
+                    Blocked(candidate,candidate,shape,mode))) { return; }
             }
             float cost = distanceSquared + (preference?.Invoke(candidate) ?? 0);
             if (cost > score || !allowed(face,candidate)) { return; }

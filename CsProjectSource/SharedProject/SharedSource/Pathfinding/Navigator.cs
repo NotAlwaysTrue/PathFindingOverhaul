@@ -466,7 +466,8 @@ internal static partial class Navigator
         string description = $"{cause} ({reason})";
         SteeringRequest? request = allowSegments && shape.Actor != null && !localSwimProbe
             ? new(finder, shape, host, end, gapWidth, outsidePenalty, visibility, startFilter, endFilter,
-                nodeFilter, finder.GetNodePenalty, finder.GetSingleNodePenalty, finder.ApplyPenaltyToOutsideNodes)
+                nodeFilter, finder.GetNodePenalty, finder.GetSingleNodePenalty, finder.ApplyPenaltyToOutsideNodes,
+                CrewDestination.For(shape,b)?.Target)
             : null;
         bool resumedWall = false;
         SteeringPath path;
@@ -617,9 +618,11 @@ internal static partial class Navigator
         // failed route. A feasibility query must not promise a future breach.
         if (path.Unreachable && !resumedWall && !policy.IsolatedDestination && request.HasValue && CanClearObstacle(shape,policy))
         {
+            // The exterior probe checks its own destination and crossing directly.
             if (shape.Actor!.Submarine == null && Hull.FindHull(b) == null)
             { path = ApproachExterior(a,b,shape,policy,description) ?? path; }
-            else { path = ApproachWall(a,b,shape,policy,visibility,description,request.Value) ?? path; }
+            else if (!policy.MissingDestination && !budget.Exhausted)
+            { path = ApproachWall(a,b,shape,policy,visibility,description,request.Value) ?? path; }
         }
         if (path.Unreachable && budget.Exhausted) { path = NoPath(budget.Failure); }
         if (Routes.TryGetValue(path, out var record))
@@ -869,10 +872,14 @@ internal static partial class Navigator
                 return penalty;
             }
             float range = h == null ? Math.Max(140, (shape.High - shape.Low).Length()) : Math.Max(180, h.Rect.Height);
+            var crew = !first && workRoom == null && h != null && shape.Walk &&
+                shape.Actor?.AIController is HumanAIController ? policy : null;
+            var goal = crew == null ? null : CrewDestination.For(shape,p);
             bool Allowed(Face face,Vector2 point) =>
                 access.Allows(face) &&
                 !ExteriorObstacles.SegmentBlocked(key,point,point,shape) &&
-                policy.Endpoint(face, point, first) && (!visibility || Visible(p, point, region));
+                policy.Endpoint(face,point,first) && goal?.Allows(face,point,shape) != false &&
+                (!visibility || Visible(p,point,region));
             // Points inside an excluded island must never snap through its wall.
             var occupied = shape.Actor == null ? region.Project(p,0.04f).Face : null;
             if (occupied?.Allows(shape) == true && (!access.Allows(occupied) ||
@@ -881,7 +888,8 @@ internal static partial class Navigator
                 return (null,default);
             }
             range = Math.Min(range, reach);
-            var best = region.ProjectFor(shape,inset ?? p,range,Allowed,stairs != null || current != null ? Preference : null);
+            var best = region.ProjectFor(shape,inset ?? p,range,Allowed,
+                stairs != null || current != null ? Preference : null,crewDestination:crew);
             // Overlapping hull plates can put an outer walking band below
             // the interior deck. Prefer a close landing on the deck over
             // repeatedly descending a ladder towards the buried band.
@@ -889,23 +897,17 @@ internal static partial class Navigator
             // while the reachable deck still sits above the waterline.
             if (!first && workRoom == null && h != null && shape.Actor?.AIController is HumanAIController &&
                 best.Face is { Mode: NavAction.Walk } floor && !floor.Has(NavTag.Stairs) &&
-                Buried(best.Point))
+                region.Buried(best.Point))
             {
                 var landing = region.ProjectFor(shape,p,Math.Min(range,50), (face,point) =>
                     face.Mode == NavAction.Walk && point.Y > best.Point.Y && !QueryPolicy.BelowWater(region,point) &&
-                    !Buried(point) && Allowed(face,point) && (!requireReachability || world.Reachable(face,shape)));
+                    !region.Buried(point) && Allowed(face,point) && (!requireReachability || world.Reachable(face,shape)),
+                    crewDestination:crew);
                 if (landing.Face != null) { return landing; }
             }
             if (!requireReachability || best.Face == null || world.Reachable(best.Face,shape)) { return best; }
             return region.ProjectFor(shape,inset ?? p,range,(face,point) => Allowed(face,point) && world.Reachable(face,shape),
                 stairs != null || current != null ? Preference : null);
-
-            bool Buried(Vector2 point)
-            {
-                var center = region.ToLocal(point);
-                var feet = center - Vector2.UnitY * (region.WalkOffset - Region.WalkBandHalfHeight - 1);
-                return region.HitsObstacle(center,feet,default,null);
-            }
         }
     }
 
@@ -1173,6 +1175,13 @@ internal static partial class Navigator
         {
             target = Endpoint(end,shape,null,policy,false,visibility,preferred:home,workRoom:room,reach:approach.CloseEnough);
         }
+        // Actor projections already ignore structural reachability. A retry
+        // through a locked door cannot create a missing interaction stance.
+        if (shape.Actor != null && target.Face == null && workRoom == null)
+        {
+            policy.MissingDestination = true;
+            return NoPath("No visible traversable destination for this agent or end filter");
+        }
         if (shape.Actor != null && target.Face != null && workRoom == null && dockingSource == null &&
             NavigationWorld.Instance.IsolatedDestination(source.Face,target.Face,shape))
         {
@@ -1353,6 +1362,12 @@ internal static partial class Navigator
         var passageShape = shape with { PlanStackCuts = policy.AllowSegments && CanClearObstacle(shape,policy) };
         var obstacleGoal = request.HasValue && (approachBlockedDoors || passageShape.PlanStackCuts)
             ? ObstacleGoal(shape,policy,end) : null;
+        var crewGoal = request is { GoalEntity: not null } && resume?.Wall == null &&
+            dst.Region.Key.Hull != null && shape.Walk ? CrewDestination.For(shape,end) : null;
+        // Use the same clearance on the final segment as on the landing.
+        // In particular a drained Walk | Swim deck can require crouching.
+        var landingMode = crewGoal.HasValue
+            ? dst.Region.DestinationMode(target.Face,target.Point,shape,policy) : target.Face.Mode;
         int finish = -1;
         var bestFinish = direct == null ? SearchCost.Infinity : new SearchCost(direct.Cost);
         var targetFrame = dst.Region.Key.Frame;
@@ -1676,7 +1691,7 @@ internal static partial class Navigator
                 }
                 if (v.Face == target.Face)
                 {
-                    var cost = v.Face.Region.Blocked(v.Node.World,dst.World,shape,v.Face.Mode) ||
+                    var cost = landingMode == null || v.Face.Region.Blocked(v.Node.World,dst.World,shape,landingMode) ||
                         ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,dst.World,shape)
                         ? SearchCost.Infinity : v.G + policy.Step(v.Node, dst);
                     if (float.IsFinite(cost.Travel) && cost < bestFinish) { finish = current; bestFinish = cost; }
@@ -1797,6 +1812,15 @@ internal static partial class Navigator
                     checkEntries = !float.IsFinite(entryBound.Travel);
                 }
             }
+        }
+        if (!paused && !partial && direct == null && (finish < 0 || bestFinish.Doors > 0 || visits[finish].BlockedDoor != null) &&
+            request is { } live && crewGoal is { } goal &&
+            TryAlternateDestination(visits,dst.Region,shape,policy,goal,end,live.Visibility,
+                out int alternateIndex,out var alternate,out var alternateCost))
+        {
+            finish = alternateIndex;
+            dst = alternate;
+            bestFinish = alternateCost;
         }
         if (paused)
         {
