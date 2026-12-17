@@ -45,19 +45,24 @@ internal sealed partial class QueryKernel
             float range = straight ? 0.05f : input.Radius;
             if (!Project(input.Start,range,out var from)) { return Result(NavQueryStatus.NoProjection); }
             if (input.Kind == NavQueryKind.ProjectPoint)
-            { return Result(NavQueryStatus.Success) with { Point = from.Point, Cost = Vector2.Distance(input.Start,from.Point) }; }
+            { return new(NavQueryStatus.Success,round,frame,frame) { Point = from.Point, Cost = Vector2.Distance(input.Start,from.Point) }; }
             if (!Project(input.End,range,out var to)) { return Result(NavQueryStatus.NoProjection); }
+            NavDestructionTarget? obstacle = null;
             if (!Route(from,to,straight))
             {
-                if (layer == 0) { return Result(NavQueryStatus.Unreachable); }
-                layer = 0;
-                if (!Project(input.Start,range,out from) || !Project(input.End,range,out to) || !Route(from,to,straight))
+                if (layer != 0)
+                {
+                    layer = 0;
+                    if (!Project(input.Start,range,out from) || !Project(input.End,range,out to) || !Route(from,to,straight))
+                    { return Result(NavQueryStatus.Unreachable); }
+                }
+                else if (input.AllowedDestruction == NavDestruction.None || (obstacle = DestructiveApproach(from,to)) == null)
                 { return Result(NavQueryStatus.Unreachable); }
             }
             Check();
-            return Result(NavQueryStatus.Success) with
+            return new(NavQueryStatus.Success,round,frame,frame)
             {
-                Cost = path[^1].Cost, Point = to.Point,
+                Cost = path[^1].Cost, Point = path[^1].Position, DestructionTarget = obstacle,
                 Path = input.Kind == NavQueryKind.FindPath ? path.ToArray() : Array.Empty<NavPathNode>()
             };
         }
@@ -84,6 +89,8 @@ internal sealed partial class QueryKernel
     {
         static bool Size(Vector2 v) => v.X > 0 && v.Y > 0 && v.LengthSquared() < 1e12f;
         if (!Enum.IsDefined(request.Kind) || !Enum.IsDefined(profile.Type) ||
+            request.AllowedDestruction != NavDestruction.None && (request.Kind != NavQueryKind.FindPath ||
+                profile.Type != NavQueryType.Humanoid || (request.AllowedDestruction & ~NavDestruction.All) != 0) ||
             !(request.Start.LengthSquared() < 1e16f && request.End.LengthSquared() < 1e16f &&
               request.Radius >= 0 && request.Radius <= 1e7f && request.MaxFaces > 0)) { return false; }
         if (Vessel)
@@ -251,7 +258,11 @@ internal sealed partial class QueryKernel
     private bool Clear(QFace face,Vector2 a,Vector2 b,NavBounds box) =>
         !Hit(face,a,b,box,out _,out _);
 
-    private bool Hit(QFace face,Vector2 a,Vector2 b,NavBounds box,out QSolid? obstacle,out QPose transform)
+    private bool Blocks(QSolid solid) => !(solid.Item is ushort item && world.RemovedItems.Contains(item)) &&
+        (solid.Selective is not ushort key || !world.Switches.TryGetValue(key,out var filter) || filter.Blocks(profile.Species));
+
+    private bool Hit(QFace face,Vector2 a,Vector2 b,NavBounds box,out QSolid? obstacle,out QPose transform,
+        int skipPart = -1)
     {
         obstacle = null;
         transform = default;
@@ -276,7 +287,7 @@ internal sealed partial class QueryKernel
         for (int i = first; i < end; i++)
         {
             var part = face.Sea ? world.Map.Parts[i] : world.Interior[i];
-            if (world.Inactive.Contains(i) || part.Solids.Count == 0 ||
+            if (i == skipPart || world.Inactive.Contains(i) || part.Solids.Count == 0 ||
                 exclude != null && part.Owner is ushort id && Array.IndexOf(exclude,id) >= 0) { continue; }
             var pose = world.Poses[i];
             bool rotated = pose.Sin != 0 || pose.Cos != 1;
@@ -297,9 +308,7 @@ internal sealed partial class QueryKernel
                 var solid = part.Solids[j];
                 if (solid.Outside != face.Sea || solid.Max.X < lo.X || solid.Max.Y < lo.Y ||
                     solid.Min.X > hi.X || solid.Min.Y > hi.Y) { continue; }
-                if (solid.Selective is ushort key && world.Switches.TryGetValue(key,out var filter) &&
-                    !filter.Blocks(profile.Species))
-                { continue; }
+                if (!Blocks(solid)) { continue; }
                 if (rotated)
                 {
                     var points = Array.ConvertAll(solid.Points,pose.World);

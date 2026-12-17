@@ -83,7 +83,8 @@ internal static class DockingPassageRemoved
 }
 
 // The return order normally finishes as soon as the character's coordinate frame changes.
-// The attachment's temporary hull can already use the destination submarine's frame.
+// A swimmer straddling an exterior hatch and a temporary docking hull can
+// both use the destination frame before the character reaches a room.
 [HarmonyPatch]
 internal static class ReturnThroughDockingPassage
 {
@@ -95,14 +96,17 @@ internal static class ReturnThroughDockingPassage
 
     static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
     {
-        var submarine = AccessTools.PropertyGetter(typeof(Character), nameof(Character.Submarine));
+        // Match the declaring type used by the game's call instruction.
+        var submarine = AccessTools.PropertyGetter(typeof(Entity), nameof(Entity.Submarine));
         var target = AccessTools.PropertyGetter(typeof(AIObjectiveReturn), nameof(AIObjectiveReturn.Target));
         var compare = AccessTools.DeclaredMethod(typeof(ReturnThroughDockingPassage), nameof(ReturnFrame));
         var code = instructions.ToList();
         for (int i = 0; i < code.Count; i++)
         {
             var instruction = code[i];
-            if (i + 2 < code.Count && instruction.Calls(submarine) && code[i + 1].opcode == OpCodes.Ldarg_0 && code[i + 2].Calls(target))
+            // Keep the real receiver for character.Submarine.IsConnectedTo(Target).
+            if (i + 3 < code.Count && instruction.Calls(submarine) && code[i + 1].opcode == OpCodes.Ldarg_0 &&
+                code[i + 2].Calls(target) && code[i + 3].opcode.FlowControl == FlowControl.Cond_Branch)
             {
                 yield return new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(instruction);
                 yield return new CodeInstruction(OpCodes.Call, compare);
@@ -112,7 +116,8 @@ internal static class ReturnThroughDockingPassage
     }
 
     private static Submarine? ReturnFrame(Character character, AIObjectiveReturn objective) =>
-        NavigationSettings.Crew && character.Submarine == objective.Target && NavigationWorld.Instance.IsDockingPassage(character.CurrentHull)
+        NavigationSettings.Crew && character.Submarine == objective.Target &&
+            (character.CurrentHull?.Submarine != objective.Target || NavigationWorld.Instance.IsDockingPassage(character.CurrentHull))
             ? null : character.Submarine;
 }
 
@@ -124,11 +129,43 @@ internal static class ReturnEntrance
 {
     private static readonly ConditionalWeakTable<AIObjectiveReturn, HashSet<Hull>> failed = new();
 
+    // Some boats use a thin hull between the hatch and the actual room.
+    // Aim through the open passage so that idle steering doesn't take over
+    // with the swimmer still straddling the hatch.
+    private static void AimInside(AIObjectiveGoTo move, Hull entry)
+    {
+        var shape = AgentShape.ForCharacter(move.character.AIController);
+        if (entry.Rect.Height >= shape.Top - shape.Bottom) { return; }
+        Gap? hatch = null, passage = null;
+        foreach (var gap in entry.ConnectedGaps)
+        {
+            if (gap.IsHorizontal || !NavigationWorld.Usable(gap,0,shape)) { continue; }
+            if (!gap.IsRoomToRoom && gap.ConnectedDoor is { CanBeTraversed: true })
+            {
+                if (hatch != null) { return; }
+                hatch = gap;
+            }
+            else if (gap.IsRoomToRoom && gap.ConnectedDoor == null && gap.ConnectedWall == null)
+            {
+                if (passage != null) { return; }
+                passage = gap;
+            }
+        }
+        if (hatch == null || passage == null ||
+            (hatch.Position.Y - entry.Position.Y) * (passage.Position.Y - entry.Position.Y) >= 0 ||
+            passage.linkedTo.OfType<Hull>().FirstOrDefault(h => h != entry && h.Submarine == entry.Submarine) is not Hull room)
+        { return; }
+        var prior = move.requiredCondition;
+        move.requiredCondition = () => move.character.CurrentHull != entry && (prior?.Invoke() ?? true);
+        move.Target = room;
+    }
+
     internal static HashSet<Hull>? TrackAttempts(AIObjectiveReturn objective, AIObjectiveGoTo move)
     {
         if (!NavigationSettings.Crew || objective.otherFriendlySubAirlockDistanceMultiplier.HasValue ||
             move.Target is not Hull room || room.Submarine != objective.originalTarget) { return null; }
         move.Abandoned += () => failed.GetOrCreateValue(objective).Add(room);
+        AimInside(move,room);
         return failed.TryGetValue(objective, out var tried) && !tried.Contains(room) ? tried : null;
     }
 

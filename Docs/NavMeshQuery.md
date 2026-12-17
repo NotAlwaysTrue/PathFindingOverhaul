@@ -39,7 +39,7 @@ async Task<NavQueryResult[]> Sample(Vector2 a, Vector2 b, Vector2 sea, Cancellat
 }
 ```
 
-Results follow the input order. Check `Success` before reading `Point`, `Cost`, `Path`, or `Faces`. Each `NavPathNode.Interaction` specifies where and how to interact, the object ID, and the passage ID. The caller performs the action.
+Results follow the input order. Check `Success` before reading `Point`, `Cost`, `Path`, or `Faces`. If you request a destructive path, also check `IsPartial` before treating success as arrival. Each `NavPathNode.Interaction` specifies where and how to interact, the object ID, and the passage ID. The caller performs the action.
 
 Use the returned `RoundId`, `SubmitFrame`, and `SnapshotFrame` to check freshness. You can record `NavMeshQuery.CurrentRoundId` and `NavMeshQuery.CurrentFrame` before submission, but another thread may advance the frame between those reads and submission. A failed query with no bound snapshot has `SnapshotFrame` set to zero.
 
@@ -61,6 +61,7 @@ All methods below accept two optional trailing arguments, `NavQueryOptions? opti
 | `CanTraverseAsync(profile, start, end)` | Tests a straight segment with a fixed endpoint tolerance of 0.05 display units. Only interactions along the segment are allowed. |
 | `IsReachableAsync`, `GetPathCostAsync`, `FindPathAsync` | Each takes `profile, start, end` and uses projected endpoints. Path cost is the length of the polyline. Use `FindPathAsync` for the full path. |
 | `QueryLocalMeshAsync(profile, center, radius, maxFaces)` | Returns world-space triangles, tags, face and owner IDs, and outgoing edges in `Faces`. The face limit defaults to 512. Check `Truncated` for omitted faces. Edges can lead outside the result set. |
+| `QueryAsync(request, options, cancellationToken)` | Submits one fully configured `NavQueryRequest`. Uses the same validation, scheduling and snapshot rules as a batch entry. |
 | `QueryBatchAsync(requests, options, cancellationToken)` | Copies requests on submission and returns one status per request. An empty batch returns an empty array. |
 
 Local mesh queries evaluate posture and clearance at each face center and test outgoing edges from that center toward the destination. Use a path or segment query to test a specific starting point. Check combined tags with bitwise operations. Face IDs last only as long as the baked geometry in the current round. Temporary water surfaces have negative IDs. Include the round in any cache keyed by face ID.
@@ -78,7 +79,7 @@ Character queries choose the nearest traversable face that fits the profile. Dis
 
 Overlapping exteriors follow the same vessel order as the built-in AI when it has no preferred vessel. All outdoor layers have a null `HullId`. Vessel profiles use the world mesh. `QueryLocalMeshAsync` can return several overlapping faces, so its first result does not identify the projected face.
 
-`ProjectPointAsync(profile, point, radius: 0)` tests exact placement. A valid point on rotated terrain retains its original coordinates and costs zero. A blocked point with no valid match returns `NoProjection`. For `FindPath`, `IsReachable` and `GetPathCost`, use a batch to change the default projection radius of 256 for both endpoints.
+`ProjectPointAsync(profile, point, radius: 0)` tests exact placement. A valid point on rotated terrain retains its original coordinates and costs zero. A blocked point with no valid match returns `NoProjection`. For `FindPath`, `IsReachable` and `GetPathCost`, set `Radius` on a request to change the default of 256 for both endpoints.
 
 ```csharp
 // With an active session, require both endpoints to fit at their supplied positions.
@@ -86,8 +87,7 @@ static async Task<NavQueryResult> FindExactPath(
     NavQueryProfile profile, Vector2 start, Vector2 end, CancellationToken ct)
 {
     var request = new NavQueryRequest(NavQueryKind.FindPath, profile, start, end, Radius: 0);
-    var results = await NavMeshQuery.QueryBatchAsync(new[] { request }, cancellationToken: ct);
-    return results[0];
+    return await NavMeshQuery.QueryAsync(request, cancellationToken: ct);
 }
 ```
 
@@ -107,6 +107,12 @@ On a docking route, follow the `Door` interactions in order. Two closed hatches 
 
 A traversable local mesh edge exposes only the first required interaction. A blocked edge has no interaction. Use `FindPathAsync` for the full sequence. If a hatch is inaccessible, a profile that can swim may still find an outside route.
 
+### Passage IDs and stacked doors
+
+Set `request.ExcludedPassageId` to avoid one blocked passage for this request. Use the door item ID for a door and the gap ID for a bare opening. This applies to open doors too. For docking edges, `PassageId` identifies the departure side and `ArrivalPassageId` identifies the receiving side. Either ID blocks the crossing. The local mesh retains the edge with `Traversable = false`. Projection is unaffected.
+
+Vertically adjacent openings between the same two rooms can provide combined clearance. The crossing stays within its original gap. The path lists the required controls in order and can use a common button once for several doors. A shared toggle with conflicting door states can prevent passage. Check the actual opening before walking through it and query again if the state changes.
+
 ## Configure a profile
 
 - **Character size.** Supply positive `Width` and `Height`. Optional `GroundedSize` and `SwimSize` override the base dimensions. `GroundCenterHeight` measures the distance from the supporting surface to the center. Zero uses the baked height. Crouching requires `CanWalk`, `CanCrouch`, and `CrouchSize`. You can also set `CrouchCenterHeight`.
@@ -114,9 +120,44 @@ A traversable local mesh edge exposes only the first required interaction. A blo
 - **Doors.** Passable open or broken doors require no action. Manual operation requires an integrated button that toggles the door on click. Remote operation requires a verifiable direct connection from a controller output to `toggle` or `set_state`. The query checks output values, power, and state. Controllers tagged `button` or with `button` in their identifier count as buttons. Recheck complex wiring, credentials, equipment, and mission requirements before acting. The query does not simulate these conditions.
 - **Vessels.** `NavBounds(left, bottom, right, top)` uses signed offsets from the origin. Virtual vessels use `DockedBounds` when supplied and otherwise use `Bounds`. Setting `VesselId` selects the actual docked bounds for that frame and excludes vessels in the same group. An unknown ID returns `InvalidInput`. `SafetyMargin` expands all four sides. A feasible route still requires steering, inertia prediction, and live action checks.
 
+## Destructive paths
+
+The following additions require a build containing `NavQueryRequest.AllowedDestruction`. The published 1.1.10 reference assembly predates these additions. Existing request constructors, convenience methods and batch signatures remain available.
+
+Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
+
+```csharp
+var request = new NavQueryRequest(NavQueryKind.FindPath, crew, start, goal)
+{
+    AllowedDestruction = NavDestruction.Door | NavDestruction.Wall,
+    ExcludedPassageId = deniedDoorId // ushort? or null
+};
+NavQueryResult result = await NavMeshQuery.QueryAsync(request, cancellationToken: ct);
+if (!result.Success) { return; }
+if (result.DestructionTarget is { } target)
+{
+    // Follow result.Path to result.Point. Recheck target.Kind, EntityId,
+    // Section and AimPoint against the live world before using a tool.
+    // Submit a fresh query after the change reaches a new snapshot.
+    return;
+}
+// A complete route to the projected goal is available.
+```
+
+| Flag | Candidate and returned identity |
+| --- | --- |
+| `Door` | A fully closed, damageable door with a usable opening. `EntityId` is the door item ID. The final node has `NavAction.BreakDoor`. |
+| `Wall` | An intact structural wall section. `EntityId` is the structure ID and `Section` is its zero-based index. |
+| `Item` | A blocking item whose collider disables on break or whose broken effect removes it. `EntityId` is the item ID. |
+| `LevelWall`, `LevelObject` | Destructible terrain or a damageable level object on a swimming segment. Both IDs are null. Reacquire the target at `AimPoint`. |
+
+Combine flags with bitwise OR or use `All`. The search tries ordinary routes first, including doors the profile can operate. A destructive fallback checks doors before solid obstacles. Indoor solid checks use the first collider on the line between projected endpoints on the same submarine and require a route on both sides. The swimming fallback checks whether removing one terrain body would clear the direct segment. These checks can miss indirect approaches. They do not optimize damage or tool use.
+
+A successful partial result has `IsPartial = true` and exactly one `DestructionTarget`. `Point`, `Path` and `Cost` cover only the approach. `AimPoint` is a world display position. Cutting may take multiple sections or attempts. Recheck tool compatibility, supplies, line of sight, permissions and the live obstacle before acting. The API never deals damage or reserves a target. A later snapshot may still require another operation. Ordinary reachability, costs and mesh edges describe the current geometry. `NavAction.Breach` still means crossing an existing opening.
+
 ## Crew obstacle clearing
 
-`NavMeshQuery` evaluates a snapshot. It can plan a door interaction or a crossing through an existing breach. `NavAction.Breach` describes that crossing. The query never schedules cutting, waits for automation, or returns a partial crew approach to a blocked objective. If an automatic door opens or an obstacle disappears, submit a new query after the change reaches a later snapshot.
+The settings below govern built-in crew behavior. External callers choose their own allowed targets on each request. If an automatic door opens or an obstacle disappears, submit a new query after the change reaches a later snapshot.
 
 In 1.1.9 the built-in crew AI can wait for a door, recheck the route and use a carried cutter when no route is available. This can damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
 
@@ -131,7 +172,7 @@ The first caller can pass `new NavQuerySettings(Workers: 4, QueueCapacity: 256, 
 
 `LowLatency` is the default mode and returns `QueueFull` when the batch queue is full. `Throughput` waits asynchronously for capacity while keeping the original frame. Both modes return `QueueFull` immediately if retaining a new frame would exceed the separate frame limit. Limit the number of batches in flight if you need to query more frames.
 
-`Timeout` includes time spent waiting for the frame and the queue. `MaxExpansions` applies to each query. Zero disables the corresponding limit.
+`Timeout` includes time spent waiting for the frame and the queue. `MaxExpansions` applies to each query, including all fallback attempts. Zero disables the corresponding limit. A budget failure returns `BudgetExceeded` without a partial route. Public queries remain bound to a single snapshot and do not resume on a later game frame.
 
 | Status | Meaning |
 | --- | --- |

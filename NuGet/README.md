@@ -20,7 +20,7 @@ Install the matching mod separately, load it above your plugin and declare the d
 
 ## API guides
 
-- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Version 1.1.10 keeps the 1.1.9 signatures. Humanoid walking queries now check capsule clearance under sloped ceilings. Check path node tags and owner IDs when mesh layers overlap. Crew obstacle clearing runs separately from queries.
+- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Builds after 1.1.10 add single-request submission, passage exclusions and opt-in destructive paths. If you enable destruction, check `IsPartial` and revalidate `DestructionTarget` before acting. The caller controls tool use and replanning.
 - [VesselNavigation](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/VesselNavigation.md) covers game-thread routing and collision prediction.
 - [Navigation markers](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavigationMarkers.md) covers client overlays and custom markers.
 

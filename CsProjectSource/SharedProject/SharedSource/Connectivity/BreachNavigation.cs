@@ -187,9 +187,8 @@ internal sealed partial class NavigationWorld
         }
     }
 
-    private IEnumerable<Crossing> BreachCrossings(Face face, AgentShape shape, float width)
+    private static IEnumerable<Crossing> BreachCrossings(Face face, AgentShape shape, float width, List<Crossing> exits)
     {
-        if (GetBreachIndex(shape)?.Faces.GetValueOrDefault(face) is not { } exits) { yield break; }
         foreach (var exit in exits)
         {
             if (exit.Gap is not Gap gap || !Usable(gap,width,shape)) { continue; }

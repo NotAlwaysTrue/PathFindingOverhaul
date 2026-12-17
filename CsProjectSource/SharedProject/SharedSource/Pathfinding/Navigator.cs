@@ -11,7 +11,10 @@ namespace PathFindingOverhaul;
 public enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
 internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Entity? Interaction, bool RequiresCrouch = false,
     Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None,
-    bool ForcedDrop = false, bool OntoPlatform = false);
+    bool ForcedDrop = false, bool OntoPlatform = false, int StepDirection = 0)
+{
+    internal bool WalksOnFloor => DropSurface == null && Action is NavAction.Walk or NavAction.Ascend or NavAction.Drop;
+}
 
 internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps, string reason, Door? blockedDoor = null,
     Dictionary<WayPoint, PlatformDrop>? platformDrops = null, Dictionary<WayPoint,Portal>? swimPassages = null)
@@ -19,6 +22,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal string Reason { get; } = reason;
     internal AgentShape Shape => shape;
     internal Door? BlockedDoor => blockedDoor;
+    internal Gap? BlockedStack { get; init; }
     internal WallApproach? BlockedWall { get; set; }
     internal ExteriorApproach? BlockedExterior { get; set; }
     internal bool IsApproach => blockedDoor != null || BlockedWall != null || BlockedExterior != null;
@@ -80,6 +84,37 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 Math.Abs(waypoint.X - actor.WorldPosition.X) <= (shape.Right - shape.Left) / 2f + 16;
     }
     internal RouteStep[] Steps { get; private set; } = [];
+    private Dictionary<WayPoint,(Gap Crossing,List<Gap> Doors,RouteStep Original)>? stacks;
+
+    // Keep the original crossing position and hull. Vanilla steering sees
+    // one real door at a time, including its own controllers and cooldown.
+    private bool UpdateStack(int index, Gap crossing, List<Gap> doors, RouteStep original)
+    {
+        var node = Steps[index].Target;
+        Gap? pending = null;
+        foreach (var gap in doors)
+        {
+            if (gap.Removed || gap.IsDisabled || gap.ConnectedDoor is not { Impassable: false } door) { return false; }
+            if (door.IsBroken || door.IsFullyOpen) { continue; }
+            if (door.IsStuck || door.IsJammed || door.OpeningSpeed <= 0) { return false; }
+            if (door.IsOpen) { pending = gap; }
+            else
+            {
+                if (NavigationWorld.ConflictingToggle(gap,doors)) { return false; }
+                pending ??= gap;
+            }
+        }
+        var span = pending == null ? NavigationWorld.LiveOpening(crossing) : NavigationWorld.PlannedOpening(crossing,shape);
+        if (!NavigationWorld.StackFits(crossing,node.WorldPosition,shape,span)) { return false; }
+        node.ConnectedGap = pending ?? crossing;
+        Steps[index] = pending == null ? original :
+            original with { Action = NavAction.Door, Interaction = pending.ConnectedDoor.Item };
+        return true;
+    }
+
+    internal bool WaitingForStack(WayPoint? node) => stacks != null &&
+        node?.ConnectedDoor is { IsOpen: true, IsFullyOpen: false, IsBroken: false } && stacks.ContainsKey(node);
+
     internal WayPoint? ActivePlatformDrop;
     internal void SetActions(SteeringPath path, IndoorsSteeringManager? owner, QueryPolicy policy)
     {
@@ -137,6 +172,25 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 OntoPlatform = drop is { OntoPlatform: true },
                 Direction = direction
             };
+            if (n.ConnectedGap is Gap crossing && NavigationWorld.StackDoors(crossing,n.WorldPosition,shape) is { } doors)
+            {
+                (stacks ??= [])[n] = (crossing,doors,Steps[i]);
+                if (!UpdateStack(i,crossing,doors,Steps[i])) { path.Unreachable = true; }
+            }
+            // A raised sill can end directly at a stack crossing. Once clear,
+            // use the same horizontal step as on the adjoining floor.
+            if (i >= 2 && Steps[i-1].WalksOnFloor && (Steps[i].WalksOnFloor ||
+                !n.IsInWater && n.ConnectedGap is { IsHorizontal: true, IsRoomToRoom: true } opening &&
+                NavigationWorld.LiveOpening(opening).Height > opening.Rect.Height) &&
+                previous!.CurrentHull is Hull deck && n.CurrentHull == deck && Steps[i-2].Target.CurrentHull == deck &&
+                RegionFor(RegionKey.Room(deck))?.OnFloorStep(previous.WorldPosition) == true)
+            {
+                // A refresh at the lip can put the first corner behind the
+                // actor. Follow the outgoing edge across the step in that case.
+                int sign = Math.Sign(n.Position.X-previous.Position.X);
+                if (i == 2 || sign * (previous.Position.X-Steps[i-2].Target.Position.X) >= 0)
+                { Steps[i-1] = Steps[i-1] with { StepDirection = sign }; }
+            }
         }
     }
     // A short approach typically stays in one room with no gates.
@@ -222,10 +276,28 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         lastHelmDistance = distance;
         return moved && NavigationWorld.Instance.SegmentFits(sub.WorldPosition,current.WorldPosition,shape);
     }
-    private static int DoorState(Gap g) => HashCode.Combine(g.ConnectedDoor?.IsStuck, g.ConnectedDoor?.IsJammed,
-        g.ConnectedDoor?.Impassable, g.ConnectedDoor?.IsBroken, g.linkedTo.Count, g.ConnectedDoor == null && g.Open <= 0.05f);
+    internal static int DoorState(Gap g) => HashCode.Combine(g.ConnectedDoor?.IsStuck, g.ConnectedDoor?.IsJammed,
+        g.ConnectedDoor?.Impassable, g.ConnectedDoor?.IsBroken, g.linkedTo.Count, g.ConnectedDoor == null && g.Open <= 0.05f,
+        g.IsHorizontal && g.IsRoomToRoom ? NavigationWorld.LiveOpening(g) : default);
     private bool Current(Region r) => !r.Obsolete && r.Key.Hull?.Removed != true && r.Key.Surface?.Active != false &&
         ReferenceEquals(r, NavigationWorld.Instance.Geometry(r.Key, shape));
+    // A far-side proof is not a path the actor is following. Check all its
+    // geometry and gates without running the live steering/proximity checks.
+    internal bool ProofCurrent(float width)
+    {
+        foreach (var region in regions)
+        {
+            if (!Current(region) || region.SwitchesChanged) { return false; }
+        }
+        if (gates != null)
+        {
+            foreach (var (gap,gate) in gates)
+            {
+                if (gap.Removed || DoorState(gap) != gate.State || !NavigationWorld.Usable(gap,width,shape)) { return false; }
+            }
+        }
+        return true;
+    }
     private List<(int Until,Face Face)>? footing;
     private long checkedBreaches = -1;
     internal bool BrokenFooting(SteeringPath path)
@@ -288,7 +360,19 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                     Math.Abs(anim.Collider.LinearVelocity.Y) < PlatformDrop.ReleaseSpeed(anim))
                 { return false; }
             }
-            if (n.ConnectedGap is Gap g && gates != null && gates.TryGetValue(g,out var gate) &&
+            if (stacks != null && stacks.TryGetValue(n,out var stack))
+            {
+                var previousDoor = n.ConnectedDoor;
+                if (!NavigationWorld.Usable(stack.Crossing,0,shape) ||
+                    !UpdateStack(i,stack.Crossing,stack.Doors,stack.Original)) { return false; }
+                // Native steering suspends door checks while stationary. Wake
+                // it for the next independent control without resetting its
+                // button cooldown or interacting from a path query.
+                if (n.ConnectedDoor is { IsClosed: true } nextDoor && nextDoor != previousDoor &&
+                    shape.Actor?.AIController is HumanAIController ai && ai.PathSteering.CurrentPath == path)
+                { ai.PathSteering.checkDoorsTimer = 0; }
+            }
+            else if (n.ConnectedGap is Gap g && gates != null && gates.TryGetValue(g,out var gate) &&
                 (!NavigationWorld.Usable(g,0,shape) || DoorState(g) != gate.State ||
                 !g.IsRoomToRoom && Vector2.DistanceSquared(g.Position,gate.Location) > 32*32)) { return false; }
             if (i > 0 && n.ConnectedGap is { ConnectedWall.Submarine: Submarine wallFrame } opening &&
@@ -376,7 +460,7 @@ internal static partial class Navigator
         while (buffers.Open.TryDequeue(out _, out _)) { }
     }
 
-    internal static void Reset() { Routes.Clear(); Failures.Clear(); history.Clear(); Queries = 0; durations.Clear(); }
+    internal static void Reset() { Routes.Clear(); Failures.Clear(); suspended.Clear(); history.Clear(); Queries = 0; durations.Clear(); }
 
     internal static SteeringPath Find(PathFinder finder, Vector2 start, Vector2 end, Submarine? host, float gapWidth,
         Func<PathNode, bool>? startFilter, Func<PathNode, bool>? endFilter, Func<PathNode, bool>? nodeFilter,
@@ -397,6 +481,11 @@ internal static partial class Navigator
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
         previous.Goal = b; previous.Invalidation = null;
         string description = $"{cause} ({reason})";
+        SteeringRequest? request = allowSegments && shape.Actor != null && !localSwimProbe
+            ? new(finder, shape, host, end, gapWidth, outsidePenalty, visibility, startFilter, endFilter,
+                nodeFilter, finder.GetNodePenalty, finder.GetSingleNodePenalty, finder.ApplyPenaltyToOutsideNodes)
+            : null;
+        bool resumedWall = false;
         SteeringPath path;
         QueryPolicy policy;
         // Only retry if an otherwise open drop was actually pruned. Share
@@ -437,9 +526,56 @@ internal static partial class Navigator
             else
             {
                 policy.AllowSegments = allowSegments && shape.Actor?.AIController is HumanAIController;
+                if (request is { } steering && currentPath != null &&
+                    suspended.TryGetValue(currentPath,out var prior) && prior.Wall != null &&
+                    TakeSearch(currentPath,steering,a,policy) is { Wall: { } wall } savedWall)
+                {
+                    resumedWall = true;
+                    path = wall.Search(a,b,shape,policy,description,steering,savedWall)
+                        ?? NoPath("No complete route on both sides of the obstacle");
+                    break;
+                }
+                // A retry may be the search that ran out of faces. Replaying
+                // standing first could spend every subsequent slice on it.
+                if (request is { } active && currentPath != null &&
+                    suspended.TryGetValue(currentPath,out var pendingSearch) && pendingSearch.Crouching &&
+                    shape.Crouching() is AgentShape low && shape.Actor?.AnimController.InWater == false)
+                {
+                    var lowPolicy = new QueryPolicy(finder,host,Math.Max(gapWidth,low.Right - low.Left),
+                        outsidePenalty,startFilter,endFilter,nodeFilter,crouching:true,budget:budget);
+                    var lowRequest = active with { Shape = low };
+                    if (TakeSearch(currentPath,lowRequest,a,lowPolicy) is { } saved)
+                    {
+                        var home = shape.Actor.CurrentHull?.Submarine ?? shape.Actor.Submarine;
+                        string label = $"[Crouch] {description}";
+                        path = SearchCorridor(a,b,low,lowPolicy,label,home,
+                            saved.Source,saved.Target,saved.ApproachDoors,request:lowRequest,resume:saved);
+                        if (path.Unreachable && !saved.ApproachDoors && lowPolicy.CanApproachBlockedDoors)
+                        {
+                            // Standing deferred its door pass until crouching had
+                            // been ruled out. Reproject from the actor's live side.
+                            if (saved.RetryStandingDoors)
+                            {
+                                var from = Endpoint(a,shape,startHull,policy,true,visibility,currentStairs,currentPath,home);
+                                var to = Endpoint(b,shape,null,policy,false,visibility,preferred:home,requireReachability:false);
+                                if (from.Face != null && to.Face != null)
+                                {
+                                    var retryDoor = new DoorRetry(home,(from.Face,from.Point),(to.Face,to.Point));
+                                    path = retryDoor.TryApproach(a,b,shape,policy,description,path,active);
+                                    if (!path.Unreachable) { break; }
+                                }
+                            }
+                            var retryLow = new DoorRetry(home,saved.Source,saved.Target);
+                            path = retryLow.TryApproach(a,b,low,lowPolicy,label,path,lowRequest);
+                        }
+                        if (!path.Unreachable) { policy = lowPolicy; }
+                        break;
+                    }
+                }
                 path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
                     overrideShape?.Actor?.AIController is EnemyAIController && !policy.HasCallbacks, out var retry,
-                    deferDoors: nodeFilter == null && shape.CanCrouch && shape.Actor is { AnimController.InWater: false });
+                    deferDoors: nodeFilter == null && shape.CanCrouch && shape.Actor is { AnimController.InWater: false },
+                    request:request);
                 // The isolated branch already tried the wall with the
                 // validated endpoints. Do not retry with another posture.
                 if (policy.IsolatedDestination) { break; }
@@ -458,30 +594,35 @@ internal static partial class Navigator
                     var crouchPolicy = new QueryPolicy(finder, host, Math.Max(gapWidth, crouched.Right - crouched.Left),
                         outsidePenalty, startFilter, endFilter, nodeFilter, crouching:true, budget:budget);
                     string lowReason = $"[Crouch] {description}";
+                    SteeringRequest? lowRequest = path.Unreachable && request is { } live
+                        ? live with { Shape = crouched } : null;
                     var crouchPath = Search(a, b, crouched, startHull, crouchPolicy, visibility, lowReason,
-                        currentStairs, currentPath, false, out var lowRetry, deferDoors: nodeFilter == null);
+                        currentStairs, currentPath, false, out var lowRetry, deferDoors: nodeFilter == null,
+                        request:lowRequest);
                     // A complete crouching path always wins over stopping at a door.
                     // If both postures failed, still prefer the standing approach.
                     if (Routes.TryGetValue(crouchPath,out var route) && route.BlockedDoor == null &&
-                        !route.HasContinuation && (fallback || route.TravelCost < standing!.TravelCost) &&
+                        (!route.HasContinuation || path.Unreachable) && (fallback || route.TravelCost < standing!.TravelCost) &&
                         !route.BrokenFooting(crouchPath))
                     {
+                        if (retry.HasValue && suspended.TryGetValue(crouchPath,out var pendingLow))
+                        { pendingLow.RetryStandingDoors = true; }
                         path = crouchPath;
                         policy = crouchPolicy;
                     }
                     else if (fallback)
                     {
                         if (retry is { } standingRetry)
-                        { path = standingRetry.TryApproach(a,b,shape,policy,description,path); }
+                        { path = standingRetry.TryApproach(a,b,shape,policy,description,path,request); }
                         if (path.Unreachable)
                         {
                             if (lowRetry is { } crouchingRetry)
-                            { crouchPath = crouchingRetry.TryApproach(a,b,crouched,crouchPolicy,lowReason,crouchPath); }
+                            { crouchPath = crouchingRetry.TryApproach(a,b,crouched,crouchPolicy,lowReason,crouchPath,lowRequest); }
                             if (!crouchPath.Unreachable) { path = crouchPath; policy = crouchPolicy; }
                         }
                     }
                 }
-                else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path); }
+                else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path,request); }
             }
             if (!budget.DeferredDrop || budget.AllowForcedDrops || budget.Exhausted) { break; }
             if (!path.Unreachable && !(allowSegments && NavigationSettings.ClearObstacles &&
@@ -491,12 +632,11 @@ internal static partial class Navigator
         }
         // Only the live steering request may substitute an approach for a
         // failed route. A feasibility query must not promise a future breach.
-        if (path.Unreachable && !policy.IsolatedDestination && allowSegments && CanClearObstacle(shape,policy))
+        if (path.Unreachable && !resumedWall && !policy.IsolatedDestination && request.HasValue && CanClearObstacle(shape,policy))
         {
             if (shape.Actor!.Submarine == null && Hull.FindHull(b) == null)
             { path = ApproachExterior(a,b,shape,policy,description) ?? path; }
-            else if (!budget.Exhausted)
-            { path = ApproachWall(a,b,shape,policy,visibility,description) ?? path; }
+            else { path = ApproachWall(a,b,shape,policy,visibility,description,request.Value) ?? path; }
         }
         if (path.Unreachable && budget.Exhausted) { path = NoPath(budget.Failure); }
         if (Routes.TryGetValue(path, out var record))
@@ -815,16 +955,18 @@ internal static partial class Navigator
     // A cheaper label must not overwrite a parent already used by another path.
     private readonly record struct Visit(Face Face, RoutePoint Node, SearchCost G, int Parent, int Exit, Door? BlockedDoor = null);
 
-    private readonly record struct ExitBounds(int Label, float Crossing, float Remaining);
+    private readonly record struct ExitBounds(int Label, float Crossing, float Remaining,
+        Door? StackBlocker, int Cuts);
     private readonly record struct ExitRange(int Start, int End, Region.ClearBox Clear);
 
-    // The queues, labels and exit slices live only until the path is materialized.
+    // A suspended steering query owns its buffers until it resumes or is discarded.
     // A nested search from a callback must never see its caller's buffers.
-    private sealed class SearchBuffers : IDisposable
+    private sealed partial class SearchBuffers : IDisposable
     {
         // Loading and simulation can run on different threads. Only the idle,
         // cleared buffer may transfer between them.
         private static SearchBuffers? idle;
+        internal bool Suspended;
         internal readonly PriorityQueue<int, SearchCost> Open = new(), Alternatives = new();
         internal readonly List<Visit> Visits = [];
         internal readonly List<int> Trail = [];
@@ -917,8 +1059,11 @@ internal static partial class Navigator
         public void Dispose()
         {
             // Avoid retaining the high-water mark of unusually large ocean searches.
-            if (idle != null || Visits.Count > 16384 || Exits.Count > 16384) { return; }
+            if (Suspended || idle != null || Visits.Count > 16384 || Exits.Count > 16384) { return; }
             Open.Clear();
+            offsets.Clear();
+            gates.Clear();
+            capturedExits = 0;
             Alternatives.Clear();
             Visits.Clear();
             Trail.Clear();
@@ -1007,29 +1152,30 @@ internal static partial class Navigator
     private readonly record struct DoorRetry(Submarine? Home, (Face Face, Vector2 Point) Source, (Face Face, Vector2 Point) Target)
     {
         internal SteeringPath TryApproach(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy,
-            string reason, SteeringPath failure)
+            string reason, SteeringPath failure, SteeringRequest? request)
         {
-            if (policy.Budget.Exhausted) { return failure; }
-            var path = SearchCorridor(start,end,shape,policy,reason,Home,Source,Target,approachBlockedDoors:true);
-            return Routes.TryGetValue(path,out var route) && route.BlockedDoor != null ? path : failure;
+            if (policy.Budget.Exhausted && !request.HasValue) { return failure; }
+            var path = SearchCorridor(start,end,shape,policy,reason,Home,Source,Target,approachBlockedDoors:true,request:request);
+            return Routes.TryGetValue(path,out var route) && (route.BlockedDoor != null || route.HasContinuation) ? path : failure;
         }
     }
 
     private static SteeringPath Search(Vector2 start, Vector2 end, AgentShape shape, Hull? startHull, QueryPolicy policy, bool visibility, string reason,
         Structure? currentStairs, SteeringPath? currentPath, bool directSwim, out DoorRetry? retry, Hull? workRoom = null,
         float reach = float.PositiveInfinity, (Face Face, Vector2 Point)? dockingSource = null, bool deferDoors = false,
-        WeldingPosition? welding = null)
+        WeldingPosition? welding = null, SteeringRequest? request = null)
     {
         retry = null;
         if (policy.Budget.Exhausted) { return NoPath(policy.Budget.Failure); }
         var home = shape.Actor?.CurrentHull?.Submarine ?? shape.Actor?.Submarine;
         var hint = startHull ?? shape.Actor?.CurrentHull;
-        if (dockingSource == null && shape.Character && Hull.FindHull(start, hint) is Hull origin &&
+        var resume = request is { } live && currentPath != null ? TakeSearch(currentPath, live, start, policy) : null;
+        if (resume == null && dockingSource == null && shape.Character && Hull.FindHull(start, hint) is Hull origin &&
             NavigationWorld.Instance.IsDockingPassage(origin))
         { return SearchDockingExit(origin); }
-        var source = dockingSource ?? Endpoint(start, shape, hint, policy, true, visibility, currentStairs, currentPath,home);
-        var target = welding is { } spot ? (Face: (Face?)spot.Face, Point: spot.Point) :
-            Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach);
+        var source = resume?.Source ?? dockingSource ?? Endpoint(start, shape, hint, policy, true, visibility, currentStairs, currentPath,home);
+        var target = resume?.Target ?? (welding is { } spot ? (Face: (Face?)spot.Face, Point: spot.Point) :
+            Endpoint(end, shape, null, policy, false, visibility, preferred:home, workRoom:workRoom, reach:reach));
         if (source.Face == null) { return NoPath("No visible traversable start for this agent or start filter"); }
         // An exterior door's center can be just beyond the room and inside the
         // hull plating. Repair from the adjoining room, without routing through
@@ -1048,22 +1194,25 @@ internal static partial class Navigator
             NavigationWorld.Instance.IsolatedDestination(source.Face,target.Face,shape))
         {
             policy.IsolatedDestination = true;
-            if (policy.AllowSegments && CanClearObstacle(shape,policy) &&
-                ApproachWall(start,end,shape,policy,visibility,reason,source,target) is { } approachPath)
+            if (policy.AllowSegments && request is { } steering && CanClearObstacle(shape,policy) &&
+                ApproachWall(start,end,shape,policy,visibility,reason,steering,source,target) is { } approachPath)
             { return approachPath; }
             return NoPath("Destination isolated from the current room");
         }
-        if (target.Face != null && target.Face.Region != source.Face.Region && policy.CanApproachBlockedDoors &&
-            NavigationWorld.Instance.IsSealedByDoors(target.Face.Region,shape,policy.GapWidth))
+        if (target.Face != null && (resume?.ApproachDoors ?? (target.Face.Region != source.Face.Region &&
+            policy.CanApproachBlockedDoors && NavigationWorld.Instance.IsSealedByDoors(target.Face.Region,shape,policy.GapWidth))))
         {
             return SearchCorridor(start, end, shape, policy, reason, home, (source.Face, source.Point),
-                (target.Face, target.Point), approachBlockedDoors:true);
+                (target.Face, target.Point), approachBlockedDoors:true, request:request, resume:resume);
         }
         var path = target.Face == null
             ? NoPath("No visible traversable destination for this agent or end filter")
-            : SearchRoute(start, end, shape, policy, reason, directSwim, home,
-                (source.Face, source.Point), (target.Face, target.Point));
-        if (!path.Unreachable || policy.Budget.Exhausted || !policy.CanApproachBlockedDoors) { return path; }
+            : resume != null
+                ? SearchCorridor(start,end,shape,policy,reason,home,resume.Source,resume.Target,request:request,resume:resume)
+                : SearchRoute(start, end, shape, policy, reason, directSwim, home,
+                    (source.Face, source.Point), (target.Face, target.Point), request);
+        if (!path.Unreachable || !policy.CanApproachBlockedDoors ||
+            policy.Budget.Exhausted && !request.HasValue) { return path; }
         if (target.Face == null)
         {
             target = Endpoint(end, shape, null, policy, false, visibility, preferred:home,
@@ -1072,7 +1221,7 @@ internal static partial class Navigator
         if (target.Face == null) { return path; }
         var fallback = new DoorRetry(home,(source.Face,source.Point),(target.Face,target.Point));
         if (deferDoors) { retry = fallback; return path; }
-        return fallback.TryApproach(start,end,shape,policy,reason,path);
+        return fallback.TryApproach(start,end,shape,policy,reason,path,request);
 
         SteeringPath SearchDockingExit(Hull origin)
         {
@@ -1131,7 +1280,8 @@ internal static partial class Navigator
     }
 
     private static SteeringPath SearchRoute(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy, string reason,
-        bool directSwim, Submarine? home, (Face Face, Vector2 Point) source, (Face Face, Vector2 Point) target)
+        bool directSwim, Submarine? home, (Face Face, Vector2 Point) source, (Face Face, Vector2 Point) target,
+        SteeringRequest? request = null)
     {
         RoutePoint src = new(source.Face.Region, source.Point), dst = new(target.Face.Region, target.Point);
         SteeringPath? direct = null;
@@ -1185,7 +1335,7 @@ internal static partial class Navigator
                 if (float.IsFinite(cost)) { return Straight(cost, tiles.Append(dst.Region).Distinct().ToArray(),shape,src,dst); }
             }
         }
-        return SearchCorridor(start, end, shape, policy, reason, home, source, target, direct:direct);
+        return SearchCorridor(start, end, shape, policy, reason, home, source, target, direct:direct, request:request);
 
         SteeringPath Straight(float length, Region[] regions, AgentShape posture, RoutePoint first, RoutePoint last)
         {
@@ -1200,20 +1350,26 @@ internal static partial class Navigator
 
     private static SteeringPath SearchCorridor(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy, string reason,
         Submarine? home, (Face Face, Vector2 Point) source, (Face Face, Vector2 Point) target,
-        bool approachBlockedDoors = false, SteeringPath? direct = null)
+        bool approachBlockedDoors = false, SteeringPath? direct = null, SteeringRequest? request = null,
+        SuspendedSearch? resume = null)
     {
         RoutePoint src = new(source.Face.Region, source.Point), dst = new(target.Face.Region, target.Point);
         var budget = policy.Budget;
-        if (budget.Exhausted) { return direct ?? NoPath(budget.Failure); }
+        // A live auxiliary leg can start exactly on the slice boundary. Seed
+        // its queue so the next tick starts here, without replaying earlier legs.
+        if (budget.Exhausted && (direct != null || !request.HasValue)) { return direct ?? NoPath(budget.Failure); }
+        // Price cuttable stacks alongside ordinary routes, before a failed
+        // search can exhaust the face budget. Only clipping sees this shape.
+        var passageShape = shape with { PlanStackCuts = policy.AllowSegments && CanClearObstacle(shape,policy) };
         int finish = -1;
         var bestFinish = direct == null ? SearchCost.Infinity : new SearchCost(direct.Cost);
         var targetFrame = dst.Region.Key.Frame;
         bool preferVessel = home != null && src.Region.Key.Frame == home && targetFrame != null && (targetFrame == home || home.IsConnectedTo(targetFrame));
-        var corridor = preferVessel ? null : NavigationWorld.Instance.Corridor(src.Region.Key,dst.Region.Key,shape,policy.GapWidth,start,end,
+        var corridor = preferVessel ? null : resume?.Corridor ?? NavigationWorld.Instance.Corridor(src.Region.Key,dst.Region.Key,shape,policy.GapWidth,start,end,
             ignoreDoorAccess:approachBlockedDoors);
         if (!preferVessel && corridor == null) { return direct ?? NoPath("Disconnected rooms or sea tiles"); }
-        using var buffers = SearchBuffers.Rent();
-        if (preferVessel && targetFrame == home && NavigationWorld.Instance.Frozen && shape.Character &&
+        using var buffers = resume?.Buffers ?? SearchBuffers.Rent();
+        if (resume == null && preferVessel && targetFrame == home && NavigationWorld.Instance.Frozen && shape.Character &&
             src.Region != dst.Region && policy.EstimatesTravelTime)
         { buffers.PreferRooms(src.Region,dst,policy,shape,approachBlockedDoors); }
         bool guided = buffers.Preferred.Count > 0;
@@ -1228,9 +1384,13 @@ internal static partial class Navigator
         var alternatives = buffers.Alternatives;
         var best = buffers.Best;
         var visits = buffers.Visits;
-        visits.Add(new(source.Face, src, default, -1, -1));
-        buffers.Labels.Add((source.Face,src.World,src.Gap),0);
-        best.Add(default);
+        if (resume == null)
+        {
+            visits.Add(new(source.Face, src, default, -1, -1));
+            buffers.Labels.Add((source.Face,src.World,src.Gap),0);
+            best.Add(default);
+            open.Enqueue(0,new(policy.MinimumTravelCost(source.Point,target.Point)));
+        }
         var crossings = buffers.Ranges;
         // Exits are fully materialized for one face before the next expansion.
         var parts = buffers.Parts;
@@ -1240,11 +1400,13 @@ internal static partial class Navigator
         bool checkEntries = incoming != null && src.Region == dst.Region && policy.CanBoundEntries &&
             NavigationWorld.Instance.HasOnlyBakedEntrances(dst.Region);
         var entryBound = SearchCost.Infinity;
-        open.Enqueue(0,new(policy.MinimumTravelCost(source.Point,target.Point)));
+        bool paused = false;
+        int nearest = resume?.Nearest ?? 0;
+        float distance = Vector2.DistanceSquared(visits[nearest].Node.World,end);
         Explore(open, true);
         // The guide is only an ordering hint. Restore ordinary A* priorities
         // before comparing any remaining detours with the first complete path.
-        if (guided && !RefinementComplete())
+        if (!paused && guided && !RefinementComplete())
         {
             while (open.TryDequeue(out int index, out _))
             {
@@ -1253,11 +1415,11 @@ internal static partial class Navigator
             }
         }
         // Resume at the exits from the proposed corridor while they can improve the route.
-        if (!RefinementComplete()) { Explore(alternatives, false); }
+        if (!paused && !RefinementComplete()) { Explore(alternatives, false); }
 
-        bool RefinementComplete() => partial || guided && finish >= 0 && crossings.Count >= RefinementFaceLimit &&
+        bool RefinementComplete() => partial || guided && finish >= 0 && bestFinish.Doors == 0 && crossings.Count >= RefinementFaceLimit &&
             !approachBlockedDoors && policy.PlainInterior &&
-            !policy.SawHazard && policy.Environment is not { Combat.Known.Count: > 0 };
+            resume?.SawHazard != true && !policy.SawHazard && policy.Environment is not { Combat.Known.Count: > 0 };
 
         // End on a verified walking step inside a room. Never split a hatch,
         // ladder, drop or stair transition. Leave at least two rooms for the
@@ -1267,7 +1429,7 @@ internal static partial class Navigator
             var point = visit.Node;
             var room = point.Region;
             if (visit.Parent < 0 || visit.Face.Mode != NavAction.Walk || point.Gap != null ||
-                policy.SawHazard ||
+                resume?.SawHazard == true || policy.SawHazard ||
                 !buffers.Preferred.TryGetValue(room,out var guide) || guide.Index < roomsPerSegment ||
                 guide.Index >= buffers.Preferred.Count - 2 || visits[visit.Parent].Node.Region != room ||
                 buffers.Exits[visit.Exit].Action || QueryPolicy.BelowWater(room,point.World) ||
@@ -1276,7 +1438,7 @@ internal static partial class Navigator
             return room.LadderAt(local) == null && room.StairsAt(local) == null;
         }
 
-        void ClearCrossings(Face face, Region.ClearBox clear)
+        void ClearCrossings(Face face, Region.ClearBox clear, AgentShape shape)
         {
             buffers.Clipped.Clear();
             var world = NavigationWorld.Instance;
@@ -1284,8 +1446,8 @@ internal static partial class Navigator
             int overhang = shape.GroundedHalfSize.X - shape.GroundedHalfSize.Y;
             // Keep the normal ordering of live platform drops ahead of baked
             // exits without allocating the full dynamic crossing iterator.
-            if (world.HasOnlyBakedEntrances(face.Region) && !face.Region.Obsolete &&
-                face.StaticExits is { } local)
+            if (!face.Region.Obsolete && face.StaticExits is { } local &&
+                world.HasOnlyBakedExits(face,shape))
             {
                 if (face.Region.Platforms != null && face.Region.Drops.TryGetValue(face,out var drops))
                 {
@@ -1386,7 +1548,7 @@ internal static partial class Navigator
                 }
             }
             var clear = region.Key.Hull != null && policy.PlainInterior ? region.ClearArea(face,shape) : default;
-            ClearCrossings(face,clear);
+            ClearCrossings(face,clear,passageShape);
             // Two near-horizontal courses through the middle of an unobstructed
             // walking band create separate labels all along the same floor.
             bool flat = face.Mode == NavAction.Walk && lines.Length == 0 && region.Platforms == null &&
@@ -1430,15 +1592,32 @@ internal static partial class Navigator
             }
             // Different exits can land on the same label. Resolve the exact key
             // and distance bounds once, then use indices for every incoming path.
+            int accepted = offset;
             for (int i = offset; i < output.Count; i++)
             {
                 ref readonly var c = ref CollectionsMarshal.AsSpan(output)[i];
+                Door? blocker = null;
+                int cuts = 0;
+                if (c.Gap is Gap gap)
+                {
+                    if (NavigationWorld.StackDoors(gap,c.Via,passageShape) is { } doors)
+                    {
+                        if (!policy.AllowsStack(region,c.Via,doors,passageShape,out blocker,out cuts)) { continue; }
+                    }
+                    // Provisional clearance never grants access to a standalone door.
+                    else if (passageShape.PlanStackCuts && gap.IsHorizontal && gap.IsRoomToRoom &&
+                        !NavigationWorld.Usable(gap,policy.GapWidth,shape,approachBlockedDoors))
+                    { continue; }
+                }
+                if (accepted != i) { output[accepted] = c; }
+                accepted++;
                 ref int label = ref CollectionsMarshal.GetValueRefOrAddDefault(buffers.Labels,
                     (c.To,c.Landing,c.ArrivalGap ?? c.Gap),out bool known);
                 if (!known) { label = best.Count; best.Add(SearchCost.Infinity); }
                 buffers.Bounds.Add(new(label,policy.MinimumTravelCost(c.Via,c.Landing),
-                    policy.MinimumTravelCost(c.Landing,target.Point)));
+                    policy.MinimumTravelCost(c.Landing,target.Point),blocker,cuts));
             }
+            if (accepted < output.Count) { output.RemoveRange(accepted,output.Count-accepted); }
             return new(offset,output.Count,clear);
 
             void Sample(Portal line,float t)
@@ -1478,7 +1657,15 @@ internal static partial class Navigator
                 if (v.Exit >= 0 && v.G != best[buffers.Bounds[v.Exit].Label]) { continue; }
                 if (v.Face.Region != dst.Region && v.G >= entryBound) { continue; }
                 if (!budget.TryVisit()) { break; }
-                if (canSegment && preferCorridor && CanHandOff(v))
+                // Only settled labels reached without a hypothetical door breach
+                // are valid temporary destinations. Keep the best across slices.
+                if (request.HasValue && v.G.Doors == 0)
+                {
+                    float d = Vector2.DistanceSquared(v.Node.World,end);
+                    if (d < distance || d == distance && v.G < visits[nearest].G)
+                    { nearest = current; distance = d; }
+                }
+                if (canSegment && preferCorridor && v.G.Doors == 0 && CanHandOff(v))
                 {
                     finish = current;
                     bestFinish = v.G;
@@ -1506,8 +1693,16 @@ internal static partial class Navigator
                     // Spend the extra faces on finding a feasible route. Once one
                     // exists, keep relaxing known exits without growing the search.
                     if (shape.Character && crossings.Count >= SearchBudget.InitialFaceLimit &&
-                        (finish >= 0 || direct != null)) { continue; }
-                    if (!budget.TryExpand()) { continue; }
+                        bestFinish.Doors == 0) { continue; }
+                    if (!budget.TryExpand())
+                    {
+                        if (!request.HasValue || finish >= 0 || direct != null) { continue; }
+                        // Retry this exact expansion, with its original queue and
+                        // priority. Do not demote the rest of the guided frontier.
+                        queue.Enqueue(current,priority);
+                        paused = true;
+                        return;
+                    }
                     crossings[v.Face] = exits = Exits(v.Face);
                 }
                 // Only Exits grows these lists. Visits and the queues can still grow
@@ -1543,11 +1738,11 @@ internal static partial class Navigator
                         landing.Region.Blocked(landing.World,landing.World,shape,c.To.Mode)) { continue; }
                     if (via.Region.Key.Hull == null && ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,via.World,shape,
                         c.Gap != null ? c.To.Region.Key.Hull?.Submarine : null)) { continue; }
-                    float step = policy.Step(v.Node, via);
+                    Door? blockedDoor = bounds.StackBlocker;
+                    float step = policy.Step(v.Node, via,ignoreDoorAccess:blockedDoor != null);
                     float crossing = float.IsFinite(step) && via != landing
-                        ? policy.Step(via, landing, v.Node) : 0;
-                    Door? blockedDoor = null;
-                    if (approachBlockedDoors && c.Gap?.ConnectedDoor is { CanBeTraversed: false } door &&
+                        ? policy.Step(via, landing, v.Node,ignoreDoorAccess:blockedDoor != null) : 0;
+                    if (blockedDoor == null && approachBlockedDoors && c.Gap?.ConnectedDoor is { CanBeTraversed: false } door &&
                         (!float.IsFinite(step + crossing) || !NavigationWorld.Usable(c.Gap,policy.GapWidth,shape)))
                     {
                         if (ObstacleSteering.AlreadyTried(shape.Actor,door.Item)) { continue; }
@@ -1556,7 +1751,7 @@ internal static partial class Navigator
                         crossing = float.IsFinite(step) && via != landing
                             ? policy.Step(via,landing,v.Node,ignoreDoorAccess:true) : 0;
                     }
-                    var score = new SearchCost(v.G.Travel + step + crossing, v.G.Doors + (blockedDoor == null ? 0 : 1));
+                    var score = new SearchCost(v.G.Travel + step + crossing, v.G.Doors + (blockedDoor == null ? 0 : Math.Max(1,bounds.Cuts)));
                     if (!float.IsFinite(score.Travel) || knownCost <= score) { continue; }
                     knownCost = score;
                     int next = visits.Count;
@@ -1582,10 +1777,18 @@ internal static partial class Navigator
                 }
             }
         }
+        if (paused)
+        {
+            finish = nearest;
+            bestFinish = visits[finish].G;
+            dst = visits[finish].Node;
+            partial = true;
+        }
         if (finish < 0 && budget.Exhausted) { return direct ?? NoPath(budget.Failure); }
         if (finish < 0) { return direct ?? NoPath(policy.BlockedReason ?? "No connected triangle corridor with sufficient clearance"); }
         var trail = buffers.Trail;
         Door? terminalDoor = null;
+        Gap? terminalStack = null;
         for (int i = finish; i != 0; i = visits[i].Parent)
         {
             var v = visits[i];
@@ -1593,6 +1796,7 @@ internal static partial class Navigator
             // Walking backwards, the last gate seen is the first on the route.
             trail.Clear();
             terminalDoor = v.BlockedDoor;
+            terminalStack = buffers.Bounds[v.Exit].StackBlocker != null ? buffers.Exits[v.Exit].Gap : null;
             finish = v.Parent;
             dst = new(visits[finish].Face.Region,buffers.Exits[v.Exit].Via);
         }
@@ -1706,7 +1910,8 @@ internal static partial class Navigator
 
         void Register(SteeringPath path, string strategy)
         {
-            if (partial) { strategy = "Segment"; }
+            if (paused) { strategy = "Pending"; }
+            else if (partial) { strategy = "Segment"; }
             // Only the scratch sets are pooled. Each returned path retains
             // its own region sequence and door snapshot for live validation.
             foreach (int i in trail) { buffers.RouteRegions.Add(visits[i].Face.Region); }
@@ -1717,8 +1922,16 @@ internal static partial class Navigator
             }
             var record = new RouteRecord(shape, buffers.RouteRegions.ToArray(), buffers.RouteGaps.ToArray(),
                 terminalDoor == null ? $"[{strategy}] {reason}" : $"[{strategy}] Approach door {terminalDoor.Item.ID} ({reason})",
-                terminalDoor, platformDrops, swimPassages) { HasContinuation = partial, TravelCost = finalCost };
+                terminalDoor, platformDrops, swimPassages) { HasContinuation = partial, TravelCost = finalCost, BlockedStack = terminalStack };
             Routes.Add(path,record);
+            if (paused)
+            {
+                buffers.Suspended = true;
+                buffers.Snapshot(target.Face.Region);
+                suspended.Add(path,new(request!.Value,source,target,start,buffers,nearest,approachBlockedDoors,
+                    budget,corridor,resume?.SawHazard == true || policy.SawHazard)
+                    { RetryStandingDoors = resume?.RetryStandingDoors == true });
+            }
         }
     }
 

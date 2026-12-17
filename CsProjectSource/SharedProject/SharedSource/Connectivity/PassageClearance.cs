@@ -1,4 +1,5 @@
 using Barotrauma;
+using Barotrauma.Items.Components;
 using Microsoft.Xna.Framework;
 
 namespace PathFindingOverhaul;
@@ -94,11 +95,14 @@ internal sealed partial class NavigationWorld
 
     private static Vector2 CrossingPoint(Portal span, Gap gap, AgentShape shape)
     {
-        if (!shape.UsesGroundedOpening(gap)) { return span.Middle; }
+        if (!gap.IsHorizontal || !shape.Walk) { return span.Middle; }
+        var opening = PlannedOpening(gap,shape);
+        float center = opening.CenterY(gap);
+        if (!shape.UsesGroundedOpening(gap,center)) { return span.Middle; }
         // Approach at the collider's resting height where possible.
         // Stay inside the clear interval even after waypoint rounding.
         if (span.B.Y-span.A.Y <= 2) { return span.Middle; }
-        float y = gap.WorldPosition.Y - gap.Rect.Height*0.5f + shape.WalkOffset;
+        float y = center - opening.Height*0.5f + shape.WalkOffset;
         return new(span.Middle.X,Math.Clamp(y,span.A.Y+1,span.B.Y-1));
     }
 
@@ -109,20 +113,184 @@ internal sealed partial class NavigationWorld
         return value >= min && value <= max;
     }
 
+    // Keep each original gap as the crossing and interaction target. Only
+    // clearance uses the connected vertical interval, in submarine coordinates.
+    internal readonly record struct OpeningSpan(int Bottom, int Top, bool Sill)
+    {
+        internal int Height => Top-Bottom;
+        internal float CenterY(Gap gap) => gap.WorldPosition.Y + (Top-gap.Rect.Y) + (gap.Rect.Height-Height)*0.5f;
+    }
+
+    internal static bool CanCutSection(Door door, Character actor) =>
+        door.IsFullyClosed && !door.Impassable && WallApproach.CanCut(door.Item) &&
+        door.Item.IsInteractable(actor) && !ObstacleSteering.AlreadyTried(actor,door.Item);
+
+    private static bool OpenSection(Gap gap, Character? actor, bool query, bool cuts) =>
+        !gap.Removed && !gap.IsDisabled && !HiddenPassage(gap) && gap.ConnectedWall == null &&
+        (gap.ConnectedDoor is { } door ? !door.Impassable && (door.IsFullyOpen || door.IsBroken ||
+            !door.IsStuck && !door.IsJammed && door.OpeningSpeed > 0 &&
+            (query || actor != null && (door.IsOpen || Instance.DoorAllowed(door,actor))) ||
+            query && door.IsFullyClosed && WallApproach.CanCut(door.Item) ||
+            cuts && actor != null && CanCutSection(door,actor)) : OpenBreach(gap));
+
+    internal static OpeningSpan LiveOpening(Gap gap) => CombinedOpening(gap,null,out _);
+
+    internal static OpeningSpan PlannedOpening(Gap gap, AgentShape shape) =>
+        CombinedOpening(gap,NavigationSettings.Crew && shape.Actor?.AIController is HumanAIController ? shape.Actor : null,
+            out _,cuts:shape.PlanStackCuts);
+
+    private static OpeningSpan CombinedOpening(Gap gap, Character? actor, out List<Gap>? doors,
+        bool collect = false, Gap? exclude = null, bool query = false, bool cuts = false)
+    {
+        doors = null;
+        var rect = gap.Rect;
+        var single = new OpeningSpan(rect.Y-rect.Height,rect.Y,gap.ConnectedDoor != null);
+        if (!gap.IsHorizontal || gap.IsDiagonal || !gap.IsRoomToRoom ||
+            gap.linkedTo[0] is not Hull a || gap.linkedTo[1] is not Hull b ||
+            a == b || a.Submarine != b.Submarine) { return single; }
+
+        // The centers of scaled gaps can be offset. Use the same crossing
+        // plane for all sections that cover the boundary between the hulls.
+        var left = a.Rect;
+        var right = b.Rect;
+        if (left.Center.X > right.Center.X) { (left,right) = (right,left); }
+        float plane = Math.Clamp((left.Right+right.Left)*0.5f,rect.Left,rect.Right);
+        int floor = int.MinValue, ceiling = int.MaxValue;
+        var gaps = a.ConnectedGaps;
+        Span<OpeningSpan> sections = gaps.Count <= 32 ? stackalloc OpeningSpan[gaps.Count] : new OpeningSpan[gaps.Count];
+        int count = 0;
+        foreach (var other in gaps)
+        {
+            if (other == gap || !other.IsHorizontal || other.IsDiagonal || !other.IsRoomToRoom ||
+                !other.linkedTo.Contains(b)) { continue; }
+            var r = other.Rect;
+            if (r.Left > plane || r.Right < plane) { continue; }
+            int low = r.Y-r.Height, high = r.Y;
+            if (other != exclude && OpenSection(other,actor,query,cuts))
+            {
+                sections[count++] = new(low,high,other.ConnectedDoor != null);
+                if (collect && other.ConnectedDoor != null) { (doors ??= []).Add(other); }
+            }
+            else if (high <= single.Bottom) { floor = Math.Max(floor,high); }
+            else if (low >= single.Top) { ceiling = Math.Min(ceiling,low); }
+            else { return single; }
+        }
+        if (count == 0 || !OpenSection(gap,actor,query,cuts)) { return single; }
+
+        // ConnectedGaps is unordered. Grow in both directions until the
+        // connected interval stops changing. Only scaled door joints get a
+        // sub-cell tolerance, and never through a closed section.
+        int bottom = single.Bottom, top = single.Top;
+        int doorBottom = single.Sill ? bottom : int.MaxValue;
+        int doorTop = single.Sill ? top : int.MinValue;
+        float margin = Submarine.GridSize.Y;
+        int remaining;
+        do
+        {
+            remaining = count;
+            for (int i = count-1; i >= 0; i--)
+            {
+                var section = sections[i];
+                if (section.Top <= floor || section.Bottom >= ceiling) { continue; }
+                if (section.Bottom > top && section.Bottom >= (section.Sill ? top : doorTop)+margin ||
+                    section.Top < bottom && section.Top <= (section.Sill ? bottom : doorBottom)-margin) { continue; }
+                if (section.Sill)
+                {
+                    doorBottom = Math.Min(doorBottom,section.Bottom);
+                    doorTop = Math.Max(doorTop,section.Top);
+                }
+                bottom = Math.Max(floor,Math.Min(bottom,section.Bottom));
+                top = Math.Min(ceiling,Math.Max(top,section.Top));
+                sections[i] = sections[--count];
+            }
+        } while (count > 0 && count < remaining);
+        return new(bottom,top,doorTop != int.MinValue);
+    }
+
     private static (float Min,float Max) OpeningLimits(Gap gap,AgentShape shape)
     {
         var center = gap.WorldPosition;
         var size = gap.Rect;
-        if (shape.UsesGroundedOpening(gap))
+        if (!gap.IsHorizontal) { return (center.X-size.Width*0.5f-shape.Low.X,center.X+size.Width*0.5f-shape.High.X); }
+        var opening = PlannedOpening(gap,shape);
+        float y = opening.CenterY(gap);
+        float bottom = y-opening.Height*0.5f, top = y+opening.Height*0.5f;
+        var (low,high) = OpeningExtents(gap,shape,opening);
+        // Only the footprint can extend into neighboring sections. A projected
+        // point anchor outside its own gap cannot substitute for a walk band.
+        return (Math.Max(bottom+low,center.Y-size.Height*0.5f),Math.Min(top-high,center.Y+size.Height*0.5f));
+    }
+
+    private static (float Low,float High) OpeningExtents(Gap gap, AgentShape shape, OpeningSpan opening)
+    {
+        float low = -shape.Low.Y, high = shape.High.Y;
+        if (shape.UsesGroundedOpening(gap,opening.CenterY(gap)))
         {
-            float half = !shape.Crouches && shape.GroundedHalfSize != default ? shape.GroundedHalfSize.Y : shape.High.Y;
+            if (!shape.Crouches && shape.GroundedHalfSize != default) { high = shape.GroundedHalfSize.Y; }
             // A door sill is a support. A broad gap through a stairwell is not.
-            float low = gap.ConnectedDoor == null ? half : Math.Max(half,shape.WalkOffset - 1);
-            return (center.Y-size.Height*0.5f+low,center.Y+size.Height*0.5f-half);
+            low = opening.Sill ? Math.Max(high,shape.WalkOffset - 1) : high;
         }
-        return gap.IsHorizontal
-            ? (center.Y-size.Height*0.5f-shape.Low.Y,center.Y+size.Height*0.5f-shape.High.Y)
-            : (center.X-size.Width*0.5f-shape.Low.X,center.X+size.Width*0.5f-shape.High.X);
+        return (low,high);
+    }
+
+    // The crossing may be a bare gap between two door leaves. Only ask
+    // for doors inside the same connected interval and the actor's sweep.
+    internal static List<Gap>? StackDoors(Gap gap, Vector2 at, AgentShape shape)
+    {
+        if (!gap.IsHorizontal || !gap.IsRoomToRoom || !NavigationSettings.Crew ||
+            shape.Actor?.AIController is not HumanAIController) { return null; }
+        var rect = gap.Rect;
+        float y = at.Y - gap.WorldPosition.Y + rect.Y - rect.Height*0.5f;
+        var single = new OpeningSpan(rect.Y-rect.Height,rect.Y,gap.ConnectedDoor != null);
+        var (low,high) = OpeningExtents(gap,shape,single);
+        if (y-low >= single.Bottom && y+high <= single.Top) { return null; }
+        var span = CombinedOpening(gap,shape.Actor,out var doors,collect:true,cuts:shape.PlanStackCuts);
+        if (doors == null || span == single) { return null; }
+        (low,high) = OpeningExtents(gap,shape,span);
+        for (int i = doors.Count-1; i >= 0; --i)
+        {
+            var r = doors[i].Rect;
+            float distance = Math.Max(y-low-r.Y,r.Y-r.Height-(y+high));
+            // A scaled joint only supplies clearance while both adjoining
+            // sections are clear, even if the collider ends inside the joint.
+            if (r.Y <= span.Bottom || r.Y-r.Height >= span.Top || distance >= Submarine.GridSize.Y ||
+                distance >= 0 && StackFits(gap,at,shape,CombinedOpening(gap,shape.Actor,out _,exclude:doors[i],cuts:shape.PlanStackCuts)))
+            { doors.RemoveAt(i); }
+        }
+        if (doors.Count == 0) { return null; }
+        if (gap.ConnectedDoor != null) { doors.Add(gap); }
+        return doors.Exists(static g => g.ConnectedDoor is { IsFullyOpen: false, IsBroken: false }) ? doors : null;
+    }
+
+    internal static bool StackFits(Gap gap, Vector2 at, AgentShape shape, OpeningSpan span)
+    {
+        var (low,high) = OpeningExtents(gap,shape,span);
+        float y = at.Y-span.CenterY(gap);
+        // PathViews.Location rounds both coordinates to the nearest pixel.
+        return y-low >= -span.Height*0.5f-0.5f && y+high <= span.Height*0.5f+0.5f;
+    }
+
+    // A common toggle cannot synchronize opposite states. Inspect only
+    // direct wiring. In particular, a shared set_state signal is safe.
+    internal static bool ConflictingToggle(Gap closed, List<Gap> doors)
+    {
+        var door = closed.ConnectedDoor;
+        if (door.HasIntegratedButtons || door.Item.Connections == null ||
+            !doors.Exists(static g => g.ConnectedDoor is { IsOpen: true, IsBroken: false })) { return false; }
+        foreach (var input in door.Item.Connections)
+        {
+            if (input.Name != "toggle") { continue; }
+            foreach (var output in input.Recipients)
+            {
+                if (!output.IsOutput || output.Item.GetComponent<Controller>() == null) { continue; }
+                foreach (var target in output.Recipients)
+                {
+                    if (target.Name == "toggle" && target.Item.GetComponent<Door>() is { IsOpen: true, IsBroken: false } other &&
+                        doors.Contains(other.LinkedGap)) { return true; }
+                }
+            }
+        }
+        return false;
     }
 
     // External doors and temporary docking passages have only one baked side.

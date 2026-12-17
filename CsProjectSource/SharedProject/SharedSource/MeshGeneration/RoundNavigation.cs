@@ -55,6 +55,13 @@ internal sealed partial class NavigationWorld
     // docking and breach connections can acquire new entry points at runtime.
     internal bool HasOnlyBakedEntrances(Region room) => breachedWalls.Count == 0 && IsBakedInterior(room);
 
+    // Expansion needs outgoing edges only. A breach elsewhere must not send
+    // every triangle through the dynamic docking and passage iterators.
+    // Keep the separate, conservative room-wide test for the return bound.
+    internal bool HasOnlyBakedExits(Face face, AgentShape shape) =>
+        IsBakedInterior(face.Region) && (breachedWalls.Count == 0 ||
+            GetBreachIndex(shape)?.Faces.ContainsKey(face) != true);
+
     private bool IsBakedInterior(Region room)
     {
         if (!frozen || room.HeightVariant && !room.PassagesPrepared || room.Key.Hull is not Hull hull ||
@@ -101,7 +108,7 @@ internal sealed partial class NavigationWorld
     internal double CompileWaitMilliseconds { get; private set; }
     internal int PreparedProfiles { get; private set; }
 
-    private static AgentShape Profile(AgentShape shape) => shape with { Actor = null };
+    private static AgentShape Profile(AgentShape shape) => shape with { Actor = null, PlanStackCuts = false };
     private static readonly AgentShape MinimumCharacterShape = AgentShape.Swimmer(0,0);
     private readonly HashSet<AgentShape> bakedHelms = new();
 

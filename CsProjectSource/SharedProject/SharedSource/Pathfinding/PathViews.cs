@@ -303,6 +303,33 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         return penalty;
     }
 
+    internal bool AllowsStack(Region from, Vector2 at, List<Gap> doors, AgentShape shape,
+        out Door? blocker, out int cuts)
+    {
+        blocker = null;
+        cuts = 0;
+        var approach = from.Key.Hull!.WorldPosition;
+        using var scope = new DoorApproachPenalty.Scope(approach);
+        foreach (var gap in doors)
+        {
+            var door = gap.ConnectedDoor;
+            if (door.CanBeTraversed) { continue; }
+            var point = new RoutePoint(from,at,gap);
+            if (!PassesFilter(point) || NavigationWorld.ConflictingToggle(gap,doors)) { return false; }
+            // Door.IsOpen can change one update before Gap.Open. Vanilla
+            // skips the button-side predicate while the gap still reads open.
+            var actor = shape.Actor!;
+            if (!door.IsStuck && !door.IsJammed && door.OpeningSpeed > 0 &&
+                NavigationWorld.Instance.DoorAllowed(door,actor) &&
+                (gap.Open < 0.9f || NavigationWorld.CheckDoor(door,actor,approach)) &&
+                SinglePenalty(point,approach) is float cost && float.IsFinite(cost)) { continue; }
+            if (!shape.PlanStackCuts || !NavigationWorld.CanCutSection(door,actor)) { return false; }
+            blocker ??= door;
+            cuts++;
+        }
+        return true;
+    }
+
     private Ladder? lastLadder;
     private bool lastInteraction;
     private bool? nativeInteraction;

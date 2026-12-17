@@ -44,8 +44,15 @@ internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag
     }
 }
 
+internal sealed record QWall(ushort Id, Vector2 Origin, Vector2 Axis, float SectionSize, bool[] Intact)
+{
+    internal int Section(Vector2 hit) => (int)MathF.Floor(Vector2.Dot(Axis,hit-Origin)/SectionSize);
+}
+
 internal sealed class QSolid
 {
+    internal QWall? Wall { get; init; }
+    internal ushort? Item { get; init; }
     internal readonly Vector2[] Points;
     internal readonly Vector2 Min, Max;
     internal readonly ushort? Selective;
@@ -115,7 +122,7 @@ internal sealed class QPart(ushort? owner)
     {
         Obstacles.Add(Solids.Count, solid.Min, solid.Max);
         Solids.Add(solid);
-        solidBytes += 64 + solid.Points.Length*8;
+        solidBytes += 72 + solid.Points.Length*8;
     }
 }
 
@@ -148,20 +155,27 @@ internal readonly record struct QTarget(ushort Id, NavOperation Method, Vector2 
     bool Enabled, bool ThroughWalls = false, string[]? Species = null, Vector2? RequiredPosition = null,
     Vector2 HalfSize = default, NavBounds[]? Triggers = null, bool RequireTrigger = false)
 {
-    internal bool Allows(string? species) => Enabled && (Species == null || Array.Exists(Species,
-        s => string.Equals(s, species, StringComparison.OrdinalIgnoreCase)));
+    internal bool Allows(string? species) => Enabled && (Species == null || Matches(Species,species));
+
+    internal static bool Matches(string[] names,string? species)
+    {
+        foreach (var name in names)
+        { if (string.Equals(name,species,StringComparison.OrdinalIgnoreCase)) { return true; } }
+        return false;
+    }
 }
+// Clearance remaining if a particular door stays shut, relative to the original gap center.
+internal readonly record struct QLeaf(ushort Gate, float Bottom, float Top);
+internal sealed record QStack(int Below, int Above, QLeaf[] Leaves);
 internal readonly record struct QGate(ushort Id, Vector2 Center, bool Horizontal, float Size,
-    bool Enabled, bool Open, QTarget Door, QTarget[] Controls, bool Breach = false);
+    bool Enabled, bool Open, QTarget Door, QTarget[] Controls, bool Breach = false,
+    int ExtraBelow = 0, int ExtraAbove = 0, QStack? Stack = null, bool Breakable = false)
+{
+    internal ushort PassageId => Door.Id != 0 ? Door.Id : Id;
+}
 internal readonly record struct QSwitch(bool Enabled, string[] Pass)
 {
-    internal bool Blocks(string? species)
-    {
-        if (!Enabled) { return false; }
-        foreach (var allowed in Pass)
-        { if (string.Equals(allowed,species,StringComparison.OrdinalIgnoreCase)) { return false; } }
-        return true;
-    }
+    internal bool Blocks(string? species) => Enabled && !QTarget.Matches(Pass,species);
 }
 
 internal sealed class QuerySnapshot(QMap map, QPose[] poses)
@@ -171,6 +185,9 @@ internal sealed class QuerySnapshot(QMap map, QPose[] poses)
     internal QPart[] Interior = map.Parts;
     internal long InteriorBytes;
     internal readonly Dictionary<ushort,QGate> Gates = [];
+    internal readonly HashSet<ushort> ProtectedVessels = [];
+    internal readonly HashSet<ushort> BreakableItems = [], RemovedItems = [];
+    internal readonly Dictionary<int,NavDestruction> BreakableTerrain = [];
     internal readonly Dictionary<ushort,QTarget> Ladders = [];
     internal readonly Dictionary<ushort,QSwitch> Switches = [];
     internal QSwitch[] Floors = [];
@@ -182,9 +199,12 @@ internal sealed class QuerySnapshot(QMap map, QPose[] poses)
     internal readonly QIndex WetIndex = new();
     internal readonly Dictionary<int,List<QLink>> Extra = [];
     internal float Bottom = float.NegativeInfinity, Top = float.PositiveInfinity;
-    internal long Bytes => Map.Bytes + InteriorBytes + Floors.Length*16 + Poses.Length*16 + Gates.Count*192 + Wet.Count*112 + WetIndex.Bytes +
+    internal long StackBytes;
+    internal long Bytes => Map.Bytes + InteriorBytes + Floors.Length*16 + Poses.Length*16 + Gates.Count*208 + StackBytes + Wet.Count*112 + WetIndex.Bytes +
         Extra.Count*128 + Water.Count*32 + Ladders.Count*96 + Vessels.Count*64;
     internal QFace Face(int i) => i < Map.Faces.Length ? Map.Faces[i] : Wet[i-Map.Faces.Length];
+    internal ushort? Passage(ushort? id) => id is ushort key && Gates.TryGetValue(key,out var gate)
+        ? gate.PassageId : id;
     internal void Link(int i, QLink edge)
     {
         if (!Extra.TryGetValue(i, out var edges)) { Extra.Add(i, edges = []); }

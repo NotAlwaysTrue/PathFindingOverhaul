@@ -21,6 +21,8 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
     Identifier Species = default, bool Carried = false, bool Walk = true, bool Climb = true, Character? Actor = null,
     CrouchClearance Crouch = default, bool Crouches = false, Point GroundedHalfSize = default, int StandingOffset = 0)
 {
+    // Only the live crew search may price a passage after cutting a door.
+    internal bool PlanStackCuts { get; init; }
     internal int WalkOffset => Crouches ? Crouch.HeightFromFloor : StandingOffset;
 
     // Use the controller's resting angle, never the live rotation while falling or swimming.
@@ -48,20 +50,21 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
     internal bool SwimsAlongDeck => GroundedHalfSize.X > GroundedHalfSize.Y &&
         Actor?.AnimController is FishAnimController { InWater: true, CurrentSwimParams.RotateTowardsMovement: true };
 
-    internal bool UsesGroundedOpening(Gap gap)
+    internal bool UsesGroundedOpening(Gap gap, float centerY)
     {
         if (!Walk || WalkOffset == 0 || !gap.IsHorizontal || !gap.IsRoomToRoom || gap.ConnectedWall != null)
         { return false; }
         foreach (var link in gap.linkedTo)
         {
-            if (link is Hull { WaterVolume: > 0 } hull && hull.WorldSurface >= gap.WorldPosition.Y) { return SwimsAlongDeck; }
+            if (link is Hull { WaterVolume: > 0 } hull && hull.WorldSurface >= centerY) { return SwimsAlongDeck; }
         }
         return true;
     }
 
     internal int RequiredOpening(Gap gap) => Crouches
         ? 2 * (gap.IsHorizontal ? Crouch.HalfHeight : Crouch.HalfWidth)
-        : GroundedHalfSize != default && UsesGroundedOpening(gap) ? GroundedHalfSize.Y * 2 : gap.IsHorizontal ? Top - Bottom : Right - Left;
+        : GroundedHalfSize != default && gap.IsHorizontal && UsesGroundedOpening(gap,NavigationWorld.PlannedOpening(gap,this).CenterY(gap))
+            ? GroundedHalfSize.Y * 2 : gap.IsHorizontal ? Top - Bottom : Right - Left;
     internal static AgentShape ForVessel(Submarine sub)
     {
         // Docked borders are relative to the controlled vessel's origin.
@@ -368,6 +371,8 @@ internal sealed partial class Region
     private const int LadderHalfWidth = 10;
     private const int StairHalfHeight = 14;
     private const float MaxHorizontalSeamGap = 48f;
+    // Five editor cells. Standing humans can clear this without running.
+    internal const float MaxFloorStep = 80;
     private const float MaxWalkSlopeDegrees = 55f;
     private static readonly float MinWalkNormalY = MathF.Cos(MathHelper.ToRadians(MaxWalkSlopeDegrees));
     internal readonly int WalkOffset;
@@ -382,7 +387,21 @@ internal sealed partial class Region
         internal readonly Paths64 Solid = [], Ladders = [];
         internal readonly List<(Portal Line, Structure? Stair, Structure? Platform, float MaxY)> Supports = [];
         internal int PhysicalCount;
+        internal List<Portal>? FloorSteps;
         internal bool SlantedCeiling;
+    }
+
+    internal bool OnFloorStep(Vector2 world)
+    {
+        if (roomGeometry?.FloorSteps is not { } steps) { return false; }
+        var foot = ToLocal(world) - bakeOffset - Vector2.UnitY * WalkOffset;
+        foreach (var (a,b) in steps)
+        {
+            if (foot.X < a.X-1 || foot.X > b.X+1) { continue; }
+            float t = Math.Clamp((foot.X-a.X)/(b.X-a.X),0,1);
+            if (Math.Abs(foot.Y-MathHelper.Lerp(a.Y,b.Y,t)) <= WalkBandHalfHeight+1) { return true; }
+        }
+        return false;
     }
 
     // Platform spans track the walking band. Recover the actual surface at the
@@ -616,9 +635,9 @@ internal sealed partial class Region
                 foreach (var tread in StairTreads(stair)) { treads.Add((stair,tread)); }
             }
         }
-        void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null, bool wall = false)
+        void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null, bool wall = false, Item? breakable = null)
         {
-            AddObstacle(contour,selective,wall);
+            AddObstacle(contour,selective,wall,breakable);
             if (selective == null) { room.Solid.Add(contour); }
         }
         void AddFloorEdges(Vector2[] vertices, ushort owner, Structure? platform = null, FloorSource? source = null)
@@ -667,6 +686,7 @@ internal sealed partial class Region
         void AddBody(Item item, Body? body, SelectiveColliderComponent? selective = null, bool solid = true, bool floor = true)
         {
             if (body == null || !solid && !floor) { return; }
+            var breakable = solid && item.Prefab.DamagedByRepairTools && WallApproach.ClearsOnBreak(item,body) ? item : null;
             // At round preparation the component may not have run its first
             // Update yet. Bake the transform it will use in the item's frame.
             Vector2 WorldPoint(Vector2 point) => selective == null ? body.GetWorldPoint(point) :
@@ -691,7 +711,8 @@ internal sealed partial class Region
                     points = Enumerable.Range(0, 16).Select(i => center + radius * new Vector2(MathF.Cos(i * MathF.Tau / 16), MathF.Sin(i * MathF.Tau / 16)));
                 }
                 else { continue; }
-                if (solid && !fixture.IsSensor) { AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective); }
+                if (solid && !fixture.IsSensor)
+                { AddSolid(MeshMath.Expand(points,Vector2.Zero,Vector2.Zero),selective,breakable:breakable); }
             }
         }
         // Cut on the physical edge, before raising it or building any synthetic
@@ -785,9 +806,33 @@ internal sealed partial class Region
                 if (gap is < -32 or > MaxHorizontalSeamGap) { continue; }
                 var from = leftFloor.B;
                 var to = rightFloor.A;
-                if (Math.Abs(to.Y-from.Y) > 32 || gap <= 0 && Math.Abs(to.Y-from.Y) < 1) { continue; }
-                from = Vector2.Lerp(from,leftFloor.A,Math.Min(1,16 / (leftFloor.B.X-leftFloor.A.X)));
-                to = Vector2.Lerp(to,rightFloor.B,Math.Min(1,16 / (rightFloor.B.X-rightFloor.A.X)));
+                float rise = Math.Abs(to.Y-from.Y);
+                if (rise > MaxFloorStep || gap <= 0 && rise < 1) { continue; }
+                // A centered seam runs inside the upper slab. SupportedRuns then
+                // clips it short of the landing. Finish at the lip instead, with
+                // the entire transition on the exposed side of the lower deck.
+                if (gap == 0 && leftFloor.A.Y == from.Y && rightFloor.B.Y == to.Y &&
+                    room.Supports[i].Platform == null && room.Supports[j].Platform == null &&
+                    room.Source(i) == null && room.Source(j) == null)
+                {
+                    if (from.Y < to.Y) { from.X = Math.Max(leftFloor.A.X,from.X-32); }
+                    else { to.X = Math.Min(rightFloor.B.X,to.X+32); }
+                    var step = new Portal(from,to);
+                    (room.FloorSteps ??= []).Add(step);
+                    room.Supports.Add((step,null,null,float.PositiveInfinity));
+                    continue;
+                }
+                if (rise > 32) { continue; }
+                // At the crest of a bevel, insetting the endpoints lowers the
+                // seam into the slab. Join the exposed tips instead and keep
+                // the usual support and collider sweeps.
+                bool crest = gap > 0 && rise <= WalkBandHalfHeight &&
+                    (leftFloor.A.Y < from.Y || rightFloor.B.Y < to.Y);
+                if (!crest)
+                {
+                    from = Vector2.Lerp(from,leftFloor.A,Math.Min(1,16 / (leftFloor.B.X-leftFloor.A.X)));
+                    to = Vector2.Lerp(to,rightFloor.B,Math.Min(1,16 / (rightFloor.B.X-rightFloor.A.X)));
+                }
                 room.Require(room.Supports.Count,room.Source(i),room.Source(j));
                 room.Supports.Add((new(from,to),null,null,float.PositiveInfinity));
             }

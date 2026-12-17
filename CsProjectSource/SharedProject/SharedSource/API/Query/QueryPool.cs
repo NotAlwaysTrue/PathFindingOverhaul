@@ -129,7 +129,7 @@ internal sealed class QueryPool
     }
 
     internal async Task<NavQueryResult[]> Submit(IReadOnlyList<NavQueryRequest> requests, NavQueryOptions options,
-        CancellationToken token)
+        CancellationToken token, bool owned = false)
     {
         long start = Stopwatch.GetTimestamp();
         int count = requests.Count;
@@ -153,7 +153,7 @@ internal sealed class QueryPool
         if (options.Timeout > TimeSpan.Zero) { linked.CancelAfter(options.Timeout); }
         try
         {
-            var input = requests.ToArray();
+            var input = owned ? (NavQueryRequest[])requests : requests.ToArray();
             if (options.Mode == NavQueryMode.LowLatency)
             {
                 if (!slots.Wait(0)) { return Fail(NavQueryStatus.QueueFull); }
@@ -163,15 +163,18 @@ internal sealed class QueryPool
             var snapshot = await frame.Ready.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             if (snapshot == null) { return Fail(stopping.IsCancellationRequested ? NavQueryStatus.RoundEnded : frame.Failure); }
             var batch = new Batch(input, options, token, snapshot, frame.Number, start);
-            var crew = new Lane(batch, false);
-            var ship = new Lane(batch, true);
+            Lane? crew = null, ship = null;
             for (int i = 0; i < input.Length; i++)
-            { (input[i].Profile.Type == NavQueryType.Vessel ? ship : crew).Indices.Add(i); }
+            {
+                var lane = input[i].Profile.Type == NavQueryType.Vessel
+                    ? ship ??= new(batch,true) : crew ??= new(batch,false);
+                lane.Indices.Add(i);
+            }
             lock (gate)
             {
                 if (stopping.IsCancellationRequested) { return Fail(NavQueryStatus.RoundEnded); }
-                if (crew.Indices.Count > 0) { (input.Length == 1 ? small : characters).Enqueue(crew); }
-                if (ship.Indices.Count > 0) { vessels.Enqueue(ship); }
+                if (crew != null) { (input.Length == 1 ? small : characters).Enqueue(crew); }
+                if (ship != null) { vessels.Enqueue(ship); }
                 Monitor.PulseAll(gate);
             }
             await batch.Done.Task.ConfigureAwait(false);

@@ -7,6 +7,48 @@ namespace PathFindingOverhaul;
 internal sealed partial class NavigationWorld
 {
     internal int QueryRevision { get; private set; }
+
+    // Geometry is shared with crew navigation. Permission and reach checks are
+    // profile-specific and run later, without retaining live gaps or controllers.
+    internal static QStack? QueryStack(Gap gap, bool open, out int below, out int above)
+    {
+        below = above = 0;
+        var span = CombinedOpening(gap,null,out var doors,collect:true,query:true);
+        var rect = gap.Rect;
+        int down = rect.Y-rect.Height-span.Bottom, up = span.Top-rect.Y;
+        if (down == 0 && up == 0) { return null; }
+        if (open)
+        {
+            // Most openings have no closed neighbours. Only rescan when a
+            // hypothetical opening could differ from the current one.
+            var live = doors?.Exists(static g => g.ConnectedDoor is { IsFullyOpen:false, IsBroken:false }) == true
+                ? LiveOpening(gap) : span;
+            below = rect.Y-rect.Height-live.Bottom;
+            above = live.Top-rect.Y;
+            if (down <= below && up <= above) { return null; }
+        }
+        List<QLeaf>? leaves = null;
+        if (doors != null)
+        {
+            for (int i = doors.Count-1; i >= 0; i--)
+            {
+                var r = doors[i].Rect;
+                if (r.Y <= span.Bottom || r.Y-r.Height >= span.Top) { doors.RemoveAt(i); }
+            }
+            if (gap.ConnectedDoor != null) { doors.Add(gap); }
+            float center = rect.Y-rect.Height*0.5f;
+            foreach (var other in doors)
+            {
+                if (other.ConnectedDoor is not { IsFullyOpen:false, IsBroken:false }) { continue; }
+                if (ConflictingToggle(other,doors)) { return null; }
+                if (other == gap) { continue; }
+                var without = CombinedOpening(gap,null,out _,exclude:other,query:true);
+                (leaves ??= []).Add(new(other.ID,without.Bottom-center,without.Top-center));
+            }
+        }
+        return new(down,up,leaves?.ToArray() ?? []);
+    }
+
     internal IEnumerable<(Region Mesh, AgentShape Shape)> QueryRegions()
     {
         foreach (var ((key,shape),entry) in regions)
@@ -48,14 +90,16 @@ internal sealed partial class MovingSurface
 
 internal sealed partial class Region
 {
-    internal void CopyQuerySolids(QPart part, Dictionary<ushort,SelectiveColliderComponent> selective)
+    internal void CopyQuerySolids(QPart part, Dictionary<ushort,SelectiveColliderComponent> selective,
+        Dictionary<ushort,Item> breakable)
     {
         if (obstacles == null) { return; }
         foreach (var obstacle in obstacles)
         {
             if (obstacle.Wall) { continue; }
             if (obstacle.Selective is { } component) { selective[component.Item.ID] = component; }
-            part.Add(new(obstacle.Points, Key.Hull == null, obstacle.Selective?.Item.ID));
+            if (obstacle.Breakable is { } item) { breakable[item.ID] = item; }
+            part.Add(new(obstacle.Points, Key.Hull == null, obstacle.Selective?.Item.ID) { Item = obstacle.Breakable?.ID });
         }
     }
 }
@@ -66,6 +110,8 @@ internal sealed class QueryCapture
 {
     private readonly List<(Submarine? Sub, MovingSurface? Surface)> transforms = [];
     private readonly Dictionary<ushort,SelectiveColliderComponent> selective = [];
+    private readonly Dictionary<ushort,Item> breakable = [];
+    private readonly Dictionary<int,IDamageable> terrain = [];
     private readonly Dictionary<FloorSource,int> floors = [];
     private readonly Dictionary<Item,(int Version,string[]? Species)> restrictions = [];
     private readonly Dictionary<Face,long> stableIds = [];
@@ -113,6 +159,7 @@ internal sealed class QueryCapture
             foreach (var solid in geometry.Parts[i].Solids)
             { if (!solid.Outside) { next[i].Add(solid); } }
         }
+        long wallBytes = 0;
         foreach (var wall in Structure.WallList)
         {
             if (wall.Removed || wall.IsDisabled || !wall.HasBody || wall.IsPlatform || wall.StairDirection != Direction.None) { continue; }
@@ -123,14 +170,28 @@ internal sealed class QueryCapture
                 if (ExteriorObstacles.IsFixedScene(sub)) { offset = sub.Position; }
                 else if (!owners.TryGetValue(sub,out index)) { continue; }
             }
+            QWall? barrier = null;
+            if (index != 0 && wall.SectionCount > 0 && !wall.Indestructible && wall.Prefab.MinHealth <= 0)
+            {
+                // Mirror Structure.FindSectionIndex, including a short first section on flipped walls.
+                var first = wall.Sections[0].rect;
+                float length = wall.IsHorizontal ? wall.Rect.Width : wall.Rect.Height;
+                float trim = Math.Max(0,Structure.WallSectionSize-(wall.IsHorizontal ? first.Width : first.Height));
+                var axis = wall.DirectionUnit;
+                var intact = new bool[wall.SectionCount];
+                for (int i = 0; i < intact.Length; i++)
+                { intact[i] = !wall.Sections[i].NoPhysicsBody && !wall.SectionBodyDisabled(i); }
+                barrier = new(wall.ID,wall.Position-axis*(length*0.5f+trim),axis,Structure.WallSectionSize,intact);
+                wallBytes += 72 + intact.Length;
+            }
             foreach (var (body,polygon) in MeshMath.SolidPolygons(wall))
             {
                 var points = MeshMath.WorldVertices(body,polygon);
                 for (int j = 0; j < points.Length; j++) { points[j] += offset; }
-                next[index].Add(new(points,false));
+                next[index].Add(new(points,false) { Wall = barrier });
             }
         }
-        interiorBytes = next.Sum(p => p.Bytes);
+        interiorBytes = wallBytes + next.Sum(p => p.Bytes);
         interior = next;
         wallRevision = world.BreachRevision;
     }
@@ -139,6 +200,8 @@ internal sealed class QueryCapture
     {
         transforms.Clear();
         selective.Clear();
+        breakable.Clear();
+        terrain.Clear();
         floors.Clear();
         int FloorIndex(FloorSource? source)
         {
@@ -177,7 +240,7 @@ internal sealed class QueryCapture
                 if (!layers.TryGetValue(box,out layer)) { layers.Add(box,layer = layers.Count+1); }
 
             }
-            else { region.CopyQuerySolids(parts[part],selective); }
+            else { region.CopyQuerySolids(parts[part],selective,breakable); }
             var ramps = region.RampSnapshot();
             foreach (var face in region.RawFaces)
             {
@@ -225,8 +288,11 @@ internal sealed class QueryCapture
         { if (indices.TryGetValue(face,out int i)) { contacts.Add((i,point)); } }
         foreach (var surface in world.QuerySurfaces)
         {
-            if (owners.ContainsKey(surface)) { continue; }
-            surface.CopyQuerySolids(parts[Part(null,surface)]);
+            bool baked = owners.ContainsKey(surface);
+            int part = Part(null,surface);
+            if (!baked) { surface.CopyQuerySolids(parts[part]); }
+            if (Level.Loaded is { } level && ExteriorApproach.Target(level,surface.Body) is { } target)
+            { terrain[part] = target; }
         }
         // Late arrivals have no baked shell. Keep them as obstacles in the base mesh.
         foreach (var sub in Submarine.Loaded)
@@ -272,6 +338,7 @@ internal sealed class QueryCapture
         {
             if (sub.Removed || sub.PhysicsBody?.FarseerBody is { Enabled:false }) { continue; }
             var b = sub.GetDockedBorders();
+            if (sub.GodMode) { state.ProtectedVessels.Add(sub.ID); }
             List<ushort> group = [sub.ID];
             foreach (var other in Submarine.Loaded)
             { if (other != sub && !other.Removed && sub.IsConnectedTo(other)) { group.Add(other.ID); } }
@@ -279,6 +346,17 @@ internal sealed class QueryCapture
         }
         foreach (var (id,c) in selective)
         { state.Switches[id] = new(!c.Item.Removed && c.ColliderEnabled,Array.ConvertAll(c.SpeciesAllowedToPass,s => s.Value)); }
+        foreach (var (id,item) in breakable)
+        {
+            if (item.Removed) { state.RemovedItems.Add(id); }
+            else if (WallApproach.CanCut(item) && !item.IsDisabled && !item.IsHidden && !item.NonInteractable)
+            { state.BreakableItems.Add(id); }
+        }
+        foreach (var (part,obstacle) in terrain)
+        {
+            if (obstacle.Health > 0 && obstacle is not DestructibleLevelWall { Destroyed:true } && !state.Inactive.Contains(part))
+            { state.BreakableTerrain[part] = obstacle is LevelObject ? NavDestruction.LevelObject : NavDestruction.LevelWall; }
+        }
         state.Floors = new QSwitch[floors.Count];
         foreach (var (source,index) in floors)
         {
@@ -308,11 +386,20 @@ internal sealed class QueryCapture
             bool enabled = !gap.IsDisabled && !NavigationWorld.HiddenPassage(gap) && door?.Impassable != true;
             bool open = door == null ? NavigationWorld.OpenBreach(gap) : door.IsBroken || door.IsFullyOpen;
             var target = door == null ? default : Target(door.Item,NavOperation.Manual);
-            if (door != null && (door.IsStuck || door.IsJammed || door.toggleCooldownTimer > 0))
+            bool canBreak = enabled && !open && target.Enabled && door is { IsFullyClosed:true } && WallApproach.CanCut(door.Item);
+            if (door != null && (door.IsStuck || door.IsJammed || door.OpeningSpeed <= 0 ||
+                door.IsOpen || door.toggleCooldownTimer > 0))
             { target = target with { Enabled = false }; }
             var controls = door == null || open || !target.Enabled ? [] : Controls(door,target);
+            int below = 0, above = 0;
+            QStack? stack = null;
+            if (enabled && gap.IsHorizontal && gap.IsRoomToRoom && gap.ConnectedWall == null)
+            {
+                stack = NavigationWorld.QueryStack(gap,open,out below,out above);
+                if (stack != null) { state.StackBytes += 56 + stack.Leaves.Length*12; }
+            }
             state.Gates[gap.ID] = new(gap.ID,gap.WorldPosition,gap.IsHorizontal,gap.Size,
-                enabled,open,target,controls,gap.ConnectedWall != null);
+                enabled,open,target,controls,gap.ConnectedWall != null,below,above,stack,canBreak);
             if (!enabled) { continue; }
             Hull? a = null, b = null;
             foreach (var link in gap.linkedTo)

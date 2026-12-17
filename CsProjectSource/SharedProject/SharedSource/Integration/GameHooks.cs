@@ -162,6 +162,13 @@ internal static class RouteInvalidation
                 previous = null;
             }
             else if (route.HasContinuation && !previous.Unreachable &&
+                Vector2.DistanceSquared(target,__instance.currentTargetPos) <= 1 &&
+                Navigator.ContinueSearch(__instance,previous,target,minGapSize,startNodeFilter,endNodeFilter,
+                    nodeFilter,checkVisibility,outsideNodePenalty))
+            {
+                return true;
+            }
+            else if (route.HasContinuation && !previous.Unreachable &&
                 (Vector2.DistanceSquared(target,__instance.currentTargetPos) > 1 ||
                  !route.ContinueSegment(previous,__instance.character)))
             {
@@ -212,7 +219,7 @@ internal static class RouteInvalidation
         if (due) { FrameBudget.Serving(__instance); }
         // Never let a periodic cost comparison pit a short leg against an
         // existing complete route. Only segment mandatory replacements.
-        if (__instance.character?.AIController is HumanAIController && __instance.findPathTimer < 0 &&
+        if (__instance.character?.AIController != null && __instance.findPathTimer < 0 &&
             (previous == null || previous.Unreachable || previous.Finished || previous.IsAtEndNode ||
              __instance.character.Params.PathFinderPriority > 0.5f && Vector2.DistanceSquared(target,__instance.currentTargetPos) > 1))
         { seeking = __instance; }
@@ -318,7 +325,13 @@ internal static class LadderExitSteering
     [HarmonyPostfix]
     static void CheckArrival(AIObjectiveGoTo __instance, ref bool __result)
     {
-        if (!__result || __instance.character is not { AnimController: HumanoidAnimController anim,
+        if (!__result) { return; }
+        // The center of a shallow entrance can be within swimming range
+        // while the diver is still outside, even before a path is requested.
+        if (NavigationSettings.Crew && __instance.character.CurrentHull == null &&
+            __instance.Target is Hull { Submarine: not null } or OrderTarget { Hull: not null })
+        { __result = false; return; }
+        if (__instance.character is not { AnimController: HumanoidAnimController anim,
                 AIController: HumanAIController { SteeringManager: IndoorsSteeringManager { CurrentPath: { } path } } } actor)
         { return; }
         if (actor.IsClimbing)
@@ -487,6 +500,21 @@ internal static class DropSteering
     private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);
 }
 
+// Native steering waits for the door it pressed. Other leaves on the same
+// button can have a longer opening animation.
+[HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
+internal static class StackClearance
+{
+    static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
+    {
+        if (__instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
+            !Navigator.Routes.TryGetValue(path,out var route) ||
+            !route.WaitingForStack(path.CurrentNode) && !route.WaitingForStack(path.NextNode)) { return true; }
+        __result = Vector2.Zero;
+        return false;
+    }
+}
+
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CheckDoorsInPath")]
 internal static class DoorRejection
 {
@@ -524,10 +552,42 @@ internal static class ObstacleSteering
     // A task can recreate its GoTo after a failed route. Keep the damage
     // budget on the task, but never carry its aiming or waiting state over.
     private static readonly ConditionalWeakTable<AIObjective, Dictionary<object,double>> deadlines = new();
+    // An autonomous mechanic can restore the first leaf while the cutter is
+    // still on the next one. Keep only doors actually hit during this GoTo.
+    private sealed class StackWork
+    {
+        internal Hull? Origin;
+        internal readonly HashSet<Item> Damaged = [];
+        internal double LastHit;
+    }
+    private static readonly ConditionalWeakTable<AIObjectiveGoTo, StackWork> stackWork = new();
+
+    [HarmonyPatch(typeof(AIObjectiveRepairItems), "IsValidTarget", new[] { typeof(Item) })]
+    private static class DeferStackRepair
+    {
+        static void Postfix(AIObjectiveRepairItems __instance, Item __0, ref bool __result)
+        {
+            if (!__result || !NavigationSettings.ClearObstacles || __0.GetComponent<Door>() == null ||
+                __instance.objectiveManager.IsOrder(__instance)) { return; }
+            foreach (var (move,work) in stackWork)
+            {
+                if (Timing.TotalTimeUnpaused - work.LastHit > ResponseTime || !work.Damaged.Contains(__0)) { continue; }
+                var cutter = move.character;
+                if (!cutter.Removed && !cutter.IsDead && cutter.TeamID == __instance.character.TeamID &&
+                    cutter.CurrentHull == work.Origin && Movement(cutter) == move)
+                {
+                    __result = false;
+                    return;
+                }
+            }
+        }
+    }
+
     internal static void Clear()
     {
         arrivals.Clear();
         deadlines.Clear();
+        stackWork.Clear();
     }
 
     private static double? Deadline(AIObjective move, object obstacle) =>
@@ -610,6 +670,17 @@ internal static class ObstacleSteering
         {
             deadlines.GetOrCreateValue(move.objectiveManager.CurrentObjective)
                 .TryAdd(key,now + NavigationSettings.ObstacleBreakSeconds);
+            if (route.BlockedStack != null && door != null)
+            {
+                var work = stackWork.GetOrCreateValue(move);
+                if (work.Origin != move.character.CurrentHull || now - work.LastHit > ResponseTime)
+                {
+                    work.Origin = move.character.CurrentHull;
+                    work.Damaged.Clear();
+                }
+                work.LastHit = now;
+                work.Damaged.Add(door.Item);
+            }
         }
         return true;
     }
@@ -628,7 +699,9 @@ internal static class ObstacleSteering
         if (route.BlockedWall is { } w) { return target != w.Barrier && w.Intact && w.InReach(actor); }
         if (route.BlockedExterior is { } exterior) { return !ReferenceEquals(target,exterior.Obstacle) && exterior.InReach(actor); }
         return door is { IsFullyClosed: true, Impassable: false, IsBroken: false } &&
-            door.LinkedGap is { } gap && NavigationWorld.Usable(gap,0,route.Shape,ignoreDoorAccess:true) &&
+            door.LinkedGap is { } gap && (route.BlockedStack is { } stack
+                ? NavigationWorld.Usable(stack,0,route.Shape with { PlanStackCuts = true },ignoreDoorAccess:true)
+                : NavigationWorld.Usable(gap,0,route.Shape,ignoreDoorAccess:true)) &&
             WallApproach.CanCut(door.Item) && door.Item.IsInteractable(actor) && actor.CanSeeTarget(door.Item);
     }
 
@@ -648,7 +721,9 @@ internal static class ObstacleSteering
             // GoTo otherwise adds manual swimming and avoidance every tick
             // while waiting at a valid end node for the next path refresh.
             if (route.BlockedExterior != null) { __instance.IsPathDirty = false; }
-            if (door?.LinkedGap is { } gap && NavigationWorld.Usable(gap,0,route.Shape))
+            if (door?.LinkedGap is { } gap && (route.BlockedStack != null
+                ? NavigationWorld.CheckDoor(door,actor,approach.CurrentHull?.WorldPosition)
+                : NavigationWorld.Usable(gap,0,route.Shape)))
             {
                 var waypoint = PathViews.Location(approach.WorldPosition,approach.Submarine,approach.CurrentHull);
                 waypoint.ConnectedGap = gap;
@@ -706,6 +781,25 @@ internal static class VerticalWalkSteering
         while (path.CurrentIndex < route.Steps.Length && path.PrevNode is WayPoint previous)
         {
             var step = route.Steps[path.CurrentIndex];
+            // Floor contact lifts the collider only after it crosses the
+            // lip. Aiming up at that corner kills horizontal movement.
+            if (step.StepDirection != 0 && actor.CurrentHull == step.Target.CurrentHull &&
+                Math.Abs(step.Target.Position.X-actor.Position.X) <= 2 * LookAhead &&
+                Math.Abs(step.Target.Position.Y-actor.Position.Y) <= Region.MaxFloorStep + Region.WalkBandHalfHeight)
+            {
+                // Hold the corner while the collider settles. Otherwise a new
+                // search can start inside the expanded edge of the upper deck.
+                float ahead = (step.Target.Position.X-actor.Position.X) * step.StepDirection;
+                if (ahead > 0 || ahead > -LookAhead && step.Target.Position.Y-actor.Position.Y > Region.WalkBandHalfHeight &&
+                    (route.Steps[path.CurrentIndex+1].Target.Position.X-actor.Position.X)*step.StepDirection > 0)
+                {
+                    __instance.ResetY();
+                    __result = Vector2.UnitX * step.StepDirection;
+                    return false;
+                }
+                path.SkipToNextNode();
+                continue;
+            }
             bool descending = step is { Direction: VerticalDirection.Drop, DropSurface: null };
             if (!descending && step.Action != NavAction.Ascend) { break; }
             var start = previous.WorldPosition;

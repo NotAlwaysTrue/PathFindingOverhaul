@@ -462,9 +462,10 @@ internal sealed partial class NavigationWorld
             foreach (var c in ComputeCrossings(face,shape,gapWidth,start,end,upstream,ignoreDoorAccess)) { yield return c; }
             yield break;
         }
-        if (shape.Character && breachedWalls.Count != 0)
+        if (shape.Character && breachedWalls.Count != 0 &&
+            GetBreachIndex(shape)?.Faces.GetValueOrDefault(face) is { } breaches)
         {
-            foreach (var crossing in BreachCrossings(face,shape,gapWidth)) { yield return crossing; }
+            foreach (var crossing in BreachCrossings(face,shape,gapWidth,breaches)) { yield return crossing; }
         }
         foreach (var c in StaticExits(face,shape,start,end))
         {
@@ -737,13 +738,17 @@ internal sealed partial class NavigationWorld
 
     internal static bool Usable(Gap gap, float size, AgentShape shape = default, bool ignoreDoorAccess = false)
     {
-        if (gap.Removed || gap.IsDisabled || HiddenPassage(gap) || !gap.CanFitThrough(Math.Max(size,shape.RequiredOpening(gap)))) { return false; }
+        if (gap.Removed || gap.IsDisabled || HiddenPassage(gap)) { return false; }
+        float required = Math.Max(size,shape.RequiredOpening(gap));
+        if (!gap.CanFitThrough(required) && (!shape.Character || !gap.IsHorizontal || PlannedOpening(gap,shape).Height <= required))
+        { return false; }
         if (Instance.preparing) { return true; }
         if (gap.ConnectedDoor is Door door)
         {
             if (door.Impassable) { return false; }
             if (door.CanBeTraversed || ignoreDoorAccess || shape.Actor == null) { return true; }
-            return Instance.DoorAllowed(door,shape.Actor);
+            return Instance.DoorAllowed(door,shape.Actor) ||
+                shape.PlanStackCuts && gap.IsHorizontal && gap.IsRoomToRoom && CanCutSection(door,shape.Actor);
         }
         return OpenBreach(gap);
     }
@@ -764,7 +769,7 @@ internal sealed partial class NavigationWorld
         internal long Revision;
     }
     private readonly Dictionary<Character,DoorPermissions> doorAccess = new();
-    private bool DoorAllowed(Door door, Character actor)
+    internal bool DoorAllowed(Door door, Character actor)
     {
         if (!doorAccess.TryGetValue(actor,out var access)) { doorAccess[actor] = access = new(); }
         bool cached = access.Doors.TryGetValue(door,out var entry);
@@ -776,7 +781,7 @@ internal sealed partial class NavigationWorld
     }
 
     // Keep the button predicate's closure off the cache-hit path.
-    private static bool CheckDoor(Door door, Character actor)
+    internal static bool CheckDoor(Door door, Character actor, Vector2? approach = null)
     {
         var manager = actor.AIController switch
             {
@@ -790,8 +795,14 @@ internal sealed partial class NavigationWorld
             var offset = button.Item.WorldPosition - door.Item.WorldPosition;
             if (button.Item.IsHidden || offset.LengthSquared() > MathF.Pow(button.Item.InteractDistance + manager!.GetColliderLength(),2) ||
                 !ISpatialEntity.IsTargetVisible(button.Item,door.Item)) { return false; }
-            // This cache is for connectivity. A path search checks the actual
-            // side of approach on each directed crossing.
+            // Connectivity is bidirectional. Only a directed query supplies
+            // the approach, using the same side rule as GetSingleNodePenalty.
+            if (approach is Vector2 from)
+            {
+                var delta = from-door.Item.WorldPosition;
+                if (Math.Sign(door.IsHorizontal ? offset.Y : offset.X) != Math.Sign(door.IsHorizontal ? delta.Y : delta.X) &&
+                    door.Item.GetDirectlyConnectedComponent<MotionSensor>()?.TriggersOn(actor) != true) { return false; }
+            }
             hasButton = true;
             return true;
         }
@@ -807,7 +818,7 @@ internal sealed partial class NavigationWorld
         return allowed;
     }
 
-    private long DoorRevision(Character? actor)
+    internal long DoorRevision(Character? actor)
     {
         if (actor == null || !doorAccess.TryGetValue(actor,out var access)) { return 0; }
         if (access.Checked == Timing.TotalTime) { return access.Revision; }

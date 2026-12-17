@@ -8,6 +8,43 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingOverhaul;
 
+// SteerThroughGap resets the path and aims at the room receiving water.
+// At a hatch this can steer a diver into the plating beside the opening.
+// Let path steering line up with the door. Keep the shortcut for breaches.
+[HarmonyPatch(typeof(AIObjectiveGoTo), "SeekGaps")]
+internal static class ExteriorDoorApproach
+{
+    static void Postfix(AIObjectiveGoTo __instance)
+    {
+        if (NavigationSettings.Crew && __instance.UsePathingOutside &&
+            __instance.TargetGap is { ConnectedDoor: not null } &&
+            __instance.character is { CurrentHull: null, AIController: HumanAIController ai } &&
+            ai.SteeringManager == ai.PathSteering)
+        { __instance.TargetGap = null; }
+    }
+}
+
+// After a return the safety objective can immediately call idle Wander.
+// In a flooded vestibule it can swim straight back through the open hatch.
+// Only remove outward drift from wandering, never from a directed move.
+[HarmonyPatch(typeof(AIObjectiveIdle), nameof(AIObjectiveIdle.Wander))]
+internal static class IdleHatchSteering
+{
+    static void Postfix(AIObjectiveIdle __instance)
+    {
+        if (!NavigationSettings.Crew || __instance.character is not
+            { CurrentHull: Hull room, AnimController.InWater: true, AIController: HumanAIController ai } actor ||
+            room.Rect.Height >= FarseerPhysics.ConvertUnits.ToDisplayUnits(ai.ColliderLength)) { return; }
+        foreach (var gap in room.ConnectedGaps)
+        {
+            if (gap.IsHorizontal || gap.IsRoomToRoom || gap.ConnectedDoor is not { CanBeTraversed: true } ||
+                Math.Abs(actor.WorldPosition.X - gap.WorldPosition.X) > gap.Rect.Width * 0.5f) { continue; }
+            if ((gap.WorldPosition.Y - room.WorldPosition.Y) * ai.PathSteering.steering.Y > 0)
+            { ai.PathSteering.ResetY(); }
+        }
+    }
+}
+
 // Decide at the point where vanilla builds its node filter and reviews the
 // current path. Never persist a permission on a moving target or a repeat order.
 [HarmonyPatch(typeof(AIObjectiveGoTo), "Act")]

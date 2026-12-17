@@ -5,7 +5,9 @@ namespace PathFindingOverhaul;
 internal sealed partial class QueryKernel
 {
     private readonly record struct Step(Location At, NavAction Action, NavInteraction? Operation = null);
-    private readonly record struct Visit(Location At, int Previous, float Cost, Step[] Steps);
+    private readonly record struct Visit(Location At, int Previous, float Cost, int First, int Count);
+    // Store accepted transitions contiguously. The worker reuses this buffer across searches.
+    private readonly List<Step> transitions = [];
     private readonly List<Visit> visits = [];
     private readonly Dictionary<(int,NavAction),int> best = [];
     private readonly PriorityQueue<int,(float,int)> frontier = new();
@@ -18,6 +20,7 @@ internal sealed partial class QueryKernel
         best.Clear();
         frontier.Clear();
         visits.Clear();
+        transitions.Clear();
         steps.Clear();
         path.Clear();
         reverse.Clear();
@@ -54,7 +57,7 @@ internal sealed partial class QueryKernel
             if (straight) { return false; }
             if (SeaRoute(from,to)) { return true; }
         }
-        visits.Add(new(from,-1,0,[]));
+        visits.Add(new(from,-1,0,0,0));
         frontier.Enqueue(0,(0,0));
         best.Add((from.Face,from.Mode),0);
         while (frontier.TryDequeue(out int index,out _))
@@ -74,7 +77,10 @@ internal sealed partial class QueryKernel
             {
                 for (int v = index; v > 0; v = visits[v].Previous) { reverse.Add(v); }
                 for (int i = reverse.Count-1; i >= 0; i--)
-                { foreach (var step in visits[reverse[i]].Steps) { Append(step); } }
+                {
+                    var visit = visits[reverse[i]];
+                    for (int j = 0; j < visit.Count; j++) { Append(transitions[visit.First+j]); }
+                }
                 if (standAtGoal) { Append(new(new(to.Face,lowGoal,at.Mode),at.Mode)); }
                 Append(new(to,to.Mode));
                 Smooth();
@@ -153,7 +159,8 @@ internal sealed partial class QueryKernel
         if (best.TryGetValue(key,out int old) && visits[old].Cost <= cost+0.001f) { return; }
         best[key] = visits.Count;
         frontier.Enqueue(visits.Count,(cost+Vector2.Distance(p,to.Point),visits.Count));
-        visits.Add(new(at,index,cost,steps.ToArray()));
+        visits.Add(new(at,index,cost,transitions.Count,steps.Count));
+        transitions.AddRange(steps);
     }
 
     private Portal Span(QFace face,QLink edge,NavAction mode)
@@ -189,14 +196,28 @@ internal sealed partial class QueryKernel
             world.Poses[dest.Part].World(edge.Landing)-world.Poses[face.Part].World(edge.Span.Middle);
         var box = Box(at.Mode);
         QGate? door = null, arrivalDoor = null;
+        QStack? stack = null;
+        float stackCenter = 0;
         if (edge.Gate is ushort key)
         {
-            if (!world.Gates.TryGetValue(key,out var gate) || !gate.Enabled || !Clip(ref span,gate,box)) { return false; }
+            if (!world.Gates.TryGetValue(key,out var gate) || !gate.Enabled ||
+                gate.PassageId == request.ExcludedPassageId) { return false; }
+            var original = span;
+            if (!Clip(ref span,gate,box) || straight && !OnLine(span,at.Point,goal,out _))
+            {
+                if (!profile.CanInteract || edge.ArrivalGate != null || gate.Stack is not { } planned) { return false; }
+                span = original;
+                if (!Clip(ref span,gate with { ExtraBelow = planned.Below, ExtraAbove = planned.Above },box))
+                { return false; }
+                stack = planned;
+                stackCenter = gate.Center.Y;
+            }
             if (!gate.Open) { door = gate; }
             if (edge.ArrivalGate is ushort other)
             {
                 var peer = span.Offset(delta);
-                if (!world.Gates.TryGetValue(other,out var remote) || !remote.Enabled || !Clip(ref peer,remote,box)) { return false; }
+                if (!world.Gates.TryGetValue(other,out var remote) || !remote.Enabled ||
+                    remote.PassageId == request.ExcludedPassageId || !Clip(ref peer,remote,box)) { return false; }
                 span = peer.Offset(-delta);
                 if (!remote.Open) { arrivalDoor = remote; }
             }
@@ -245,11 +266,18 @@ internal sealed partial class QueryKernel
             else if (door == null) { door = arrival; }
             else { return false; }
         }
-        if (door is { } closed)
+        if (stack != null)
         {
-            if (!Operate(at,closed,via,start,straight,out var op)) { return false; }
-            operation = op;
-            if (steps.Count == 0) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
+            if (!OperateStack(at,door,stack,via.Y-stackCenter,via,start,straight,out operation)) { return false; }
+        }
+        else if (door is { } closed)
+        {
+            if (Operate(at,closed,via,start,straight,out var op))
+            {
+                operation = op;
+                if (steps.Count == 0) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
+            }
+            else if (!BreakDoor(at,closed,via)) { return false; }
         }
         if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
         if (afterExit is { } peerOp)
@@ -276,6 +304,8 @@ internal sealed partial class QueryKernel
         var axis = gate.Horizontal ? Vector2.UnitY : Vector2.UnitX;
         float center = Vector2.Dot(axis,gate.Center);
         float lo = center-half-Vector2.Dot(axis,box.Low), hi = center+half-Vector2.Dot(axis,box.High);
+        if (gate.ExtraBelow > 0) { lo = Math.Max(center-half,lo-gate.ExtraBelow); }
+        if (gate.ExtraAbove > 0) { hi = Math.Min(center+half,hi+gate.ExtraAbove); }
         if (hi <= lo) { return false; }
         float a = Vector2.Dot(axis,span.A), b = Vector2.Dot(axis,span.B);
         if (Math.Abs(b-a) < 0.001f) { return a >= lo && a <= hi; }

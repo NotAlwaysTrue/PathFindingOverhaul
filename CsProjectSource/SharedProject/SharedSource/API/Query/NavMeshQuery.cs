@@ -11,6 +11,12 @@ public enum NavQueryStatus : byte
     Cancelled, RoundEnded, InternalError
 }
 public enum NavOperation : byte { None, Manual, Button, Controller, Ladder }
+[Flags]
+public enum NavDestruction : byte
+{
+    None = 0, Door = 1, Wall = 2, Item = 4, LevelWall = 8, LevelObject = 16,
+    All = Door | Wall | Item | LevelWall | LevelObject
+}
 
 /// <summary>Signed offsets in display units, positive Y up.</summary>
 public readonly record struct NavBounds(float Left, float Bottom, float Right, float Top)
@@ -49,7 +55,14 @@ public readonly record struct NavQueryProfile(NavQueryType Type)
 }
 
 public readonly record struct NavQueryRequest(NavQueryKind Kind, NavQueryProfile Profile,
-    Vector2 Start, Vector2 End = default, float Radius = 256, int MaxFaces = 512);
+    Vector2 Start, Vector2 End = default, float Radius = 256, int MaxFaces = 512)
+{
+    /// <summary>Skip this passage in route and mesh queries. Use the door item ID or the gap ID for a doorless opening.</summary>
+    public ushort? ExcludedPassageId { get; init; }
+
+    /// <summary>For humanoid FindPath only. Allow an approach to the first obstacle if ordinary routing fails.</summary>
+    public NavDestruction AllowedDestruction { get; init; }
+}
 
 public sealed record NavQueryOptions(NavQueryMode Mode = NavQueryMode.LowLatency,
     int MaxExpansions = 0, TimeSpan Timeout = default);
@@ -58,16 +71,25 @@ public sealed record NavQuerySettings(int Workers = 0, int QueueCapacity = 256,
     int MaxRetainedFrames = 16, int ChunkSize = 16);
 
 public readonly record struct NavInteraction(NavOperation Method, Vector2 Position, ushort ObjectId, ushort PassageId);
+/// <summary>One proposed target. Terrain has no entity ID. Only structural walls have a section index.</summary>
+public sealed record NavDestructionTarget(NavDestruction Kind, ushort? EntityId, int? Section, Vector2 AimPoint);
 public readonly record struct NavPathNode(Vector2 Position, long FaceId, NavTag Tags, NavAction Action,
     ushort? SubmarineId, ushort? HullId, NavInteraction? Interaction, float Cost);
 public readonly record struct NavMeshEdge(long ToFaceId, Vector2 A, Vector2 B, bool Traversable,
-    NavAction Action, NavInteraction? Interaction, ushort? PassageId);
+    NavAction Action, NavInteraction? Interaction, ushort? PassageId)
+{
+    /// <summary>The receiving passage of a docking edge, even if the hatch is already open.</summary>
+    public ushort? ArrivalPassageId { get; init; }
+}
 public readonly record struct NavMeshFace(long FaceId, Vector2 A, Vector2 B, Vector2 C, NavTag Tags,
     ushort? SubmarineId, ushort? HullId, bool Traversable, IReadOnlyList<NavMeshEdge> Edges);
 
 public sealed record NavQueryResult(NavQueryStatus Status, long RoundId, long SubmitFrame, long SnapshotFrame)
 {
     public bool Success => Status == NavQueryStatus.Success;
+    /// <summary>When present, Point, Cost and Path end at the working position. Requery after clearing.</summary>
+    public NavDestructionTarget? DestructionTarget { get; init; }
+    public bool IsPartial => DestructionTarget != null;
     public Vector2? Point { get; init; }
     public float Cost { get; init; } = float.PositiveInfinity;
     public IReadOnlyList<NavPathNode> Path { get; init; } = Array.Empty<NavPathNode>();
@@ -91,6 +113,7 @@ public sealed class NavQuerySession : IDisposable
 public static class NavMeshQuery
 {
     private static readonly object sync = new();
+    private static readonly NavQueryOptions defaults = new();
     private static QueryPool? current;
     private static long round = 1, frame;
     private static int sessions;
@@ -165,30 +188,40 @@ public static class NavMeshQuery
 
     public static Task<NavQueryResult> ProjectPointAsync(NavQueryProfile profile, Vector2 point, float radius = 256,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.ProjectPoint, profile, point, Radius: radius), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.ProjectPoint, profile, point, Radius: radius), options, cancellationToken);
 
     public static Task<NavQueryResult> CanTraverseAsync(NavQueryProfile profile, Vector2 start, Vector2 end,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.CanTraverse, profile, start, end), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.CanTraverse, profile, start, end), options, cancellationToken);
 
     public static Task<NavQueryResult> IsReachableAsync(NavQueryProfile profile, Vector2 start, Vector2 end,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.IsReachable, profile, start, end), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.IsReachable, profile, start, end), options, cancellationToken);
 
     public static Task<NavQueryResult> GetPathCostAsync(NavQueryProfile profile, Vector2 start, Vector2 end,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.GetPathCost, profile, start, end), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.GetPathCost, profile, start, end), options, cancellationToken);
 
     public static Task<NavQueryResult> FindPathAsync(NavQueryProfile profile, Vector2 start, Vector2 end,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.FindPath, profile, start, end), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.FindPath, profile, start, end), options, cancellationToken);
 
     public static Task<NavQueryResult> QueryLocalMeshAsync(NavQueryProfile profile, Vector2 center, float radius,
         int maxFaces = 512, NavQueryOptions? options = null, CancellationToken cancellationToken = default) =>
-        Single(new(NavQueryKind.QueryLocalMesh, profile, center, Radius: radius, MaxFaces: maxFaces), options, cancellationToken);
+        QueryAsync(new(NavQueryKind.QueryLocalMesh, profile, center, Radius: radius, MaxFaces: maxFaces), options, cancellationToken);
 
-    private static async Task<NavQueryResult> Single(NavQueryRequest request, NavQueryOptions? options, CancellationToken token)
-        => (await QueryBatchAsync(new[] { request }, options, token).ConfigureAwait(false))[0];
+    /// <summary>Submit a single request with the same projection and passage options as a batch entry.</summary>
+    public static async Task<NavQueryResult> QueryAsync(NavQueryRequest request, NavQueryOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        var owner = Volatile.Read(ref current);
+        if (owner == null) { return Unavailable(cancellationToken); }
+        return (await owner.Submit(new[] { request }, options ?? defaults, cancellationToken, owned:true)
+            .ConfigureAwait(false))[0];
+    }
+
+    private static NavQueryResult Unavailable(CancellationToken token) =>
+        new(token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.NotReady, CurrentRoundId, 0, 0);
 
     public static Task<NavQueryResult[]> QueryBatchAsync(IReadOnlyList<NavQueryRequest> requests,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default)
@@ -198,9 +231,8 @@ public static class NavMeshQuery
         if (requests.Count == 0) { return Task.FromResult(Array.Empty<NavQueryResult>()); }
         if (owner == null)
         {
-            var status = cancellationToken.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.NotReady;
-            return Task.FromResult(Enumerable.Repeat(new NavQueryResult(status, Volatile.Read(ref round), 0, 0), requests.Count).ToArray());
+            return Task.FromResult(Enumerable.Repeat(Unavailable(cancellationToken), requests.Count).ToArray());
         }
-        return owner.Submit(requests, options ?? new(), cancellationToken);
+        return owner.Submit(requests, options ?? defaults, cancellationToken);
     }
 }

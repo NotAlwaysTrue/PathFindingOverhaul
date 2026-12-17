@@ -4,6 +4,52 @@ namespace PathFindingOverhaul;
 
 internal sealed partial class QueryKernel
 {
+    private bool OperateStack(Location at,QGate? primary,QStack stack,float y,Vector2 via,Vector2 start,
+        bool straight,out NavInteraction? first)
+    {
+        first = null;
+        var box = Box(at.Mode);
+        if (primary is { } door && !Add(door)) { return false; }
+        foreach (var leaf in stack.Leaves)
+        {
+            if (y+box.Bottom >= leaf.Bottom && y+box.Top <= leaf.Top) { continue; }
+            if (!world.Gates.TryGetValue(leaf.Gate,out var gate) || !gate.Enabled ||
+                gate.PassageId == request.ExcludedPassageId || !Add(gate)) { return false; }
+        }
+        if (straight)
+        {
+            // Every operation was checked on this line. Visit them in travel order.
+            for (int i = 1; i < steps.Count; i++)
+            {
+                for (int j = i; j > 0 && Vector2.DistanceSquared(at.Point,steps[j].At.Point) <
+                    Vector2.DistanceSquared(at.Point,steps[j-1].At.Point); j--)
+                { (steps[j],steps[j-1]) = (steps[j-1],steps[j]); }
+            }
+        }
+        foreach (var step in steps)
+        { if (step.Operation != null) { first = step.Operation; return true; } }
+        return false;
+
+        bool Add(QGate gate)
+        {
+            // Each independent approach starts at the same verified location.
+            // SideTrip already retraces its own approach.
+            int previous = steps.Count;
+            if (!straight && previous > 0 && steps[^1].At != at) { steps.Add(new(at,at.Mode)); }
+            int begin = steps.Count;
+            if (!Operate(at,gate,via,start,straight,out var op)) { return BreakDoor(at,gate,via); }
+            for (int i = 0; i < previous; i++)
+            {
+                if (steps[i].Operation?.ObjectId != op.ObjectId) { continue; }
+                // One directly wired button can open multiple leaves. Never toggle it twice.
+                steps.RemoveRange(previous,steps.Count-previous);
+                return true;
+            }
+            if (steps.Count == begin) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
+            return true;
+        }
+    }
+
     private bool CanOperate(QTarget t,Vector2 point,QFace face)
     {
         if (!profile.CanInteract || !t.Allows(profile.Species) || !(profile.InteractionRange > 0)) { return false; }
@@ -209,9 +255,8 @@ internal sealed partial class QueryKernel
                 var action = e.Action ?? mode ?? NavAction.Walk;
                 NavInteraction? op = null;
                 bool pass = valid && Cross(new(i,center,mode!.Value),e,center,span.Middle,false,out op,out action);
-                ushort? id = e.Gate;
-                if (id is ushort key && world.Gates.TryGetValue(key,out var gate) && gate.Door.Id != 0) { id = gate.Door.Id; }
-                edges.Add(new(other.Id,span.A,span.B,pass,action,pass ? op : null,id));
+                edges.Add(new(other.Id,span.A,span.B,pass,action,pass ? op : null,world.Passage(e.Gate))
+                { ArrivalPassageId = world.Passage(e.ArrivalGate) });
             }
             foreach (var edge in f.Links) { Add(edge); }
             if (world.Extra.TryGetValue(i,out var extra)) { foreach (var edge in extra) { Add(edge); } }

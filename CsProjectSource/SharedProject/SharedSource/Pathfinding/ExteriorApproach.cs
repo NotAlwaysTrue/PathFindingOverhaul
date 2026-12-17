@@ -10,6 +10,9 @@ internal readonly record struct ExteriorApproach(IDamageable Obstacle, Body Body
     private readonly Vector2 localContact = Body.GetLocalPoint(ConvertUnits.ToSimUnits(InitialContact));
     internal Vector2 Contact => ConvertUnits.ToDisplayUnits(Body.GetWorldPoint(localContact));
     internal float Health => Obstacle.Health;
+    internal static IDamageable? Target(Level level, Body body) =>
+        body.UserData is LevelObject { Prefab.TakeLevelWallDamage:true } obj
+            ? obj : level.ExtraWalls.Find(w => w.Body == body) as DestructibleLevelWall;
     internal bool Intact => Health > 0 && Body is { Enabled:true, World:not null } &&
         Obstacle is not DestructibleLevelWall { Destroyed:true } &&
         Vector2.DistanceSquared(InitialContact,Contact) < 32*32;
@@ -40,8 +43,7 @@ internal static partial class Navigator
             ExteriorApproach.FirstBody(start,end) is not { } body) { return null; }
         var contact = ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition);
         var normal = Submarine.LastPickedNormal;
-        IDamageable? blocker = body.UserData is LevelObject { Prefab.TakeLevelWallDamage:true } obj
-            ? obj : level.ExtraWalls.Find(w => w.Body == body) as DestructibleLevelWall;
+        var blocker = ExteriorApproach.Target(level,body);
         if (blocker is not { Health: > 0 } || ReferenceEquals(goal,blocker) ||
             ObstacleSteering.AlreadyTried(actor,blocker) ||
             !ExteriorObstacles.ClearWithoutBody(start,end,shape,body)) { return null; }
