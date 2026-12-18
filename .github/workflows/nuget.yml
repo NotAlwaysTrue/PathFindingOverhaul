@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_version:
-        description: "Enter the exact PackageVersion to publish from main. Leave blank to build only."
+        description: "Enter the exact PackageVersion to publish from the selected branch. Leave blank to build only."
         required: false
         type: string
 
@@ -19,19 +19,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - name: Pack and verify six compiler references
+      - name: Pack and verify game and Core compiler references
         id: pack
         shell: pwsh
         env:
           PUBLISH_VERSION: ${{ inputs.publish_version }}
         run: |
-          if ($env:PUBLISH_VERSION -and $env:GITHUB_REF -ne 'refs/heads/main') {
-            throw 'Select main to publish.'
+          if ($env:PUBLISH_VERSION -and $env:GITHUB_REF_TYPE -ne 'branch') {
+            throw 'Select a branch to publish.'
           }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) {
+            throw 'Checkout does not match the selected revision.'
+          }
+          "Source $env:GITHUB_REF @ $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
           $package = ./NuGet/Pack.ps1 -ExpectedVersion $env:PUBLISH_VERSION
           $filename = Split-Path $package.Path -Leaf
           "filename=$filename" >> $env:GITHUB_OUTPUT
@@ -45,7 +50,7 @@ jobs:
 
   publish:
     needs: pack
-    if: github.ref == 'refs/heads/main' && inputs.publish_version != ''
+    if: github.ref_type == 'branch' && inputs.publish_version != ''
     runs-on: windows-latest
     environment: nuget
     permissions:
