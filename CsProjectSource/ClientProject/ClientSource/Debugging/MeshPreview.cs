@@ -211,8 +211,7 @@ internal sealed partial class MeshPreview(bool ocean)
             {
                 if (indoors)
                 {
-                    var face = island.Faces[0];
-                    if (VisibleForPreview(face,shape,editorDockingIslands)) { reached.Add(island); }
+                    if (island.Faces.Any(face => VisibleForPreview(face,shape,editorDockingIslands))) { reached.Add(island); }
                     continue;
                 }
                 if (world.Frozen && key.IsShell)
@@ -231,7 +230,7 @@ internal sealed partial class MeshPreview(bool ocean)
             {
                 foreach (var island in world.Geometry(key,crouched).Islands)
                 {
-                    if (VisibleForPreview(island.Faces[0],crouched,editorCrouchIslands)) { reached.Add(island); }
+                    if (island.Faces.Any(face => VisibleForPreview(face,crouched,editorCrouchIslands))) { reached.Add(island); }
                 }
             }
             if (region.Obsolete || !indoors && origins != null && !world.PreviewCurrent(origins)) { continue; }
@@ -242,6 +241,7 @@ internal sealed partial class MeshPreview(bool ocean)
             // still refresh independently, even when the fill has not changed.
             bool reuse = indoors && previous != null && previous.Region == region &&
                 !NavigationMarkers.HasRules && region.Switches.Count == 0 &&
+                !reached.Any(island => island.Faces.Any(face => face.Floor != null)) &&
                 waterline == previous.Waterline && reached.SequenceEqual(previous.Islands);
             var vertices = reuse ? previous!.Vertices : NavigationHeatmap.Build(region, reached, standingCount, shape,
                 indoors ? crouch : null, indoors ? null : connectivity, waterline);

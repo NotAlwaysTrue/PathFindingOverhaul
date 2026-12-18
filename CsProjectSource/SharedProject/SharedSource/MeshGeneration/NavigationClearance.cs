@@ -74,7 +74,7 @@ internal sealed partial class Region
         {
             if (interval.Max.X < Math.Min(a.X,b.X) || interval.Min.X > Math.Max(a.X,b.X) ||
                 interval.Max.Y < Math.Min(a.Y,b.Y) || interval.Min.Y > Math.Max(a.Y,b.Y) ||
-                Passable(interval.Selective,shape) ||
+                interval.Breakable?.Removed == true || Passable(interval.Selective,shape) ||
                 !ExteriorObstacles.SweptBoxIntersects(interval.Points,a,b,default,out var span)) { continue; }
             if (spans == null) { return true; }
             spans.Add(span);
@@ -178,13 +178,13 @@ internal sealed partial class Region
                         {
                             Vector2 p = MeshMath.Vec(t[0])/scale, q = MeshMath.Vec(t[1])/scale, r = MeshMath.Vec(t[2])/scale;
                             (blocked ??= []).Add(new([p,q,r],Vector2.Min(p,Vector2.Min(q,r)),
-                                Vector2.Max(p,Vector2.Max(q,r)),obstacle.Selective));
+                                Vector2.Max(p,Vector2.Max(q,r)),obstacle.Selective,Breakable:obstacle.Breakable));
                         }
                         if (triangles.Count != 0) { continue; }
                     }
                 }
                 (blocked ??= []).Add(new([left-down,right-down,right,left],
-                    Vector2.Min(left,right)-down,Vector2.Max(left,right),obstacle.Selective));
+                    Vector2.Min(left,right)-down,Vector2.Max(left,right),obstacle.Selective,Breakable:obstacle.Breakable));
             }
         }
         return blocked?.ToArray() ?? [];
@@ -219,7 +219,7 @@ internal sealed partial class Region
         {
             if (obstacle.Max.X <= min.X || obstacle.Min.X >= max.X ||
                 obstacle.Max.Y <= min.Y || obstacle.Min.Y >= max.Y) { continue; }
-            if (Passable(obstacle.Selective,shape)) { continue; }
+            if (obstacle.Breakable?.Removed == true || Passable(obstacle.Selective,shape)) { continue; }
             if (capsule
                 ? !ExteriorObstacles.SweepCapsule(obstacle.Points,a,b,new(shape.Left,shape.Bottom,shape.Right,shape.Top),out var interval)
                 : !ExteriorObstacles.SweptBoxIntersects(obstacle.Points,a,b,shape,out interval,0.01f)) { continue; }
@@ -282,6 +282,7 @@ internal sealed partial class Region
             float distance = Vector2.DistanceSquared(point,world);
             if (distance > range * range || distance > score) { continue; }
             var mode = crewDestination == null ? face.Mode : DestinationMode(face,point,shape,crewDestination);
+            if (crewDestination == null && !shape.Walk && Key.Hull != null && !QueryPolicy.BelowWater(this,point)) { mode = null; }
             if (mode == null)
             {
                 if (!TryWaterLanding(face,world,point,shape,out point)) { continue; }
@@ -309,6 +310,7 @@ internal sealed partial class Region
 
         void Consider(Face face, Vector2 candidate, float distanceSquared = -1)
         {
+            if (crewDestination == null && !shape.Walk && Key.Hull != null && !QueryPolicy.BelowWater(this,candidate)) { return; }
             if (distanceSquared < 0)
             {
                 distanceSquared = Vector2.DistanceSquared(candidate,world);

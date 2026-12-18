@@ -36,11 +36,11 @@ internal sealed partial class NavigationWorld
     private Level? level;
     private readonly Dictionary<Submarine,Structure[]> stairs = new();
     private readonly Dictionary<Hull,Hull[]> adjacentRooms = new();
-    private Hull[] AdjacentRooms(Hull room)
+    internal Hull[] AdjacentRooms(Hull room)
     {
         if (!adjacentRooms.TryGetValue(room, out var found))
         {
-            adjacentRooms[room] = found = Hull.HullList.Where(other => other != room &&
+            adjacentRooms[room] = found = Hull.HullList.Where(other => other != room && !other.Removed && !other.IsDisabled &&
                 other.Submarine == room.Submarine && Adjacent(room.Rect, other.Rect)).ToArray();
         }
         return found;
@@ -70,6 +70,7 @@ internal sealed partial class NavigationWorld
         regions.Clear();
         stairs.Clear();
         adjacentRooms.Clear();
+        partitions.Clear();
         crewShape = null;
         editorTestSub = null;
         SeaBounds = null;
@@ -318,7 +319,8 @@ internal sealed partial class NavigationWorld
         if (entry == null || entry.Stamp != stamp || entry.Mesh.Obsolete || entry.Mesh.SwitchesChanged)
         {
             long began = System.Diagnostics.Stopwatch.GetTimestamp();
-            var mesh = new Region(key, shape, includeWater: includeWater);
+            var mesh = new Region(key, shape, includeWater: includeWater,
+                partition:key.Hull is Hull room ? Partition(room) : null);
             if (entry == null)
             {
                 entry = new(mesh, stamp);
@@ -385,7 +387,7 @@ internal sealed partial class NavigationWorld
     {
         if (frozen) { return; }
         using var timing = new SimulationTime.Section();
-        if (entity is Hull) { adjacentRooms.Clear(); }
+        if (entity is Hull or Gap) { adjacentRooms.Clear(); partitions.Clear(); }
         if (entity is Structure && entity.Submarine != null) { stairs.Remove(entity.Submarine); }
         bool changesShell = entity is Hull or Structure || entity is Item item && item.GetComponent<Ladder>() != null;
         InvalidateReachability(exterior: changesShell);
@@ -401,7 +403,7 @@ internal sealed partial class NavigationWorld
             }
             if (entry.Mesh.Key.Hull is not Hull h || h.Submarine != entity.Submarine) { continue; }
             var r = h.Rect; var e = entity.Rect;
-            if (e.Right >= r.Left - 160 && e.Left <= r.Right + 160 && e.Y >= r.Y - r.Height - 160 && e.Y - e.Height <= r.Y + 160)
+            if (entity is Hull or Gap || e.Right >= r.Left - 160 && e.Left <= r.Right + 160 && e.Y >= r.Y - r.Height - 160 && e.Y - e.Height <= r.Y + 160)
             {
                 entry.Mesh.Obsolete = true;
                 if (pending.Add(key)) { dirty.Enqueue(key); }
@@ -667,8 +669,11 @@ internal sealed partial class NavigationWorld
     }
 
     internal static bool Adjacent(Rectangle a, Rectangle b)
-        => ((a.Left == b.Right || a.Right == b.Left) && Math.Min(a.Y, b.Y) > Math.Max(a.Y - a.Height, b.Y - b.Height))
-        || ((a.Y == b.Y - b.Height || a.Y - a.Height == b.Y) && Math.Min(a.Right, b.Right) > Math.Max(a.Left, b.Left));
+    {
+        int width = Math.Min(a.Right,b.Right) - Math.Max(a.Left,b.Left);
+        int height = Math.Min(a.Y,b.Y) - Math.Max(a.Y-a.Height,b.Y-b.Height);
+        return width >= 0 && height >= 0 && (width > 0 || height > 0);
+    }
 
     private static bool CoversSeam(Gap gap, Portal edge, AgentShape shape)
     {
@@ -781,6 +786,9 @@ internal sealed partial class NavigationWorld
     }
 
     // Keep the button predicate's closure off the cache-hit path.
+    internal static bool CanReachControl(bool walk,bool indoor,float water,float surface,float height) =>
+        walk || !indoor || water > 0 && height < surface;
+
     internal static bool CheckDoor(Door door, Character actor, Vector2? approach = null)
     {
         var manager = actor.AIController switch
@@ -792,6 +800,9 @@ internal sealed partial class NavigationWorld
         bool hasButton = false;
         bool ButtonAccessible(Controller button)
         {
+            var room = button.Item.CurrentHull;
+            if (!CanReachControl(actor.AnimController.CanWalk,room != null,room?.WaterVolume ?? 0,
+                room?.WorldSurface ?? 0,button.Item.WorldPosition.Y)) return false;
             var offset = button.Item.WorldPosition - door.Item.WorldPosition;
             if (button.Item.IsHidden || offset.LengthSquared() > MathF.Pow(button.Item.InteractDistance + manager!.GetColliderLength(),2) ||
                 !ISpatialEntity.IsTargetVisible(button.Item,door.Item)) { return false; }

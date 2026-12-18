@@ -162,6 +162,8 @@ internal static partial class Navigator
     {
         private Vector2 actorPosition, destination, framePosition;
 
+        private readonly Dictionary<Region,(bool[] Bits,Vector2 Offset,float Rotation)> switches = new();
+
         internal bool Restore(Vector2 start, Vector2 delta, AgentShape shape, QueryPolicy policy, bool visibility)
         {
             if (!CanClearObstacle(shape,policy) || !obstacle.Intact || obstacle.Barrier.Submarine != sub ||
@@ -179,8 +181,10 @@ internal static partial class Navigator
                 ValidStoredDestination(target.Face,target.Point,shape,policy,destination + delta,visibility) &&
                 policy.AllowsApproach(near.Face.Region,near.Point);
 
-            bool Valid(Face face) => !face.Region.Obsolete && face.Region.Key.Hull?.Removed != true &&
-                !face.Region.SwitchesChanged && face.Allows(shape);
+            bool Valid(Face face) => face.Region.Active &&
+                switches.TryGetValue(face.Region, out var state) && face.Region.MatchSwitches(state.Bits) &&
+                Region.SamePose(state.Offset,face.Region.Offset,delta,state.Rotation,face.Region.Rotation,face.Region.Active) &&
+                face.Allows(shape);
         }
 
         internal SteeringPath? Search(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy,
@@ -198,6 +202,8 @@ internal static partial class Navigator
                 actorPosition = start;
                 destination = end;
                 framePosition = sub.Position;
+                foreach (var face in new[] { source.Face, near.Face, target.Face })
+                { switches[face.Region] = (face.Region.CaptureSwitches(),face.Region.Offset,face.Region.Rotation); }
                 saved.Wall = this;
             }
             else { route.BlockedWall = obstacle; }

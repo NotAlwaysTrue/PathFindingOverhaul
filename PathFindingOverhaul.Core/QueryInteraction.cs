@@ -1,21 +1,21 @@
-using Microsoft.Xna.Framework;
+using System.Numerics;
 
 namespace PathFindingOverhaul;
 
 internal sealed partial class QueryKernel
 {
-    private bool OperateStack(Location at,QGate? primary,QStack stack,float y,Vector2 via,Vector2 start,
-        bool straight,out NavInteraction? first)
+    private async ValueTask<bool> OperateStack(Location at,QGate? primary,QStack stack,float y,Vector2 via,Vector2 start,
+        bool straight)
     {
-        first = null;
+        operation = null;
         var box = Box(at.Mode);
         Step? cut = null;
-        if (primary is { } door && !Add(door)) { return false; }
+        if (primary is { } door && !await Add(door).ConfigureAwait(false)) { return false; }
         foreach (var leaf in stack.Leaves)
         {
             if (y+box.Bottom >= leaf.Bottom && y+box.Top <= leaf.Top) { continue; }
             if (!world.Gates.TryGetValue(leaf.Gate,out var gate) || !gate.Enabled ||
-                gate.PassageId == request.ExcludedPassageId || !Add(gate)) { return false; }
+                Excluded(gate.PassageId) || !await Add(gate).ConfigureAwait(false)) { return false; }
         }
         // The returned path ends at the first cut. Keep all normal controls ahead
         // of it regardless of the order in which the hull enumerated its gaps.
@@ -35,23 +35,24 @@ internal sealed partial class QueryKernel
             }
         }
         foreach (var step in steps)
-        { if (step.Operation != null) { first = step.Operation; return true; } }
+        { if (step.Operation != null) { operation = step.Operation; return true; } }
         return false;
 
-        bool Add(QGate gate)
+        async ValueTask<bool> Add(QGate gate)
         {
             // Each independent approach starts at the same verified location.
             // SideTrip already retraces its own approach.
             int previous = steps.Count;
             if (!straight && previous > 0 && steps[^1].At != at) { steps.Add(new(at,at.Mode)); }
             int begin = steps.Count;
-            if (!Operate(at,gate,via,start,straight,out var op))
+            if (!await Operate(at,gate,via,start,straight).ConfigureAwait(false))
             {
                 if (!BreakDoor(at,gate,via)) { return false; }
                 cut ??= steps[^1];
                 steps.RemoveRange(previous,steps.Count-previous);
                 return true;
             }
+            var op = lastOperation;
             for (int i = 0; i < previous; i++)
             {
                 if (steps[i].Operation?.ObjectId != op.ObjectId) { continue; }
@@ -64,8 +65,9 @@ internal sealed partial class QueryKernel
         }
     }
 
-    private bool CanOperate(QTarget t,Vector2 point,QFace face)
+    private bool CanOperate(QTarget t,Vector2 point,QFace face,NavAction mode = NavAction.Climb)
     {
+        var posture = Box(mode);
         if (!profile.CanInteract || !t.Allows(profile.Species) || !(profile.InteractionRange > 0)) { return false; }
         if (t.RequiredPosition is Vector2 required && Vector2.DistanceSquared(required,point) > 16*16) { return false; }
         var target = Vector2.Clamp(point,t.Position-t.HalfSize,t.Position+t.HalfSize);
@@ -75,7 +77,7 @@ internal sealed partial class QueryKernel
             foreach (var trigger in t.Triggers)
             {
                 if (point.X >= trigger.Left && point.X <= trigger.Right &&
-                    point.Y+profile.Height/2 >= trigger.Bottom && point.Y-profile.Height/2 <= trigger.Top)
+                    point.Y+posture.Top >= trigger.Bottom && point.Y+posture.Bottom <= trigger.Top)
                 { inside = true; break; }
             }
             if (!inside && t.RequireTrigger) { return false; }
@@ -95,14 +97,14 @@ internal sealed partial class QueryKernel
         return inPassage && Math.Abs(side) < 0.1f ? Vector2.Zero : normal*Math.Sign(side);
     }
 
-    private bool Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,out NavInteraction interaction,
+    private ValueTask<bool> Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,
         bool inPassage = false)
     {
-        interaction = default;
-        if (!profile.CanInteract || !gate.Door.Allows(profile.Species)) { return false; }
+        lastOperation = default;
+        if (!profile.CanInteract || !gate.Door.Allows(profile.Species)) { return new(false); }
         var face = world.Face(at.Face);
         var normal = ApproachNormal(at,gate,inPassage);
-        if (inPassage && normal == Vector2.Zero) { return false; }
+        if (inPassage && normal == Vector2.Zero) { return new(false); }
         var box = Box(at.Mode);
         float inset = Math.Max(0,-Vector2.Dot(normal,normal.X+normal.Y > 0 ? box.Low : box.High));
         float bestDistance = float.PositiveInfinity;
@@ -118,7 +120,7 @@ internal sealed partial class QueryKernel
             if (t.Method != NavOperation.Manual && Vector2.Dot(normal,t.Position-gate.Center) < -0.01f) { continue; }
             var target = t.RequiredPosition ?? t.Position;
             var near = via + normal*Math.Max(0,inset-Vector2.Dot(via-gate.Center,normal));
-            var online = MeshMath.Closest(straight ? start : at.Point,via,target);
+            var online = QueryGeometry.Closest(straight ? start : at.Point,via,target);
             for (int i = 0; i < (straight ? 3 : 5); i++)
             {
                 var p = i switch
@@ -126,8 +128,8 @@ internal sealed partial class QueryKernel
                     0 => online, 1 => near, 2 => at.Point, 3 => Closest(face,target,at.Mode), _ => target
                 };
                 if (Vector2.Dot(normal,p-gate.Center) < inset-0.1f ||
-                    straight && Vector2.DistanceSquared(p,MeshMath.Closest(start,via,p)) > 0.01f ||
-                    !CanOperate(t,p,face)) { continue; }
+                    straight && Vector2.DistanceSquared(p,QueryGeometry.Closest(start,via,p)) > 0.01f ||
+                    (!inPassage && Mode(face,p,at.Mode == NavAction.Crouch) != at.Mode) || !CanOperate(t,p,face,at.Mode)) { continue; }
                 float dist = Vector2.Distance(at.Point,p)+Vector2.Distance(p,via);
                 if (dist >= bestDistance) { continue; }
                 // Cross already checked the entire docking segment against both
@@ -138,13 +140,16 @@ internal sealed partial class QueryKernel
                         !Supported(room,p,via,at.Mode)) { continue; }
                 }
                 if (!Clear(face,at.Point,p,box) || !Clear(face,p,via,box)) { continue; }
-                interaction = new(t.Method,p,t.Id,gate.Door.Id);
+                lastOperation = new(t.Method,p,t.Id,gate.Door.Id);
+                // The first point lies on the travel segment for an ordinary approach.
+                // No other interaction can improve its straight-line cost.
+                if (i == 0 && !straight) return new(true);
                 bestDistance = dist;
             }
         }
-        if (float.IsFinite(bestDistance)) { return true; }
-        if (straight || face.Hull == null || at.Mode == NavAction.Climb) { return false; }
-        return SideTrip(at,gate,normal,inset,out interaction);
+        if (float.IsFinite(bestDistance)) { return new(true); }
+        if (straight || face.Hull == null || at.Mode == NavAction.Climb) { return new(false); }
+        return SideTrip(at,gate,normal,inset);
     }
 
     // A button can be around a corner. Search only reversible, ungated
@@ -153,9 +158,9 @@ internal sealed partial class QueryKernel
     private readonly Dictionary<int,(Location At,int Previous)> approaches = [];
     private readonly List<Step> returnLeg = [];
 
-    private bool SideTrip(Location at,QGate gate,Vector2 normal,float inset,out NavInteraction operation)
+    private async ValueTask<bool> SideTrip(Location at,QGate gate,Vector2 normal,float inset)
     {
-        operation = default;
+        lastOperation = default;
         detours.Clear();
         approaches.Clear();
         returnLeg.Clear();
@@ -172,17 +177,17 @@ internal sealed partial class QueryKernel
             approaches.Add(at.Face,(at,-1));
             while (detours.TryDequeue(out int i))
             {
-                Check(true);
+                await Expand().ConfigureAwait(false);
                 var here = approaches[i].At;
                 var f = world.Face(i);
                 var p = Closest(f,t.RequiredPosition ?? t.Position,at.Mode);
-                if (OnSide(p) && CanOperate(t,p,f) && Clear(f,here.Point,p,box))
+                if (OnSide(p) && Mode(f,p,at.Mode == NavAction.Crouch) == at.Mode && CanOperate(t,p,f,at.Mode) && Clear(f,here.Point,p,box))
                 {
                     for (int j = i; j >= 0; j = approaches[j].Previous)
                     { returnLeg.Add(new(approaches[j].At,at.Mode)); }
                     for (int j = returnLeg.Count-2; j >= 0; j--) { steps.Add(returnLeg[j]); }
-                    operation = new(t.Method,p,t.Id,gate.Door.Id);
-                    steps.Add(new(here with { Point = p },NavAction.Door,operation));
+                    lastOperation = new(t.Method,p,t.Id,gate.Door.Id);
+                    steps.Add(new(here with { Point = p },NavAction.Door,lastOperation));
                     steps.AddRange(returnLeg);
                     return true;
                 }
@@ -214,15 +219,17 @@ internal sealed partial class QueryKernel
             var shift = Rise(f,mode);
             var pose = world.Poses[f.Part];
             if (!Interval(f,pose.Local(a-shift),pose.Local(b-shift),out var span)) { continue; }
-            if (Mode(f,Vector2.Lerp(a,b,(span.Start+span.End)/2),mode == NavAction.Crouch) == mode)
+            if (Mode(f,Vector2.Lerp(a,b,span.Start),mode == NavAction.Crouch) == mode &&
+                Mode(f,Vector2.Lerp(a,b,span.End),mode == NavAction.Crouch) == mode)
             { coverage.Add(span); }
         }
         if (mode == NavAction.Swim)
         {
             foreach (var f in world.Wet)
-            { if (f.Hull == room && Interval(f,a,b,out var span)) { coverage.Add(span); } }
+            { if (f.Hull == room && Visible(f) && Interval(f,a,b,out var span) &&
+                Mode(f,Vector2.Lerp(a,b,span.Start)) == mode && Mode(f,Vector2.Lerp(a,b,span.End)) == mode) { coverage.Add(span); } }
         }
-        return MeshMath.CoversSegment(coverage);
+        return QueryGeometry.CoversSegment(coverage);
     }
 
     private static bool Interval(QFace f,Vector2 p,Vector2 q,out (float Start,float End) span)
@@ -230,7 +237,7 @@ internal sealed partial class QueryKernel
         float lo = 0, hi = 1;
         bool Edge(Vector2 a,Vector2 b)
         {
-            float d = MeshMath.Cross(b-a,p-a), speed = MeshMath.Cross(b-a,q-p);
+            float d = QueryGeometry.Cross(b-a,p-a), speed = QueryGeometry.Cross(b-a,q-p);
             if (Math.Abs(speed) < 0.00001f) { return d >= -0.01f; }
             if (speed > 0) { lo = Math.Max(lo,-d/speed); }
             else { hi = Math.Min(hi,-d/speed); }
@@ -241,13 +248,13 @@ internal sealed partial class QueryKernel
         return covered;
     }
 
-    private NavQueryResult Mesh(NavQueryResult result)
+    private async ValueTask<NavQueryResult> Mesh(NavQueryResult result)
     {
         world.Nearby(request.Start,request.Radius+256,nearby);
         var output = new List<NavMeshFace>();
         foreach (int i in nearby)
         {
-            Check(true);
+            await Expand().ConfigureAwait(false);
             var f = world.Face(i);
             if (!Visible(f)) { continue; }
             var pose = world.Poses[f.Part];
@@ -256,7 +263,7 @@ internal sealed partial class QueryKernel
             var rise = Rise(f,mode ?? NavAction.Walk);
             if (Vector2.DistanceSquared(request.Start,Closest(f,request.Start,mode ?? NavAction.Walk)) >
                 request.Radius*request.Radius) { continue; }
-            if (output.Count == request.MaxFaces) { return result with { Faces = output.ToArray(), Truncated = true }; }
+            if (output.Count == request.MaxFaces) { return result with { Expansions = expanded, Faces = output.ToArray(), Truncated = true }; }
             center += rise;
             bool valid = mode != null && Clear(f,center,center,Box(mode.Value));
             if (!valid && Mode(f,center,true) is { } low)
@@ -267,22 +274,21 @@ internal sealed partial class QueryKernel
             }
             if (mode == NavAction.Climb) { valid &= CanOperate(world.Ladders[f.Ladder!.Value],center,f); }
             var edges = new List<NavMeshEdge>();
-            void Add(QLink e)
+            async ValueTask Add(QLink e)
             {
                 var other = world.Face(e.To);
                 if (!Visible(other)) { return; }
                 var span = Span(f,e,mode ?? NavAction.Walk);
-                var action = e.Action ?? mode ?? NavAction.Walk;
-                NavInteraction? op = null;
-                bool pass = valid && Cross(new(i,center,mode!.Value),e,center,span.Middle,false,out op,out action);
-                edges.Add(new(other.Id,span.A,span.B,pass,action,pass ? op : null,world.Passage(e.Gate))
+                action = e.Action ?? mode ?? NavAction.Walk;
+                bool pass = valid && await Cross(new(i,center,mode!.Value),e,center,span.Middle,false).ConfigureAwait(false);
+                edges.Add(new(other.Id,span.A,span.B,pass,action,pass ? operation : null,world.Passage(e.Gate))
                 { ArrivalPassageId = world.Passage(e.ArrivalGate) });
             }
-            foreach (var edge in f.Links) { Add(edge); }
-            if (world.Extra.TryGetValue(i,out var extra)) { foreach (var edge in extra) { Add(edge); } }
+            foreach (var edge in f.Links) { await Add(edge).ConfigureAwait(false); }
+            if (world.Extra.TryGetValue(i,out var extra)) { foreach (var edge in extra) { await Add(edge).ConfigureAwait(false); } }
             output.Add(new(f.Id,pose.World(f.A)+rise,pose.World(f.B)+rise,pose.World(f.C)+rise,
                 Tags(f,center),f.Sub,f.Hull,valid,edges.ToArray()));
         }
-        return result with { Faces = output.ToArray() };
+        return result with { Expansions = expanded, Faces = output.ToArray() };
     }
 }

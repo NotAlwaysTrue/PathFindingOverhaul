@@ -8,6 +8,8 @@ internal static class PressureCost
     {
         if (pressure <= 0 || protection == float.MaxValue) { return 0; }
         float depth = Math.Max(1, Level.Loaded?.GetRealWorldDepth(worldY) ?? 1);
-        return pressure * Math.Clamp(1 - protection / depth, 0, 1);
+        return AtDepth(pressure,depth,protection);
     }
+
+    internal static float AtDepth(float pressure,float depth,float protection) => pressure * Math.Clamp(1 - protection / depth, 0, 1);
 }

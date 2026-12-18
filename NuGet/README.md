@@ -1,16 +1,16 @@
 # PathFindingOverhaul.ReferenceAssemblies
 
-Compile a .NET 8 Barotrauma plugin against [PathFinding Overhaul](https://github.com/NotAlwaysTrue/PathFindingOverhaul). This package contains six compiler reference assemblies for Barotrauma 1.15.38.1.
+Compile a .NET 8 Barotrauma plugin against [PathFinding Overhaul](https://github.com/NotAlwaysTrue/PathFindingOverhaul). This package contains six target-specific compiler references and the shared PathFindingOverhaul.Core reference for Barotrauma 1.15.38.1.
 
 Add the package to your BaroPlugin project's `CsProjectSource/References.props`.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="1.1.12" PrivateAssets="all" />
+  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="[2.0.0-preview]" PrivateAssets="all" />
 </ItemGroup>
 ```
 
-NuGet imports `build/PathFindingOverhaul.ReferenceAssemblies.targets`. It uses `PlatformName` (Windows, Linux or Mac) and `BuildTarget` (Client or Server) from the project to select one reference. The reference stays out of the runtime output.
+NuGet imports `build/PathFindingOverhaul.ReferenceAssemblies.targets`. It uses `PlatformName` (Windows, Linux or Mac) and `BuildTarget` (Client or Server) from the project to select the game reference alongside Core. Both stay out of the runtime output.
 
 Install the matching mod separately, load it above your plugin and declare the dependency in `filelist.xml`.
 
@@ -20,9 +20,9 @@ Install the matching mod separately, load it above your plugin and declare the d
 
 ## API guides
 
-- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Version 1.1.11 adds single-request submission, passage exclusions and opt-in destructive paths. If you enable destruction, check `IsPartial` and revalidate `DestructionTarget` before acting. The caller controls tool use and replanning.
-- [VesselNavigation](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/VesselNavigation.md) covers game-thread routing and collision prediction.
-- [Navigation markers](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/main/Docs/NavigationMarkers.md) covers client overlays and custom markers.
+- [NavMeshQuery](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/2.0.0/Docs/NavMeshQuery.md) covers asynchronous character and vessel queries. Version 1.1.11 adds single-request submission, passage exclusions and opt-in destructive paths. If you enable destruction, check `IsPartial` and revalidate `DestructionTarget` before acting. The caller controls tool use and replanning.
+- [VesselNavigation](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/2.0.0/Docs/VesselNavigation.md) covers game-thread routing and collision prediction.
+- [Navigation markers](https://github.com/NotAlwaysTrue/PathFindingOverhaul/blob/2.0.0/Docs/NavigationMarkers.md) covers client overlays and custom markers.
 
 ## Build locally
 

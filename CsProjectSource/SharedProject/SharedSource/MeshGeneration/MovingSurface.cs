@@ -166,6 +166,7 @@ internal sealed partial class NavigationWorld
         ExteriorObstacles.Remove(sub);
         stairs.Remove(sub);
         adjacentRooms.Clear();
+        partitions.Clear();
         foreach (var port in dockingAnchors.Keys.Where(p => p.Item.Submarine == sub).ToArray()) { dockingAnchors.Remove(port); }
         foreach (var hull in dockingRooms.Keys.Where(h => h.Submarine == sub).ToArray()) { dockingRooms.Remove(hull); }
         InvalidateOutsideGaps();

@@ -40,6 +40,22 @@ internal sealed partial class NavigationWorld
         }
     }
 
+    internal static bool LiveOpening(bool removed,bool disabled,float open) =>
+        !removed && !disabled && open > 0.05f;
+
+    internal bool ConnectedHatches(Gap a, Gap b, AgentShape shape, float width)
+    {
+        foreach (var (port,anchor) in dockingAnchors)
+        {
+            if (anchor.Gap != a || port.DockingTarget is not { } peer ||
+                !dockingAnchors.TryGetValue(peer,out var other) || other.Gap != b) { continue; }
+            return DockingRoute.MiddleOpening(port,peer) is { } middle &&
+                LiveOpening(middle.Removed,middle.IsDisabled,middle.Open) &&
+                Usable(middle,width,shape);
+        }
+        return false;
+    }
+
     internal bool IsDockingPassage(Hull? hull) => hull != null && dockingPassages.ContainsKey(hull);
 
     // A character in a newly created docking hull can start on either side's baked mesh.

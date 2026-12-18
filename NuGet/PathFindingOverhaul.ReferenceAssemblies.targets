@@ -3,6 +3,7 @@
     <_PathFindingOverhaulReference>$(MSBuildThisFileDirectory)../assemblies/$(PlatformName)/PathFindingOverhaul$(BuildTarget).dll</_PathFindingOverhaulReference>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="PathFindingOverhaul.Core" HintPath="$(MSBuildThisFileDirectory)../assemblies/PathFindingOverhaul.Core.dll" Private="false" />
     <Reference Include="PathFindingOverhaul$(BuildTarget)" HintPath="$(_PathFindingOverhaulReference)" Private="false" />
   </ItemGroup>
   <Target Name="ValidatePathFindingOverhaulReference" BeforeTargets="PrepareForBuild">

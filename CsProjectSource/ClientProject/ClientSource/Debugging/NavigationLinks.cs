@@ -153,7 +153,8 @@ internal sealed partial class MeshPreview
                 if (!Present(link.To) || drawn.ContainsKey(gap) ||
                     !NavigationWorld.Usable(gap, width, link.Shape) ||
                     gap.ConnectedWall != null && snapshot.BreachRevision != NavigationWorld.Instance.BreachRevision ||
-                    link.ArrivalGap is Gap peer && (drawn.ContainsKey(peer) || !NavigationWorld.Usable(peer, width, link.Shape))) { continue; }
+                    link.ArrivalGap is Gap peer && (!NavigationWorld.Instance.ConnectedHatches(gap,peer,link.Shape,width) ||
+                        drawn.ContainsKey(peer) || !NavigationWorld.Usable(peer, width, link.Shape))) { continue; }
                 drawn.Add(gap, link.Shape.Crouches);
                 if (link.ArrivalGap != null) { drawn[link.ArrivalGap] = link.Shape.Crouches; }
                 var style = NavigationMarkers.Resolve(new(NavigationLayer.Connection, NavigationMark.Gap,

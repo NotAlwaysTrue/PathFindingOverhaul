@@ -11,5 +11,12 @@ internal static class EnvironmentCostWorld
         snapshot.Refresh(h);
         return snapshot;
     }
+    internal static EnvironmentSnapshot Read(Hull h)
+    {
+        if (rooms.TryGetValue(h, out var snapshot)) { return snapshot; }
+        snapshot = new();
+        snapshot.Refresh(h);
+        return snapshot;
+    }
     internal static void Clear() { rooms.Clear(); CombatCost.Clear(); }
 }

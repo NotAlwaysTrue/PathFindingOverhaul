@@ -166,6 +166,23 @@ internal sealed partial class Region
     internal List<(Portal Span, Structure Floor)>? ExteriorFloors;
     [ThreadStatic] private static List<(float Start, float End)>? walkIntervals;
     private readonly List<(SelectiveColliderComponent Component, bool Enabled)> switches;
+    internal static bool SameSwitch(bool saved,bool enabled,bool removed) => !removed && saved == enabled;
+    internal static bool SamePose(Vector2 previous,Vector2 current,Vector2 delta,float rotation,float actual,bool active) =>
+        active && rotation == actual && Vector2.DistanceSquared(current - previous,delta) <= 0.01f;
+    internal float Rotation => Key.Surface?.Body.Rotation ?? 0;
+    internal bool Active => !Obsolete && Key.Hull?.Removed != true && Key.Surface?.Active != false;
+    internal bool[] CaptureSwitches() => switches.Select(s => s.Component.ColliderEnabled).ToArray();
+    internal bool MatchSwitches(bool[] state)
+    {
+        if (state.Length != switches.Count) { return false; }
+        for (int i = 0; i < state.Length; i++)
+        {
+            var component = switches[i].Component;
+            if (!SameSwitch(state[i],component.ColliderEnabled,component.Item.Removed)) { return false; }
+        }
+        return true;
+    }
+
     internal bool SwitchesChanged => switches.Any(s => s.Component.Item.Removed || s.Component.ColliderEnabled != s.Enabled);
     internal bool Obsolete;
     internal readonly bool FixedRoom;
@@ -177,7 +194,8 @@ internal sealed partial class Region
     internal Vector2 ToWorld(Vector2 point) => Key.Surface?.ToWorld(point) ?? point+Offset;
     internal Vector2 ToLocal(Vector2 point) => Key.Surface?.ToLocal(point) ?? point-Offset;
 
-    internal Region(RegionKey key, AgentShape shape, bool empty = false, bool includeWater = true, Region? source = null)
+    internal Region(RegionKey key, AgentShape shape, bool empty = false, bool includeWater = true, Region? source = null,
+        RoomPartition? partition = null)
     {
         Key = key;
         RequiresDockingAccess = key.RequiresDockingAccess;
@@ -187,6 +205,7 @@ internal sealed partial class Region
         FixedRoom = source?.FixedRoom ?? (key.Hull != null && ExteriorObstacles.IsFixedScene(key.Frame));
         bakeOffset = source?.bakeOffset ?? (FixedRoom ? key.Frame!.Position : Vector2.Zero);
         var open = new Dictionary<(Point64, Point64), (Face, Portal)>();
+        Paths64? claimed = null;
         int scale = 1;
         if (key.Hull is Hull h)
         {
@@ -197,6 +216,7 @@ internal sealed partial class Region
                 float? water = includeWater && h.WaterVolume > 0
                     ? h.WaterPercentage > 99 ? h.Rect.Y : Math.Min(h.Rect.Y,h.Surface + 8) : null;
                 roomGeometry = CaptureRoom(h,water);
+                roomGeometry.Domain = partition?.Domain(h);
             }
             else
             {
@@ -266,6 +286,17 @@ internal sealed partial class Region
         void AddTriangles(Paths64 area,NavTag tags, FloorCondition[]? floor = null)
         {
             if (area.Count == 0) { return; }
+            // Independently rounded tag and floor cuts can leave a thin strip
+            // in two patches. Subtract previously emitted patches at subpixel
+            // precision so the cut itself does not round back into a neighbor.
+            if (key.Hull != null)
+            {
+                scale = 128;
+                area = Clipper.ScalePaths(area,scale);
+                if (claimed != null) { area = Clipper.Difference(area,claimed,FillRule.NonZero); }
+                if (area.Count == 0) { return; }
+                (claimed ??= []).AddRange(area);
+            }
             Clipper.Triangulate(area,out var triangles);
             foreach (var t in triangles)
             {
@@ -383,6 +414,7 @@ internal sealed partial class Region
     private sealed partial class RoomGeometry(Rectangle bounds, float? water)
     {
         internal readonly Rectangle Bounds = bounds;
+        internal Paths64? Domain;
         internal readonly float? Water = water;
         internal readonly Paths64 Solid = [], Ladders = [];
         internal readonly List<(Portal Line, Structure? Stair, Structure? Platform, float MaxY)> Supports = [];
@@ -638,7 +670,7 @@ internal sealed partial class Region
         void AddSolid(Path64 contour, SelectiveColliderComponent? selective = null, bool wall = false, Item? breakable = null)
         {
             AddObstacle(contour,selective,wall,breakable);
-            if (selective == null) { room.Solid.Add(contour); }
+            if (selective == null && breakable == null) { room.Solid.Add(contour); }
         }
         void AddFloorEdges(Vector2[] vertices, ushort owner, Structure? platform = null, FloorSource? source = null)
         {
@@ -671,6 +703,15 @@ internal sealed partial class Region
                 // Passage traversal handles operable doors. Their horizontal bodies can
                 // still support a walker without sealing the passage in the baked mesh.
                 var gap = door.linkedGap ?? item.linkedTo.OfType<Gap>().FirstOrDefault();
+                // A deep overlap can put both of the game's gap probes in
+                // the same hull. A locked door then has no gate on the seam.
+                bool barrier = gap is { IsRoomToRoom:true } && gap.linkedTo[0] == gap.linkedTo[1] &&
+                    !door.CanBeTraversed && (door.Impassable || door.OpeningSpeed <= 0 || item.NonInteractable);
+                if (barrier)
+                {
+                    var closed = item.Rect;
+                    AddSolid(MeshMath.Box(closed.Left,closed.Y-closed.Height,closed.Right,closed.Y));
+                }
                 AddBody(item,door.Body?.FarseerBody,solid:gap != null && !SupportsDoorway(gap),floor:door.IsHorizontal);
                 continue;
             }
@@ -915,7 +956,8 @@ internal sealed partial class Region
     {
         var r = room.Bounds;
         float bottom = r.Y - r.Height;
-        var domain = new Paths64 { MeshMath.Box(r.X,bottom,r.Right,r.Y) };
+        var domain = room.Domain ?? new Paths64 { MeshMath.Box(r.X,bottom,r.Right,r.Y) };
+        if (domain.Count == 0) { return []; }
         var allowed = new Paths64(room.Ladders);
         var rise = Vector2.UnitY * WalkOffset;
         var runs = new List<Portal>();

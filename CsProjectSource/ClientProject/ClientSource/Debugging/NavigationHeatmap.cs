@@ -20,6 +20,9 @@ internal static class NavigationHeatmap
         return MathF.Round(Math.Clamp(y, bottom, rect.Y) + region.BakeOffset.Y);
     }
 
+    internal static NavTag LiveTags(Face face,Character? actor) =>
+        face.Supported(actor) ? face.Tags : face.Tags & ~NavTag.Walk;
+
     internal static VertexPositionColor[] Build(Region region, List<FaceIsland> islands, int standingCount,
         AgentShape standing, AgentShape? crouch, PreviewConnectivity? connectivity, float waterline)
     {
@@ -90,7 +93,7 @@ internal static class NavigationHeatmap
                 if (right <= left) { continue; }
                 // Only indoor water changes with the live waterline. Preserve every
                 // underlying support when the deck floods or drains.
-                var tags = face.Tags;
+                var tags = LiveTags(face,standing.Actor);
                 if (key.Hull != null)
                 {
                     tags = at < waterline ? tags | NavTag.Swim : tags & ~NavTag.Swim;

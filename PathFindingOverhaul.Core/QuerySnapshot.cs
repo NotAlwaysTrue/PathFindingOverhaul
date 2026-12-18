@@ -1,9 +1,10 @@
-using Microsoft.Xna.Framework;
+using System.Numerics;
 
 namespace PathFindingOverhaul;
 
 // Only values and privately owned geometry cross the simulation/worker boundary.
 // Coordinates in a partition share one rigid transform.
+internal readonly record struct QRamp(Vector2[] Extension);
 internal readonly record struct QPose(Vector2 Origin, float Cos, float Sin)
 {
     internal static QPose Identity => new(default, 1, 0);
@@ -15,8 +16,8 @@ internal readonly record struct QPose(Vector2 Origin, float Cos, float Sin)
     }
 }
 
-internal readonly record struct QLink(int To, Portal Span, Vector2 Landing, ushort? Gate = null,
-    NavAction? Action = null, ushort? ArrivalGate = null, bool World = false);
+internal readonly record struct QLink(int To, QPortal Span, Vector2 Landing, ushort? Gate = null,
+    NavAction? Action = null, ushort? ArrivalGate = null, bool World = false, ushort? MiddleGate = null);
 
 internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag tags,
     Vector2 a, Vector2 b, Vector2 c, int layer = 0, float elevation = 0, ushort? ladder = null)
@@ -27,18 +28,18 @@ internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag
     internal readonly NavTag Tags = tags;
     internal readonly Vector2 A = a, B = b, C = c;
     internal readonly float Elevation = elevation;
-    internal Region.Ramp[]? Ramps { get; init; }
+    internal QRamp[]? Ramps { get; init; }
     internal (int First,int Second)[]? Floor { get; init; }
     internal Vector2 Center => (A + B + C) / 3;
     internal QLink[] Links = [];
     internal bool Sea => Hull == null;
     internal Vector2 Closest(Vector2 p)
     {
-        if (MeshMath.Cross(B-A,p-A) >= -0.01f && MeshMath.Cross(C-B,p-B) >= -0.01f &&
-            MeshMath.Cross(A-C,p-C) >= -0.01f) { return p; }
-        var x = MeshMath.Closest(A,B,p);
-        var y = MeshMath.Closest(B,C,p);
-        var z = MeshMath.Closest(C,A,p);
+        if (QueryGeometry.Cross(B-A,p-A) >= -0.01f && QueryGeometry.Cross(C-B,p-B) >= -0.01f &&
+            QueryGeometry.Cross(A-C,p-C) >= -0.01f) { return p; }
+        var x = QueryGeometry.Closest(A,B,p);
+        var y = QueryGeometry.Closest(B,C,p);
+        var z = QueryGeometry.Closest(C,A,p);
         if (Vector2.DistanceSquared(p,y) < Vector2.DistanceSquared(p,x)) { x = y; }
         return Vector2.DistanceSquared(p,z) < Vector2.DistanceSquared(p,x) ? z : x;
     }
@@ -71,11 +72,25 @@ internal sealed class QIndex
 {
     private const int Cell = 2048;
     private readonly Dictionary<(int,int), List<int>> cells = [];
+    // Freeze small partitions in traversal order to avoid empty bucket probes.
+    private KeyValuePair<(int,int),List<int>>[]? ordered;
+    internal void Freeze()
+    {
+        if (cells.Count is > 0 and <= 16)
+        {
+            ordered = cells.OrderBy(pair => pair.Key).ToArray();
+            Bytes += 24 + ordered.Length*16;
+        }
+    }
     private Vector2 min = new(float.PositiveInfinity), max = new(float.NegativeInfinity);
     internal long Bytes { get; private set; }
     private static int Bucket(float x) => (int)MathF.Floor(x / Cell);
     internal void Add(int id, Vector2 lo, Vector2 hi)
     {
+        ordered = null;
+        if (!(lo.LengthSquared() < 1e16f && hi.LengthSquared() < 1e16f) ||
+            (long)(Bucket(hi.X)-Bucket(lo.X)+1)*(Bucket(hi.Y)-Bucket(lo.Y)+1) > 1000000)
+            throw new InvalidDataException("Spatial extent exceeds index limits");
         min = Vector2.Min(min,lo);
         max = Vector2.Max(max,hi);
         for (int x = Bucket(lo.X); x <= Bucket(hi.X); x++)
@@ -100,6 +115,13 @@ internal sealed class QIndex
                 if (x >= left && x <= right && y >= bottom && y <= top)
                 { foreach (int i in list) { result.Add(i); } }
             }
+            return;
+        }
+        if (ordered != null && (right-left+1)*(top-bottom+1) >= ordered.Length)
+        {
+            foreach (var ((x,y),list) in ordered)
+                if (x >= left && x <= right && y >= bottom && y <= top)
+                    foreach (int i in list) result.Add(i);
             return;
         }
         for (int x = left; x <= right; x++)
@@ -130,6 +152,7 @@ internal sealed class QMap(QPart[] parts, QFace[] faces)
 {
     internal readonly QPart[] Parts = parts;
     internal readonly QFace[] Faces = faces;
+    internal readonly Dictionary<long,int> ById = [];
     internal readonly Dictionary<NavBounds,int> Layers = [];
     internal readonly Dictionary<ushort,List<int>> Rooms = [];
     internal long Bytes { get; private set; }
@@ -138,6 +161,7 @@ internal sealed class QMap(QPart[] parts, QFace[] faces)
         for (int i = 0; i < Faces.Length; i++)
         {
             var f = Faces[i];
+            ById[f.Id] = i;
             Parts[f.Part].Faces.Add(i,Vector2.Min(f.A,Vector2.Min(f.B,f.C)),Vector2.Max(f.A,Vector2.Max(f.B,f.C)));
             if (f.Hull is ushort room)
             {
@@ -146,6 +170,7 @@ internal sealed class QMap(QPart[] parts, QFace[] faces)
             }
             Bytes += 104 + f.Links.Length * 48;
         }
+        foreach (var part in Parts) part.Faces.Freeze();
         Bytes += Parts.Sum(p => p.Bytes);
     }
 }
@@ -166,7 +191,8 @@ internal readonly record struct QTarget(ushort Id, NavOperation Method, Vector2 
 }
 // Clearance remaining if a particular door stays shut, relative to the original gap center.
 internal readonly record struct QLeaf(ushort Gate, float Bottom, float Top);
-internal sealed record QStack(int Below, int Above, QLeaf[] Leaves);
+internal readonly record struct QSection(ushort Gate,float Bottom,float Top);
+internal sealed record QStack(int Below, int Above, QLeaf[] Leaves, QSection[]? Sections = null);
 internal readonly record struct QGate(ushort Id, Vector2 Center, bool Horizontal, float Size,
     bool Enabled, bool Open, QTarget Door, QTarget[] Controls, bool Breach = false,
     int ExtraBelow = 0, int ExtraAbove = 0, QStack? Stack = null, bool Breakable = false)
@@ -178,11 +204,19 @@ internal readonly record struct QSwitch(bool Enabled, string[] Pass)
     internal bool Blocks(string? species) => Enabled && !QTarget.Matches(Pass,species);
 }
 
-internal sealed class QuerySnapshot(QMap map, QPose[] poses)
+public sealed partial class QuerySnapshot
 {
-    internal readonly QMap Map = map;
-    internal readonly QPose[] Poses = poses;
-    internal QPart[] Interior = map.Parts;
+    internal QuerySnapshot(QMap map, QPose[] poses)
+    {
+        Map = map;
+        Poses = poses;
+        Interior = map.Parts;
+    }
+    public long Version { get; internal init; }
+    internal readonly Dictionary<ushort,RoomRisk> Risks = [];
+    internal readonly QMap Map;
+    internal readonly QPose[] Poses;
+    internal QPart[] Interior;
     internal long InteriorBytes;
     internal readonly Dictionary<ushort,QGate> Gates = [];
     internal readonly HashSet<ushort> ProtectedVessels = [];
@@ -216,7 +250,7 @@ internal sealed class QuerySnapshot(QMap map, QPose[] poses)
         results.Clear();
         for (int i = 0; i < Map.Parts.Length; i++)
         {
-            if (Inactive.Contains(i)) { continue; }
+            if (Map.Parts[i].Faces.Bytes == 0 || Inactive.Contains(i)) { continue; }
             var pose = Poses[i];
             var pad = new Vector2(radius * (Math.Abs(pose.Cos)+Math.Abs(pose.Sin)));
             var center = pose.Local(p);

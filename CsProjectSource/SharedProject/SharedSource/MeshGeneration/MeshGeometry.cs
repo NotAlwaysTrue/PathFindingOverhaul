@@ -26,23 +26,6 @@ internal readonly record struct Portal(Vector2 A, Vector2 B)
     }
 }
 
-/// <summary>Movement, support and spatial frame of a navigation mesh sample.</summary>
-[Flags]
-public enum NavTag : ushort
-{
-    None = 0,
-    Walk = 1,
-    Climb = 2,
-    Swim = 4,
-    Floor = 8,
-    Platform = 16,
-    Stairs = 32,
-    // Frame tags describe the mesh that owns the face. Moving shells can
-    // overlap a sea tile without changing the tile's baked geometry.
-    Sea = 64,
-    Exterior = 128,
-    Terrain = 256
-}
 
 internal sealed class Face
 {

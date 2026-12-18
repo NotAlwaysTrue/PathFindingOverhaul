@@ -44,6 +44,16 @@ internal sealed class OrcaSolver
     private readonly List<Line> projLines = new(16);
     private static float Det(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
 
+    internal bool Feasible(Vector2 velocity, int hard)
+    {
+        if (!float.IsFinite(velocity.LengthSquared())) { return false; }
+        for (int i = 0; i < hard; i++)
+        {
+            if (Det(Lines[i].Direction, Lines[i].Point - velocity) > 0.001f) { return false; }
+        }
+        return true;
+    }
+
     internal Vector2 Solve(Vector2 preferred, float speed, int hard = 0)
     {
         int fail = LinearProgram2(Lines, speed, preferred, false, out var result);

@@ -10,6 +10,7 @@ public sealed partial class PathFindingOverhaul
 {
     private static Selection selection;
     private static RoutePacket? remoteRoute;
+    private static double localUntil, routeUntil;
     private static readonly HashSet<Steering> helms = new();
     private static bool showingHelms;
 
@@ -19,11 +20,11 @@ public sealed partial class PathFindingOverhaul
         Network.RegisterHandler<DebugHeader, LocalPacket>(DebugHeader.Local, data =>
         {
             if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation)
-            { NavigationDisplay.Local = data; }
+            { NavigationDisplay.Local = data; localUntil = Timing.TotalTime + 1.6; }
         });
         Network.RegisterHandler<DebugHeader, RoutePacket>(DebugHeader.Route, data =>
         {
-            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; }
+            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; routeUntil = Timing.TotalTime + 1.6; }
         });
         if (GameMain.SubEditorScreen != null) { InstallEditorMeshButton(GameMain.SubEditorScreen); }
     }
@@ -97,9 +98,13 @@ public sealed partial class PathFindingOverhaul
         Select(id);
     }
 
+    internal static (bool ClearLocal,bool ClearRoute,bool Retry) Expiry(double now,double local,double route) =>
+        (now >= local, now >= route, now >= Math.Max(local,route));
+
     private static void Select(ushort id)
     {
         selection = new(id, selection.Generation + 1);
+        localUntil = routeUntil = Timing.TotalTime + 1.6;
         NavigationDisplay.Local = null;
         remoteRoute = null;
         if (GameMain.Client != null) { Network.Send(DebugHeader.Subscribe, selection); }
@@ -118,6 +123,13 @@ public sealed partial class PathFindingOverhaul
                 if (show) { helms.UnionWith(Powered.PoweredList.OfType<Steering>().Where(s => s.AutoPilot)); }
             }
             if (selection.Target != 0 && (!HumanAIController.DebugAI || Entity.FindEntityByID(selection.Target) == null)) { Select(0); }
+            if (selection.Target != 0 && GameMain.Client != null)
+            {
+                var expiry = Expiry(Timing.TotalTime,localUntil,routeUntil);
+                if (expiry.ClearLocal) { NavigationDisplay.Local = null; }
+                if (expiry.ClearRoute) { remoteRoute = null; }
+                if (expiry.Retry) { Select(selection.Target); }
+            }
             if (ShowNavigationMesh && Screen.Selected is GameScreen or SubEditorScreen &&
                 Screen.Selected.Cam is Camera cam)
             {

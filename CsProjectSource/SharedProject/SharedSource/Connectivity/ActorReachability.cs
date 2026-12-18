@@ -70,7 +70,7 @@ internal sealed partial class NavigationWorld
         var actor = shape.Actor!;
         if (actor.Removed) { return false; }
         var position = actor.WorldPosition;
-        var hull = actor.CurrentHull;
+        var hull = actor.CurrentHull is Hull current ? RoomAt(current,position) : null;
         if (hull != target.Region.Key.Hull && HasNoEntrance(target.Region,shape)) { return false; }
         float width = shape.Right - shape.Left;
         var origin = (shape,hull,position,Timing.TotalTime,BreachRevision);

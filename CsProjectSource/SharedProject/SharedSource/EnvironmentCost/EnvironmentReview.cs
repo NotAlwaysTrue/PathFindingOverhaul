@@ -14,13 +14,28 @@ internal sealed class EnvironmentReview
     private int combat;
     private double next, checkAlternatives;
     private float previous;
-    private bool watchAlternatives;
+    private bool pending;
+
+    internal bool Due(bool changed, double now) => pending || changed || now >= checkAlternatives;
+
+    // Commit the sampled risk only once the whole suffix has been evaluated.
+    internal bool Replan(bool changed, bool partial, float risk, float cost, double now, bool budget)
+    {
+        pending = !budget;
+        if (pending) return false;
+        bool periodic = checkAlternatives > 0 && now >= checkAlternatives;
+        if (checkAlternatives <= now) checkAlternatives = now + 4;
+        float delta = risk - previous;
+        previous = risk;
+        float threshold = 0.15f * Math.Max(1, cost);
+        return partial ? changed && delta >= threshold : periodic || Math.Abs(delta) >= threshold;
+    }
 
     internal static void Register(SteeringPath path, EnvironmentEvaluator? env)
     {
         if (env == null || path.Unreachable) { return; }
         var review = reviews.GetOrCreateValue(path);
-        review.watchAlternatives = env.SawHazard || env.Combat.Known.Count > 0;
+        review.pending = true;
         review.burn = env.SampledBurn;
     }
 
@@ -28,7 +43,7 @@ internal sealed class EnvironmentReview
     {
         if (actor.AIController?.SteeringManager is not IndoorsSteeringManager manager) { return null; }
         var policy = new QueryPolicy(manager.PathFinder, actor.Submarine, 0, 0, null, null, null,
-            Navigator.Routes.TryGetValue(path, out var route) && route.Shape.Crouches);
+            Navigator.Routes.TryGetValue(path, out var route) && route.Shape.Crouches, observe:false);
         return policy.Environment == null ? null : policy.Remaining(actor, path);
     }
 
@@ -47,8 +62,7 @@ internal sealed class EnvironmentReview
         bool crouching = route.Shape.Crouches;
         var policy = new QueryPolicy(manager.PathFinder, actor.Submarine, width, outside, start, end, filter, crouching);
         if (policy.Environment is not { } env) { return; }
-        bool initial = review.profile.Actor == null;
-        bool changed = review.profile != env.Profile || review.combat != env.Combat.Version;
+        bool changed = review.pending || review.profile != env.Profile || review.combat != env.Combat.Version;
         review.profile = env.Profile;
         review.combat = env.Combat.Version;
         // Include fire encountered on alternatives, even if the selected route avoids it.
@@ -58,7 +72,8 @@ internal sealed class EnvironmentReview
             if (path.Nodes[i].CurrentHull is not Hull room) { continue; }
             var snapshot = EnvironmentCostWorld.Get(room);
             checkBurn |= snapshot.Fires.Count > 0;
-            int version = snapshot.Version;
+            int version = HashCode.Combine(snapshot.Version, env.Unsafe(room),
+                PressureCost.Risk(snapshot.Pressure,room.WorldPosition.Y,env.Profile.Protection));
             if (review.versions.GetValueOrDefault(room) != version) { changed = true; review.versions[room] = version; }
         }
         if (checkBurn)
@@ -66,31 +81,26 @@ internal sealed class EnvironmentReview
             changed |= review.burn != env.BurnMultiplier;
             review.burn = env.BurnMultiplier;
         }
-        if (!changed && (!review.watchAlternatives || Timing.TotalTime < review.checkAlternatives)) { return; }
+        if (!review.Due(changed,Timing.TotalTime)) { return; }
         NavigationMetrics.Reviews++;
         var old = policy.Remaining(actor, path);
-        review.watchAlternatives |= old.Environment.Total > 0;
-        bool periodic = Timing.TotalTime >= review.checkAlternatives;
-        if (initial || periodic) { review.checkAlternatives = Timing.TotalTime + 4; }
-        float delta = old.Environment.Total - review.previous;
-        review.previous = old.Environment.Total;
-        if (initial || !FrameBudget.Available) { return; }
-        float threshold = 0.15f * Math.Max(1, old.Total);
+        if (!review.Replan(changed, route.HasContinuation, old.Environment.Total + old.Unsafe,
+            old.Total, Timing.TotalTime, FrameBudget.Available)) return;
         if (route.HasContinuation)
         {
-            // A full alternative has a different destination from this leg.
-            // Replan on increased exposure instead of comparing unequal costs.
-            if (changed && delta >= threshold)
-            {
-                NavigationMetrics.Replans++;
-                RouteInvalidation.Discard(manager);
-            }
+            NavigationMetrics.Replans++;
+            RouteInvalidation.Discard(manager);
             return;
         }
-        if (!periodic && Math.Abs(delta) < threshold) { return; }
         NavigationMetrics.Replans++;
         var alternative = Navigator.Find(manager.PathFinder, actor.SimPosition, goal, actor.Submarine, width,
             start, end, filter, outside, actor.CurrentHull, visible, "Environment", currentStairs: actor.AnimController.Stairs, currentPath: path);
+        if (Navigator.BudgetExceeded(alternative) || !FrameBudget.Available)
+        {
+            review.pending = true;
+            review.checkAlternatives = Timing.TotalTime;
+            return;
+        }
         if (alternative.Unreachable || alternative.CurrentNode == null ||
             !Navigator.Routes.TryGetValue(alternative, out var record) || record.BlockedDoor != null) { return; }
         var alternativePolicy = record.Shape.Crouches == crouching ? policy :

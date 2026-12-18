@@ -107,7 +107,7 @@ internal sealed class SearchBudget(bool character, bool localSwimProbe = false)
 
 internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float width, float outside,
     Func<PathNode, bool>? start, Func<PathNode, bool>? end, Func<PathNode, bool>? filter, bool crouching = false,
-    SearchBudget? budget = null)
+    SearchBudget? budget = null, bool observe = true)
 {
     private Dictionary<RoutePoint, PathNode>? views;
     private static readonly MethodInfo HelmPenalty = AccessTools.DeclaredMethod(typeof(Steering), "GetNodePenalty");
@@ -131,7 +131,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal bool SawHazard => sawVanillaHazard || evaluator is { SawHazard: true };
     private bool UsesCrewRates => movement.HasValue && NativeActor?.AIController is HumanAIController;
     internal EnvironmentEvaluator? Environment => evaluator ?? (NavigationSettings.Environment && movement.HasValue && NativeActor?.AIController is HumanAIController human
-        ? evaluator = new(human) : null);
+        ? evaluator = new(human,observe) : null);
     internal bool EstimatesTravelTime => movement.HasValue;
     internal bool DistanceOnly => vanillaHelm && filter == null && finder.GetSingleNodePenalty == null;
     internal bool HasCallbacks => filter != null || finder.GetNodePenalty != null || finder.GetSingleNodePenalty != null;
@@ -201,7 +201,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     }
 
     internal static bool BelowWater(Region region, Vector2 point) =>
-        region.Key.Hull is Hull { WaterVolume: > 0 } hull && point.Y < hull.WorldSurface;
+        region.Key.Hull is Hull hull && BelowWater(hull.WaterVolume,hull.WorldSurface,point.Y);
+    internal static bool BelowWater(float volume,float surface,float y) => volume > 0 && y < surface;
 
     // Movement permissions are resolved before the query. A caller's explicit
     // restriction also applies to exterior nodes, including task prechecks.

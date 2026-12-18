@@ -130,9 +130,12 @@ internal static class WaypointCompatibility
 
         // Commit only after every reference has a unique destination.
         boat.Add(additions);
-        foreach (var (target, id) in backlinks)
+        foreach (var group in backlinks.GroupBy(link => link.Target))
         {
-            target.SetAttributeValue($"linkedto{target.Attributes().Count(IsLink)}", id);
+            var links = group.Key.Attributes().Where(IsLink).ToArray();
+            var values = links.Select(a => (int)a).Concat(group.Select(l => l.Id)).Distinct().ToArray();
+            foreach (var attr in links) { attr.Remove(); }
+            for (int i = 0; i < values.Length; i++) { group.Key.SetAttributeValue($"linkedto{i}", values[i]); }
         }
         return true;
     }

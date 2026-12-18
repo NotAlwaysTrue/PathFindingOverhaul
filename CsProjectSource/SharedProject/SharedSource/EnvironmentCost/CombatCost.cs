@@ -65,10 +65,16 @@ internal sealed class CombatCost
         }
         Known.Add(contact);
     }
+    internal static CombatCost Peek(HumanAIController ai) => Peek(ai.Character);
+    internal static CombatCost Peek(Character actor) =>
+        observers.TryGetValue(actor,out var result) ? result : new();
+    internal static CombatCost Observer(Character actor) => observers.GetOrCreateValue(actor);
+    internal double NextObservation => next;
+
     internal static CombatCost For(HumanAIController ai)
     {
         var actor = ai.Character;
-        var data = observers.GetOrCreateValue(actor);
+        var data = Observer(actor);
         if (data.next > Timing.TotalTime) { return data; }
         data.next = Timing.TotalTime + 0.2;
         data.Known.RemoveAll(static c => c.Room.Removed || c.Strength <= 0);

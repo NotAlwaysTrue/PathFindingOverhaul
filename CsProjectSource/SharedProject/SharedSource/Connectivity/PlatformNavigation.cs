@@ -126,6 +126,8 @@ internal sealed partial class NavigationWorld
 
     // The frozen indoor search already has the list of candidate drops.
     // Recheck each against live geometry without allocating an iterator.
+    internal static bool DropAllowed(bool hatch,bool usable,bool fits) => !hatch && usable && fits;
+
     internal static bool TryPlatformExit(Region room, in AgentShape shape,
         (Face To, Vector2 Start, Vector2 End, Structure Platform) drop, out Crossing exit)
     {
@@ -159,7 +161,7 @@ internal sealed partial class NavigationWorld
             foreach (var gap in room.Key.Hull.ConnectedGaps)
             {
                 if (gap.linkedTo.Contains(to.Region.Key.Hull!) && CoversSeam(gap,new(seam,seam),shape) &&
-                    (gap.ConnectedDoor != null || !Usable(gap,0,shape) || !FitsOpening(gap,seam,shape))) { return false; }
+                    !DropAllowed(gap.ConnectedDoor != null,Usable(gap,0,shape),FitsOpening(gap,seam,shape))) { return false; }
             }
         }
         exit = new(to, new(at,at), landing, Action:true, Drop:new(platform,platformLanding,forced));

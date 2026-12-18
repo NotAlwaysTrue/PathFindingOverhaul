@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../PathFindingOverhaul.Core/PathFindingOverhaul.Core.csproj" />
+    <None Update="corridor.pfosnap" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

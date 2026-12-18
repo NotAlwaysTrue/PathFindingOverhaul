@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace PathFindingOverhaul;
 
-internal sealed class QueryPool
+internal sealed partial class QueryPool
 {
     internal readonly NavQuerySettings Settings;
     private readonly long round;
@@ -40,6 +40,7 @@ internal sealed class QueryPool
         internal readonly NavQueryResult[] Output = new NavQueryResult[input.Length];
         internal readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Remaining = input.Length;
+        internal bool Started;
     }
 
     private sealed class Lane(Batch batch, bool vessel)
@@ -55,6 +56,7 @@ internal sealed class QueryPool
         Settings = settings;
         round = roundId;
         if (settings.Workers is < 0 or > 1024 || settings.QueueCapacity < 1 ||
+            settings.Searches is { Count: < 1 } or { Bytes: < 1 } or { IdleFrames: < 1 } or { LifetimeFrames: < 1 } ||
             settings.MaxRetainedFrames < 1 || settings.ChunkSize < 1)
         { throw new ArgumentOutOfRangeException(nameof(settings)); }
         slots = new(settings.QueueCapacity);
@@ -83,6 +85,7 @@ internal sealed class QueryPool
 
     internal void Begin(long number)
     {
+        Expire(number);
         lock (gate)
         {
             if (stopping.IsCancellationRequested) { return; }
@@ -123,6 +126,7 @@ internal sealed class QueryPool
         {
             frame.Milliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             frame.Bytes = snapshot?.Bytes ?? 0;
+            if (snapshot != null) Ready = true;
             if (latest == frame) { collecting = false; }
             frame.Ready.TrySetResult(snapshot);
         }
@@ -135,7 +139,8 @@ internal sealed class QueryPool
         int count = requests.Count;
         Frame? frame;
         NavQueryResult[] Fail(NavQueryStatus status) =>
-            Enumerable.Repeat(new NavQueryResult(status, round, frame?.Number ?? 0, 0), count).ToArray();
+            Enumerable.Range(0,count).Select(i => new NavQueryResult(status,round,frame?.Number ?? 0,0)
+                { RequestId = requests[i].RequestId }).ToArray();
         lock (gate)
         {
             frame = latest;
@@ -177,13 +182,38 @@ internal sealed class QueryPool
                 if (ship != null) { vessels.Enqueue(ship); }
                 Monitor.PulseAll(gate);
             }
-            await batch.Done.Task.ConfigureAwait(false);
+            if (options.Timeout != default || token.CanBeCanceled)
+            {
+                using var registration = linked.Token.Register(() =>
+                {
+                    lock (gate)
+                    {
+                        if (batch.Started || batch.Done.Task.IsCompleted) return;
+                        Remove(small); Remove(characters); Remove(vessels);
+                        var status = stopping.IsCancellationRequested ? NavQueryStatus.RoundEnded :
+                            token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.QueueTimeout;
+                        for (int i = 0; i < batch.Input.Length; i++)
+                            batch.Output[i] = new(status,round,batch.Frame,0) { RequestId = batch.Input[i].RequestId };
+                        batch.Done.TrySetResult();
+                    }
+                    void Remove(Queue<Lane> queue)
+                    {
+                        for (int n = queue.Count; n > 0; n--)
+                        {
+                            var lane = queue.Dequeue();
+                            if (lane.Batch != batch) queue.Enqueue(lane);
+                        }
+                    }
+                });
+                await batch.Done.Task.ConfigureAwait(false);
+            }
+            else await batch.Done.Task.ConfigureAwait(false);
             return batch.Output;
         }
         catch (OperationCanceledException)
         {
             return Fail(stopping.IsCancellationRequested ? NavQueryStatus.RoundEnded :
-                token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.BudgetExceeded);
+                token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.QueueTimeout);
         }
         finally
         {
@@ -213,6 +243,7 @@ internal sealed class QueryPool
                     _ => small.Count > 0 ? small : characters.Count > 0 ? characters : vessels
                 };
                 lane = queue.Dequeue();
+                lane.Batch.Started = true;
                 first = lane.Next;
                 int chunk = lane.Vessel || lane.Batch.Options.Mode == NavQueryMode.LowLatency ? 1 : Settings.ChunkSize;
                 end = lane.Next += Math.Min(lane.Indices.Count - first, chunk);
@@ -220,6 +251,7 @@ internal sealed class QueryPool
                 active++;
             }
             var batch = lane.Batch;
+            kernel.BeginChunk();
             long before = GC.GetAllocatedBytesForCurrentThread();
             long latency = 0;
             for (int j = first; j < end; j++)
@@ -228,7 +260,7 @@ internal sealed class QueryPool
                 if (stopping.IsCancellationRequested || batch.Token.IsCancellationRequested)
                 {
                     batch.Output[i] = new(stopping.IsCancellationRequested ? NavQueryStatus.RoundEnded : NavQueryStatus.Cancelled,
-                        round,batch.Frame,batch.Frame);
+                        round,batch.Frame,batch.Frame) { RequestId = batch.Input[i].RequestId };
                     continue;
                 }
                 try
@@ -239,10 +271,11 @@ internal sealed class QueryPool
                 catch (Exception ex)
                 {
                     Trace.TraceError($"PFO query failed: {ex}");
-                    batch.Output[i] = new(NavQueryStatus.InternalError, round, batch.Frame, batch.Frame);
+                    batch.Output[i] = new(NavQueryStatus.InternalError, round, batch.Frame, batch.Frame) { RequestId = batch.Input[i].RequestId };
                 }
                 latency += Stopwatch.GetTimestamp() - batch.Start;
             }
+            kernel.EndChunk();
             Interlocked.Add(ref allocated, GC.GetAllocatedBytesForCurrentThread() - before);
             Interlocked.Add(ref elapsed, latency);
             Interlocked.Add(ref completed, end - first);
@@ -254,6 +287,7 @@ internal sealed class QueryPool
     internal void Stop()
     {
         stopping.Cancel();
+        Expire(long.MaxValue);
         Interlocked.Exchange(ref capture,null);
         lock (gate)
         {

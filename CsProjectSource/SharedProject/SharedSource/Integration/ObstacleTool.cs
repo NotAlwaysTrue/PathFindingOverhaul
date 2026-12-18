@@ -101,6 +101,20 @@ internal sealed class ObstacleTool
         Compatible(tool,route) && tool.HasRequiredContainedItems(actor,false) &&
         tool.Item.OwnInventory?.AllItems.Any(i => i.HasTag(WeldingFuel)) != true;
 
+    internal static bool Spare(bool loose,bool equipped,bool oxygen,bool welding,float condition) =>
+        loose && !equipped && oxygen && !welding && condition > 0;
+
+    internal static T? Load<T>(IEnumerable<T> spares,Func<T,bool> insert,Func<bool> ready,Action<T> restore) where T : class
+    {
+        foreach (var spare in spares)
+        {
+            if (!insert(spare)) continue;
+            if (ready()) return spare;
+            restore(spare);
+        }
+        return null;
+    }
+
     private static RepairTool? Select(Character actor, RouteRecord route)
     {
         var inventory = actor.Inventory;
@@ -112,14 +126,15 @@ internal sealed class ObstacleTool
             if (Ready(tool,actor,route)) { return tool; }
         }
         // Only use a loose spare, never remove the supply of worn equipment.
-        var spare = inventory.AllItems.FirstOrDefault(i => i.Condition > 0 && i.HasTag(Tags.OxygenSource) &&
-            !i.HasTag(WeldingFuel) && !actor.HasEquippedItem(i));
-        if (spare == null) { return null; }
+        var spares = inventory.AllItems.Where(i => Spare(i.ParentInventory == inventory,actor.HasEquippedItem(i),
+            i.HasTag(Tags.OxygenSource),i.HasTag(WeldingFuel),i.Condition)).ToArray();
+        if (spares.Length == 0) { return null; }
         foreach (var item in cutters)
         {
             if (item.OwnInventory is not { } slots || slots.AllItems.Any(i => i.Condition > 0)) { continue; }
             var tool = item.GetComponent<RepairTool>();
-            if (slots.TryPutItem(spare,0,true,false,actor) && Ready(tool,actor,route)) { return tool; }
+            if (Load(spares, spare => spare.ParentInventory == inventory && slots.TryPutItem(spare,0,true,false,actor),
+                () => Ready(tool,actor,route), spare => inventory.TryPutItem(spare,actor)) != null) return tool;
         }
         return null;
     }

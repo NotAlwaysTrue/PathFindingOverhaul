@@ -131,7 +131,15 @@ internal static class ExteriorTaskRoutes
 [HarmonyPatch]
 internal static class LadderRepairRecovery
 {
-    private sealed class Retry { internal double After; }
+    internal sealed class Retry
+    {
+        internal double After;
+        internal bool Active(double now, bool climbing, bool wet, bool operating)
+        {
+            if (now >= After || wet || !climbing || operating) After = 0;
+            return After > now;
+        }
+    }
     private static readonly ConditionalWeakTable<AIObjectiveFixLeak, Retry> retries = new();
 
     [HarmonyPrefix, HarmonyPatch(typeof(AIObjectiveGoTo), "OnAbandon")]
@@ -144,11 +152,11 @@ internal static class LadderRepairRecovery
             !leak.linkedTo.Contains(room) || ai.PathSteering?.CurrentPath is not { Unreachable: true } path ||
             !Navigator.Failures.TryGetValue(path, out _)) { return; }
 
-        if (!actor.IsClimbing && !retries.TryGetValue(repair,out _)) { return; }
-        retries.GetOrCreateValue(repair).After = Timing.TotalTimeUnpaused + 10;
+        retries.Remove(repair);
         if (!actor.IsClimbing || WeldingPosition.DeckBelow(leak,room,AgentShape.ForCharacter(ai)) is not { } deck ||
             Vector2.DistanceSquared(deck.Point,actor.WorldPosition) <= 50 * 50) { return; }
 
+        retries.GetOrCreateValue(repair).After = Timing.TotalTimeUnpaused + 10;
         double deadline = Timing.TotalTimeUnpaused + 6;
         repair.AddSubObjective(new AIObjectiveGoTo(new OrderTarget(deck.Point,room),actor,ai.ObjectiveManager)
         {
@@ -164,9 +172,13 @@ internal static class LadderRepairRecovery
     [HarmonyPostfix, HarmonyPatch(typeof(AIObjectiveFixLeak), "GetPriority")]
     static void YieldToOtherLeaks(AIObjectiveFixLeak __instance, ref float __result)
     {
-        if (NavigationSettings.Crew && retries.TryGetValue(__instance,out var retry) &&
-            Timing.TotalTimeUnpaused < retry.After && !__instance.character.AnimController.InWater &&
-            __instance.operateObjective == null)
+        if (!retries.TryGetValue(__instance,out var retry)) { return; }
+        var actor = __instance.character;
+        if (!NavigationSettings.Crew || !retry.Active(Timing.TotalTimeUnpaused,
+            actor.IsClimbing,actor.AnimController.InWater,__instance.operateObjective != null))
+        { retries.Remove(__instance); return; }
+        if (Gap.GapList.Any(g => g != __instance.Leak && !g.Removed && g.Open > 0 &&
+            g.ConnectedWall != null && g.Submarine == actor.Submarine && !g.IsRoomToRoom))
         { __instance.Priority = __result = 0; }
     }
 }

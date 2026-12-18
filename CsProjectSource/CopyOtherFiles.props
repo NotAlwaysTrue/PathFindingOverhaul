@@ -2,6 +2,7 @@
   <Target Name="CopyOtherFiles" AfterTargets="Build">
     <ItemGroup>
       <Files Include="Clipper2Lib.dll" />
+      <Files Include="PathFindingOverhaul.Core.dll" />
       <!-- 
       Add any files you need copied from the output folder
       <Files Include="MyLibrary.dll" />

@@ -1,4 +1,4 @@
-using Microsoft.Xna.Framework;
+using System.Numerics;
 
 namespace PathFindingOverhaul;
 
@@ -11,7 +11,7 @@ internal sealed partial class QueryKernel
     private readonly List<(float Cost,int Parent)> distances = [];
     private readonly PriorityQueue<int,(float,int)> ocean = new();
 
-    private bool SeaRoute(Location from,Location to)
+    private async ValueTask<bool> SeaRoute(Location from,Location to)
     {
         var source = world.Face(from.Face);
         var box = Box(from.Mode);
@@ -25,7 +25,7 @@ internal sealed partial class QueryKernel
         // Fall back to the baked corridor for long, complex terrain.
         while (ocean.TryDequeue(out int index,out var priority) && considered.Count < 32)
         {
-            Check(true);
+            await Expand().ConfigureAwait(false);
             var origin = corners[index];
             float cost = distances[index].Cost;
             if (index > 0 && priority.Item1 > cost+Vector2.Distance(origin,to.Point)) { continue; }

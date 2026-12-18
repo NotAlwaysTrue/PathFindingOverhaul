@@ -110,7 +110,7 @@ internal static partial class Navigator
 
     private sealed partial class SearchBuffers
     {
-        private readonly Dictionary<Region,(Vector2 Offset,int Water)> offsets = new();
+        private readonly Dictionary<Region,(Vector2 Offset,int Water,float Rotation,bool[] Switches)> offsets = new();
         private readonly Dictionary<Gap,int> gates = new();
         private int capturedExits;
 
@@ -123,7 +123,7 @@ internal static partial class Navigator
             // Inspect only newly built exits on subsequent slices.
             void Track(Region room)
             {
-                if (!offsets.ContainsKey(room)) { offsets.Add(room,(room.Offset,Water(room))); }
+                if (!offsets.ContainsKey(room)) { offsets.Add(room,(room.Offset,Water(room),room.Key.Surface?.Body.Rotation ?? 0,room.CaptureSwitches())); }
             }
             Track(Visits[0].Face.Region);
             Track(target);
@@ -140,9 +140,8 @@ internal static partial class Navigator
         {
             foreach (var (room,old) in offsets)
             {
-                if (room.Obsolete || room.Key.Hull?.Removed == true || room.Key.Surface?.Active == false ||
-                    room.SwitchesChanged || Water(room) != old.Water ||
-                    Vector2.DistanceSquared(room.Offset - old.Offset,delta) > 0.01f) { return false; }
+                if (!room.MatchSwitches(old.Switches) || Water(room) != old.Water ||
+                    !Region.SamePose(old.Offset,room.Offset,delta,old.Rotation,room.Rotation,room.Active)) { return false; }
             }
             foreach (var (gap,state) in gates)
             {
@@ -155,7 +154,7 @@ internal static partial class Navigator
         // in a moving submarine) preserves all costs, priorities and face IDs.
         internal void Translate(Vector2 delta)
         {
-            foreach (var (room,old) in offsets) { offsets[room] = (room.Offset,old.Water); }
+            foreach (var (room,old) in offsets) { offsets[room] = (room.Offset,old.Water,old.Rotation,old.Switches); }
             foreach (ref var v in CollectionsMarshal.AsSpan(Visits))
             { v = v with { Node = v.Node with { World = v.Node.World + delta } }; }
             Labels.Clear();

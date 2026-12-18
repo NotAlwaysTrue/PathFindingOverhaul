@@ -140,7 +140,7 @@ internal sealed partial class NavigationWorld
             out _,cuts:shape.PlanStackCuts);
 
     private static OpeningSpan CombinedOpening(Gap gap, Character? actor, out List<Gap>? doors,
-        bool collect = false, Gap? exclude = null, bool query = false, bool cuts = false)
+        bool collect = false, Gap? exclude = null, bool query = false, bool cuts = false, List<QSection>? snapshotSections = null)
     {
         doors = null;
         var rect = gap.Rect;
@@ -169,6 +169,8 @@ internal sealed partial class NavigationWorld
             if (other != exclude && OpenSection(other,actor,query,cuts))
             {
                 sections[count++] = new(low,high,other.ConnectedDoor != null);
+                float center = rect.Y-rect.Height*.5f;
+                snapshotSections?.Add(new(other.ID,low-center,high-center));
                 if (collect && other.ConnectedDoor != null) { (doors ??= []).Add(other); }
             }
             else if (high <= single.Bottom) { floor = Math.Max(floor,high); }

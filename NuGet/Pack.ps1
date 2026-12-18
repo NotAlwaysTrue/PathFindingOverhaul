@@ -13,11 +13,13 @@ if ($ExpectedVersion -and $ExpectedVersion -cne $version) {
     throw "Requested '$ExpectedVersion' does not match $id $version."
 }
 $manifest = [xml](Get-Content -LiteralPath "$root/filelist.xml" -Raw)
-if ($manifest.contentpackage.modversion -cne $version) {
+# NuGet prerelease labels do not belong in the game's numeric modversion.
+$runtimeVersion = ($version -split '-', 2)[0]
+if ($manifest.contentpackage.modversion -cne $runtimeVersion) {
     throw "PackageVersion $version does not match filelist.xml."
 }
 
-dotnet pack $project -c Release -o "$root/bin/Packages" | Out-Host
+dotnet pack $project -m:1 -c Release -o "$root/bin/Packages" | Out-Host
 if ($LASTEXITCODE) { throw "Pack failed for $project" }
 
 $package = "$root/bin/Packages/$id.$version.nupkg"
@@ -36,11 +38,19 @@ try {
     }
 
     $dlls = @($zip.Entries | Where-Object FullName -like '*.dll')
-    if ($dlls.Count -ne 6 -or !$zip.GetEntry("build/$id.targets") -or
+    if ($dlls.Count -ne 7 -or !$zip.GetEntry("assemblies/PathFindingOverhaul.Core.dll") -or !$zip.GetEntry("build/$id.targets") -or
         !$zip.GetEntry('lib/net8.0/_._') -or !$zip.GetEntry('README.md') -or
         ($zip.Entries.FullName -match '^(content|ref/|runtimes/|tools/)')) {
         throw "Unexpected package assets in $package"
     }
+
+    $core = $zip.GetEntry('assemblies/PathFindingOverhaul.Core.dll').Open()
+    try {
+        $ref = "$root/PathFindingOverhaul.Core/obj/Release/net8.0/ref/PathFindingOverhaul.Core.dll"
+        if ((Get-FileHash -InputStream $core).Hash -ne (Get-FileHash -LiteralPath $ref).Hash) {
+            throw "Core reference assembly mismatch in $package"
+        }
+    } finally { $core.Dispose() }
 
     foreach ($platform in 'Windows','Linux','Mac') {
         foreach ($side in 'Client','Server') {

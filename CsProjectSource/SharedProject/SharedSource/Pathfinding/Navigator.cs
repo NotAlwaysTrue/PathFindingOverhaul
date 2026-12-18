@@ -8,7 +8,6 @@ using Microsoft.Xna.Framework;
 
 namespace PathFindingOverhaul;
 
-public enum NavAction : byte { Walk, Swim, Steer, Climb, Stairs, Drop, Door, BreakDoor, Breach, Dock, Ascend, Crouch }
 internal readonly record struct RouteStep(WayPoint Target, NavAction Action, Entity? Interaction, bool RequiresCrouch = false,
     Structure? DropSurface = null, VerticalDirection Direction = VerticalDirection.None,
     bool ForcedDrop = false, bool OntoPlatform = false, int StepDirection = 0)
@@ -315,7 +314,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 CurrentHull: Hull landed, AnimController: { InWater: false, Stairs: null } } walker &&
             path.CurrentNode is { CurrentHull: Hull intended } next && intended != landed &&
             next.Submarine == walker.Submarine && next.WorldPosition.Y - walker.WorldPosition.Y > shape.StandingOffset &&
-            RegionFor(RegionKey.Room(landed)) == null) { return false; }
+            RegionFor(RegionKey.Room(NavigationWorld.Instance.RoomAt(landed,walker.WorldPosition))) == null) { return false; }
         if (shape.Vessel is Submarine sub)
         {
             var current = AgentShape.ForVessel(sub);
@@ -374,7 +373,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 {
                     if (!current.Allows(shape)) { return false; }
                     bool displaced = shape.Actor?.CurrentHull is Hull actual &&
-                        RegionFor(RegionKey.Room(actual)) == null && !NavigationWorld.Instance.IsDockingPassage(actual);
+                        RegionFor(RegionKey.Room(NavigationWorld.Instance.RoomAt(actual,shape.Actor.WorldPosition))) == null &&
+                        !NavigationWorld.Instance.IsDockingPassage(actual);
                     if ((shape.Actor == null || displaced) && !NavigationWorld.Instance.Reachable(current,shape))
                     { return false; }
                 }
@@ -388,6 +388,15 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
 
 internal static partial class Navigator
 {
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SteeringPath,SearchBudget> interrupted = new();
+    private static SteeringPath BudgetFailure(SearchBudget budget)
+    {
+        var failure = NoPath(budget.Failure);
+        interrupted.Add(failure,budget);
+        return failure;
+    }
+    internal static bool BudgetExceeded(SteeringPath path) => interrupted.TryGetValue(path, out _);
+
     // Reserve most of the budget for finding a feasible path and for
     // alternatives around hazards, rather than polishing a safe route.
     private const int RefinementFaceLimit = 128;
@@ -624,7 +633,10 @@ internal static partial class Navigator
             else if (!policy.MissingDestination && !budget.Exhausted)
             { path = ApproachWall(a,b,shape,policy,visibility,description,request.Value) ?? path; }
         }
-        if (path.Unreachable && budget.Exhausted) { path = NoPath(budget.Failure); }
+        if (path.Unreachable && budget.Exhausted)
+        {
+            path = BudgetFailure(budget);
+        }
         if (Routes.TryGetValue(path, out var record))
         {
             if (record.BrokenFooting(path)) { path = NoPath("Broken uphill footing without clearance to drop"); }
@@ -806,6 +818,7 @@ internal static partial class Navigator
         }
         if (h != null)
         {
+            h = world.RoomAt(h,p);
             var here = Project(RegionKey.Room(h));
             if (!first || !shape.Crouches || shape.Actor is not
                 { AIController: HumanAIController, AnimController.InWater: false } actor ||
@@ -1139,7 +1152,7 @@ internal static partial class Navigator
         internal SteeringPath TryApproach(Vector2 start, Vector2 end, AgentShape shape, QueryPolicy policy,
             string reason, SteeringPath failure, SteeringRequest? request)
         {
-            if (policy.Budget.Exhausted && !request.HasValue) { return failure; }
+            if (!request.HasValue) { return failure; }
             var path = SearchCorridor(start,end,shape,policy,reason,Home,Source,Target,approachBlockedDoors:true,request:request);
             return Routes.TryGetValue(path,out var route) && (route.BlockedDoor != null || route.HasContinuation) ? path : failure;
         }
@@ -1198,7 +1211,7 @@ internal static partial class Navigator
             }
             return NoPath("Destination isolated from the current room");
         }
-        if (target.Face != null && (resume?.ApproachDoors ?? (target.Face.Region != source.Face.Region &&
+        if (request.HasValue && target.Face != null && (resume?.ApproachDoors ?? (target.Face.Region != source.Face.Region &&
             policy.CanApproachBlockedDoors && NavigationWorld.Instance.IsSealedByDoors(target.Face.Region,shape,policy.GapWidth))))
         {
             return SearchCorridor(start, end, shape, policy, reason, home, (source.Face, source.Point),
@@ -1210,8 +1223,7 @@ internal static partial class Navigator
                 ? SearchCorridor(start,end,shape,policy,reason,home,resume.Source,resume.Target,request:request,resume:resume)
                 : SearchRoute(start, end, shape, policy, reason, directSwim, home,
                     (source.Face, source.Point), (target.Face, target.Point), request);
-        if (!path.Unreachable || !policy.CanApproachBlockedDoors ||
-            policy.Budget.Exhausted && !request.HasValue) { return path; }
+        if (!request.HasValue || !path.Unreachable || !policy.CanApproachBlockedDoors) { return path; }
         if (target.Face == null)
         {
             target = Endpoint(end, shape, null, policy, false, visibility, preferred:home,
@@ -1241,7 +1253,7 @@ internal static partial class Navigator
                 bool blocked = !NavigationWorld.Usable(exit.Hatch, policy.GapWidth, shape) ||
                     !float.IsFinite(policy.Step(new(region, approachPoint), new(region, portal, exit.Hatch),
                         new RoutePoint(region, exit.Approach.WorldPosition)));
-                if (blocked && (!policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false } door ||
+                if (blocked && (!request.HasValue || !policy.CanApproachBlockedDoors || exit.Hatch.ConnectedDoor is not { CanBeTraversed: false } door ||
                     ObstacleSteering.AlreadyTried(shape.Actor,door.Item))) { continue; }
                 var path = blocked ? new SteeringPath() :
                     Search(landing, end, shape, region.Key.Hull, policy, visibility, reason, null, null,
@@ -1353,6 +1365,10 @@ internal static partial class Navigator
         SuspendedSearch? resume = null)
     {
         RoutePoint src = new(source.Face.Region, source.Point), dst = new(target.Face.Region, target.Point);
+        bool aquatic = shape.Character && !shape.Walk && !shape.Climb;
+        static bool Wet(RoutePoint point) =>
+            point.Region.Key.Hull == null || QueryPolicy.BelowWater(point.Region,point.World);
+        if (aquatic && (!Wet(src) || !Wet(dst))) return NoPath("Swimmer endpoint above the current waterline");
         var budget = policy.Budget;
         // A live auxiliary leg can start exactly on the slice boundary. Seed
         // its queue so the next tick starts here, without replaying earlier legs.
@@ -1738,6 +1754,7 @@ internal static partial class Navigator
                     if (!c.To.Allows(shape) || !access.Allows(c.To) && c.To.Island != source.Face.Island) { continue; }
                     RoutePoint via = new(v.Face.Region, crossingPoint, c.Gap);
                     RoutePoint landing = new(c.To.Region, c.Landing, c.ArrivalGap ?? c.Gap);
+                    if (aquatic && (!Wet(via) || !Wet(landing))) continue;
                     if (shape.Crouches)
                     {
                         if (c.Gap is Gap opening && (QueryPolicy.BelowWater(via.Region,via.World) ||
@@ -1838,6 +1855,7 @@ internal static partial class Navigator
         {
             var v = visits[i];
             if (v.BlockedDoor == null) { trail.Add(i); continue; }
+            if (!request.HasValue) return NoPath("A feasibility query cannot finish at a blocked door");
             // Walking backwards, the last gate seen is the first on the route.
             trail.Clear();
             terminalDoor = v.BlockedDoor;

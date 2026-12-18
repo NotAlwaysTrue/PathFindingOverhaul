@@ -28,6 +28,9 @@ internal static class EventNavigationLocations
     private static List<WayPoint> EventMarkers() => WayPoint.WayPointList.FindAll(w =>
         (w.SpawnType & ~SpawnType.Disabled) != SpawnType.Path || w.Tags.Any());
 
+    internal static bool ContainsBranch<T>(T main,IEnumerable<T> caves,Func<T,bool> contains) =>
+        contains(main) || caves.Any(contains);
+
     internal static WayPoint? Terrain(Vector2 position, Level.Tunnel? tunnel = null)
     {
         var mesh = NavigationWorld.Instance.Get(RegionKey.Ocean(position), PointShape);
@@ -39,7 +42,8 @@ internal static class EventNavigationLocations
         {
             // Projection can move a blocked node outside its requested tunnel.
             if (Level.Loaded is not { Generating: false } level ||
-                TunnelIndex.Find(level.Tunnels,candidate.Point,tunnel) == null) { return null; }
+                !ContainsBranch(level.Tunnels,level.Caves.Select(c => c.Tunnels),
+                    list => TunnelIndex.Find(list,candidate.Point,tunnel) != null)) { return null; }
             point.Tunnel = tunnel;
         }
         return point;

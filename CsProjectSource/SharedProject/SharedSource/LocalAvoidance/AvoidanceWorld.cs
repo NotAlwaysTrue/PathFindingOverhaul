@@ -20,6 +20,12 @@ internal static class AvoidanceWorld
     private static readonly List<AvoidanceAgent> nearby = [];
     private static readonly ConditionalWeakTable<Character, State> states = new();
     private static double captured = -1;
+    internal static Vector2 Fallback(OrcaSolver solver, int hard, Vector2 desired, float speed)
+    {
+        var candidate = desired.ClampLength(speed);
+        return solver.Feasible(candidate,hard) ? candidate : Vector2.Zero;
+    }
+
     internal static void Prepare()
     {
         if (GameMain.NetworkMember?.IsClient == true) { return; }
@@ -83,13 +89,15 @@ internal static class AvoidanceWorld
             solver.Add(n.Offset, velocity - n.Velocity, velocity, self.Radius + n.Radius, 1.2f, 1f / 30, n.Share, c.ID < n.Id);
         }
         var result = solver.Lines.Count == 0 ? preferred : solver.Solve(preferred, desired.Length(), hard);
-        if (!float.IsFinite(result.LengthSquared()) || result == desired) { state.Result = desired; return; }
+        if (!solver.Feasible(result, hard)) { result = Vector2.Zero; }
         var shape = AgentShape.ForCharacter(c.AIController);
         if (!BoundaryConstraints.Fits(c, shape, self.Position, self.Position + result * 0.5f))
         {
             // A sideways correction can enter an inaccessible region near a portal.
             // Keep the route heading and the reduction in speed, never accelerate.
-            result = desired.ClampLength(result.Length());
+            result = Fallback(solver,hard,desired,result.Length());
+            if (!solver.Feasible(result, hard) || !BoundaryConstraints.Fits(c, shape, self.Position, self.Position + result * 0.5f))
+            { result = Vector2.Zero; }
         }
         state.Result = result;
         __result = ConvertUnits.ToSimUnits(result);

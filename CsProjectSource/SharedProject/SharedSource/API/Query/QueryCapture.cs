@@ -1,8 +1,15 @@
 using Barotrauma;
 using Barotrauma.Items.Components;
-using Microsoft.Xna.Framework;
+using Vector2 = System.Numerics.Vector2;
+using XVector = Microsoft.Xna.Framework.Vector2;
 
 namespace PathFindingOverhaul;
+
+internal static class QueryVectors
+{
+    internal static Vector2 Numeric(this XVector value) => new(value.X,value.Y);
+    internal static Vector2[] Numeric(this IEnumerable<XVector> values) => values.Select(Numeric).ToArray();
+}
 
 internal sealed partial class NavigationWorld
 {
@@ -25,7 +32,7 @@ internal sealed partial class NavigationWorld
                 ? LiveOpening(gap) : span;
             below = rect.Y-rect.Height-live.Bottom;
             above = live.Top-rect.Y;
-            if (down <= below && up <= above) { return null; }
+
         }
         List<QLeaf>? leaves = null;
         if (doors != null)
@@ -46,7 +53,9 @@ internal sealed partial class NavigationWorld
                 (leaves ??= []).Add(new(other.ID,without.Bottom-center,without.Top-center));
             }
         }
-        return new(down,up,leaves?.ToArray() ?? []);
+        var sections = new List<QSection>();
+        CombinedOpening(gap,null,out _,query:true,snapshotSections:sections);
+        return new(down,up,leaves?.ToArray() ?? [],sections.ToArray());
     }
 
     internal IEnumerable<(Region Mesh, AgentShape Shape)> QueryRegions()
@@ -60,20 +69,20 @@ internal sealed partial class NavigationWorld
 
     internal IEnumerable<MovingSurface> QuerySurfaces => movingSurfaces.Values;
     internal IEnumerable<Region> QueryShells => GetShellIndex(MinimumCharacterShape).Shells.Keys;
-    internal IEnumerable<(Face Face,Vector2 Point)> QueryContacts()
+    internal IEnumerable<(Face Face,XVector Point)> QueryContacts()
     {
         if (!shellIndexes.TryGetValue((0,0,0,0,true,null),out var index)) { yield break; }
         foreach (var contacts in index.Shells.Values)
         foreach (var c in contacts) { yield return (c.ShellFace,c.Local); }
     }
 
-    internal IEnumerable<(Hull From,Gap Exit,Hull To,Gap Entry)> QueryDocks()
+    internal IEnumerable<(Hull From,Gap Exit,Hull To,Gap Entry,Gap Middle)> QueryDocks()
     {
         foreach (var (port,(room,gap)) in dockingAnchors)
         {
             if (port.DockingTarget is not { } peer || !dockingAnchors.TryGetValue(peer,out var other) ||
-                DockingRoute.MiddleOpening(port,peer) is not { Removed:false, IsDisabled:false, Open: > 0.05f }) { continue; }
-            yield return (room,gap,other.Hull,other.Gap);
+                DockingRoute.MiddleOpening(port,peer) is not { Removed:false, IsDisabled:false, Open: > 0.05f } middle) { continue; }
+            yield return (room,gap,other.Hull,other.Gap,middle);
         }
     }
 }
@@ -84,7 +93,7 @@ internal sealed partial class MovingSurface
     // body-local outlines as the simulation, including circular fixtures.
     internal void CopyQuerySolids(QPart part)
     {
-        foreach (var polygon in polygons) { part.Add(new(polygon.ToArray(),true)); }
+        foreach (var polygon in polygons) { part.Add(new(polygon.Numeric(),true)); }
     }
 }
 
@@ -99,7 +108,7 @@ internal sealed partial class Region
             if (obstacle.Wall) { continue; }
             if (obstacle.Selective is { } component) { selective[component.Item.ID] = component; }
             if (obstacle.Breakable is { } item) { breakable[item.ID] = item; }
-            part.Add(new(obstacle.Points, Key.Hull == null, obstacle.Selective?.Item.ID) { Item = obstacle.Breakable?.ID });
+            part.Add(new(obstacle.Points.Numeric(), Key.Hull == null, obstacle.Selective?.Item.ID) { Item = obstacle.Breakable?.ID });
         }
     }
 }
@@ -114,8 +123,14 @@ internal sealed class QueryCapture
     private readonly Dictionary<int,IDamageable> terrain = [];
     private readonly Dictionary<FloorSource,int> floors = [];
     private readonly Dictionary<Item,(int Version,string[]? Species)> restrictions = [];
-    private readonly Dictionary<Face,long> stableIds = [];
-    private readonly Dictionary<ushort,(int First,int Second)> flooded = [];
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Face,Stable> stableIds = new();
+    private sealed record Stable(long Id);
+    internal long StableId(Face face)
+    {
+        if (!stableIds.TryGetValue(face,out var key)) stableIds.Add(face,key = new(++nextId));
+        return key.Id;
+    }
+    private readonly Dictionary<ushort,(int First,int End)> flooded = [];
     private readonly HashSet<int> nearby = [];
     private QMap? map;
     private readonly List<(int Face,Vector2 Local)> contacts = [];
@@ -141,7 +156,8 @@ internal sealed class QueryCapture
             }
         }
     }
-    private int revision, subCount;
+    private int revision;
+    private Submarine[] loaded = [];
     private long nextId, wallRevision = -1, interiorBytes;
     private QPart[]? interior;
 
@@ -164,7 +180,7 @@ internal sealed class QueryCapture
         {
             if (wall.Removed || wall.IsDisabled || !wall.HasBody || wall.IsPlatform || wall.StairDirection != Direction.None) { continue; }
             int index = 0;
-            Vector2 offset = default;
+            XVector offset = default;
             if (wall.Submarine is { } sub)
             {
                 if (ExteriorObstacles.IsFixedScene(sub)) { offset = sub.Position; }
@@ -181,14 +197,14 @@ internal sealed class QueryCapture
                 var intact = new bool[wall.SectionCount];
                 for (int i = 0; i < intact.Length; i++)
                 { intact[i] = !wall.Sections[i].NoPhysicsBody && !wall.SectionBodyDisabled(i); }
-                barrier = new(wall.ID,wall.Position-axis*(length*0.5f+trim),axis,Structure.WallSectionSize,intact);
+                barrier = new(wall.ID,(wall.Position-axis*(length*0.5f+trim)).Numeric(),axis.Numeric(),Structure.WallSectionSize,intact);
                 wallBytes += 72 + intact.Length;
             }
             foreach (var (body,polygon) in MeshMath.SolidPolygons(wall))
             {
                 var points = MeshMath.WorldVertices(body,polygon);
                 for (int j = 0; j < points.Length; j++) { points[j] += offset; }
-                next[index].Add(new(points,false) { Wall = barrier });
+                next[index].Add(new(points.Numeric(),false) { Wall = barrier });
             }
         }
         interiorBytes = wallBytes + next.Sum(p => p.Bytes);
@@ -241,7 +257,7 @@ internal sealed class QueryCapture
 
             }
             else { region.CopyQuerySolids(parts[part],selective,breakable); }
-            var ramps = region.RampSnapshot();
+            var ramps = region.RampSnapshot()?.Select(r => new QRamp(r.Extension.Numeric())).ToArray();
             foreach (var face in region.RawFaces)
             {
                 var v = face.Vertices;
@@ -251,13 +267,13 @@ internal sealed class QueryCapture
                     float best = float.MaxValue;
                     foreach (var l in region.Ladders)
                     {
-                        float d = Vector2.DistanceSquared(l.Item.WorldPosition,region.ToWorld(face.Center));
+                        float d = XVector.DistanceSquared(l.Item.WorldPosition,region.ToWorld(face.Center));
                         if (d < best) { best = d; ladder = l.Item.ID; }
                     }
                 }
-                if (!stableIds.TryGetValue(face,out long id)) { stableIds.Add(face,id = ++nextId); }
+                long id = StableId(face);
                 indices.Add(face,faces.Count);
-                faces.Add(new(id,part,key.Frame?.ID,key.Hull?.ID,face.Tags,v[0],v[1],v[2],layer,
+                faces.Add(new(id,part,key.Frame?.ID,key.Hull?.ID,face.Tags,v[0].Numeric(),v[1].Numeric(),v[2].Numeric(),layer,
                     region.WalkOffset,ladder) {
                         Ramps = ramps,
                         Floor = face.Floor == null ? null : Array.ConvertAll(face.Floor,
@@ -271,21 +287,32 @@ internal sealed class QueryCapture
             foreach (var edge in face.StaticExits ?? [])
             {
                 if (indices.TryGetValue(edge.To,out int to))
-                { edges.Add(new(to,edge.Edge,edge.Landing,edge.Gap?.ID)); }
+                { edges.Add(new(to,new(edge.Edge.A.Numeric(),edge.Edge.B.Numeric()),edge.Landing.Numeric(),edge.Gap?.ID)); }
             }
             if (face.Region.Drops.TryGetValue(face,out var drops))
             {
                 foreach (var drop in drops)
                 {
                     if (indices.TryGetValue(drop.To,out int to))
-                    { edges.Add(new(to,new(drop.Start,drop.Start),drop.End,Action:NavAction.Drop)); }
+                    {
+                        var room = face.Region.Key.Hull;
+                        ushort? gate = null;
+                        if (room != drop.To.Region.Key.Hull)
+                        {
+                            var gap = room?.ConnectedGaps.FirstOrDefault(g => !g.IsHorizontal &&
+                                g.linkedTo.Contains(drop.To.Region.Key.Hull!) && drop.Start.X >= g.Rect.Left && drop.Start.X <= g.Rect.Right);
+                            if (gap == null) continue;
+                            gate = gap.ID;
+                        }
+                        edges.Add(new(to,new(drop.Start.Numeric(),drop.Start.Numeric()),drop.End.Numeric(),gate,NavAction.Drop));
+                    }
                 }
             }
             faces[index].Links = edges.ToArray();
         }
         contacts.Clear();
         foreach (var (face,point) in world.QueryContacts())
-        { if (indices.TryGetValue(face,out int i)) { contacts.Add((i,point)); } }
+        { if (indices.TryGetValue(face,out int i)) { contacts.Add((i,point.Numeric())); } }
         foreach (var surface in world.QuerySurfaces)
         {
             bool baked = owners.ContainsKey(surface);
@@ -299,7 +326,7 @@ internal sealed class QueryCapture
         {
             if (sub.Removed || owners.ContainsKey(sub) || ExteriorObstacles.IsFixedScene(sub)) { continue; }
             var b = sub.Borders;
-            var center = sub.WorldPosition-sub.Position;
+            var center = (sub.WorldPosition-sub.Position).Numeric();
             parts[Part(sub,null)].Add(new([center+new Vector2(b.Left,b.Y),center+new Vector2(b.Right,b.Y),
                 center+new Vector2(b.Right,b.Y-b.Height),center+new Vector2(b.Left,b.Y-b.Height)],true));
         }
@@ -314,7 +341,7 @@ internal sealed class QueryCapture
         roomIds.AddRange(result.Rooms.Keys);
         interior = null;
         revision = world.QueryRevision;
-        subCount = Submarine.Loaded.Count;
+        loaded = Submarine.Loaded.ToArray();
         return result;
     }
 
@@ -322,9 +349,9 @@ internal sealed class QueryCapture
     {
         var world = NavigationWorld.Instance;
         if (!world.Frozen) { return null; }
-        if (map == null || revision != world.QueryRevision || subCount != Submarine.Loaded.Count) { map = Bake(world); }
+        if (map == null || revision != world.QueryRevision || !loaded.SequenceEqual(Submarine.Loaded)) { map = Bake(world); }
         if (interior == null || world.BreachRevision != wallRevision) { RefreshInterior(world,map); }
-        var state = new QuerySnapshot(map,new QPose[transforms.Count]) { Interior = interior!, InteriorBytes = interiorBytes };
+        var state = new QuerySnapshot(map,new QPose[transforms.Count]) { Version = NavMeshQuery.CurrentFrame, Interior = interior!, InteriorBytes = interiorBytes };
         if (Level.Loaded is { } level) { state.Bottom = level.BottomPos; state.Top = level.Size.Y; }
         for (int i = 0; i < transforms.Count; i++)
         {
@@ -332,7 +359,7 @@ internal sealed class QueryCapture
             if (sub?.Removed == true || sub?.PhysicsBody?.FarseerBody is { Enabled:false } || surface?.Active == false)
             { state.Inactive.Add(i); state.Poses[i] = QPose.Identity; continue; }
             float angle = surface?.Body.Rotation ?? 0;
-            state.Poses[i] = new(sub?.Position ?? surface?.Position ?? default, MathF.Cos(angle), MathF.Sin(angle));
+            state.Poses[i] = new((sub?.Position ?? surface?.Position ?? default).Numeric(), MathF.Cos(angle), MathF.Sin(angle));
         }
         foreach (var sub in Submarine.Loaded)
         {
@@ -376,6 +403,8 @@ internal sealed class QueryCapture
         {
             present.Add(hull.ID);
             if (hull.Removed || hull.IsDisabled) { state.RemovedRooms.Add(hull.ID); continue; }
+            state.Risks[hull.ID] = new(hull.FireSources.Count,Math.Max(0,hull.LethalPressure/100f),
+                Math.Clamp(hull.WaterPercentage/100f,0,1),Math.Clamp(1-hull.OxygenPercentage/100f,0,1));
             if (hull.WaterVolume > 0 && map.Rooms.ContainsKey(hull.ID)) { Flood(state,hull); }
         }
         foreach (ushort id in roomIds) { if (!present.Contains(id)) { state.RemovedRooms.Add(id); } }
@@ -398,7 +427,7 @@ internal sealed class QueryCapture
                 stack = NavigationWorld.QueryStack(gap,open,out below,out above);
                 if (stack != null) { state.StackBytes += 56 + stack.Leaves.Length*12; }
             }
-            state.Gates[gap.ID] = new(gap.ID,gap.WorldPosition,gap.IsHorizontal,gap.Size,
+            state.Gates[gap.ID] = new(gap.ID,gap.WorldPosition.Numeric(),gap.IsHorizontal,gap.Size,
                 enabled,open,target,controls,gap.ConnectedWall != null,below,above,stack,canBreak);
             if (!enabled) { continue; }
             Hull? a = null, b = null;
@@ -412,7 +441,7 @@ internal sealed class QueryCapture
             else if (b != null && (flooded.ContainsKey(a.ID) || flooded.ContainsKey(b.ID) || gap.ConnectedWall != null))
             { JoinRooms(state,a,gap,b,gap,false); JoinRooms(state,b,gap,a,gap,false); }
         }
-        foreach (var (from,exit,to,entry) in world.QueryDocks()) { JoinRooms(state,from,exit,to,entry,true); }
+        foreach (var (from,exit,to,entry,middle) in world.QueryDocks()) { JoinRooms(state,from,exit,to,entry,true,middle.ID); }
         return state;
     }
 
@@ -439,7 +468,7 @@ internal sealed class QueryCapture
                 triggers[n++] = new(bounds.Left,bounds.Y-bounds.Height,bounds.Right,bounds.Y);
             }
         }
-        return new(item.ID,method,item.WorldPosition,item.InteractDistance,
+        return new(item.ID,method,item.WorldPosition.Numeric(),item.InteractDistance,
             !item.Removed && !item.IsHidden && !item.NonInteractable && !item.IsDisabled && item.Condition > 0 &&
             item.ParentInventory == null, item.Prefab.InteractThroughWalls,rule.Species,
             HalfSize:new(r.Width*0.5f,r.Height*0.5f),Triggers:triggers,RequireTrigger:item.Prefab.RequireBodyInsideTrigger);
@@ -462,7 +491,7 @@ internal sealed class QueryCapture
                 var item = c.Item;
                 bool button = item.HasTag("button".ToIdentifier()) || item.Prefab.Identifier.Value.Contains("button",StringComparison.OrdinalIgnoreCase);
                 var action = Target(item,button ? NavOperation.Button : NavOperation.Controller);
-                if (c.UserPos != Vector2.Zero) { action = action with { RequiredPosition = item.WorldPosition+c.UserPos }; }
+                if (c.UserPos != XVector.Zero) { action = action with { RequiredPosition = (item.WorldPosition+c.UserPos).Numeric() }; }
                 controls.Add(action);
             }
         }
@@ -471,41 +500,112 @@ internal sealed class QueryCapture
 
     private void Flood(QuerySnapshot state,Hull h)
     {
+        if (h.Submarine?.PhysicsBody?.FarseerBody is { Enabled:false }) return;
         var r = h.WorldRect;
         float top = h.WaterPercentage > 99 ? r.Y : Math.Min(r.Y,h.WorldSurface);
         if (top <= r.Y-r.Height) { return; }
         state.Water[h.ID] = top;
-        Vector2 a = new(r.Left,r.Y-r.Height), b = new(r.Right,a.Y), c = new(r.Right,top), d = new(r.Left,top);
+        var world = NavigationWorld.Instance;
         int first = state.Map.Faces.Length+state.Wet.Count;
-        flooded[h.ID] = (first,first+1);
-        long id = -2L*h.ID-1;
-        state.Wet.Add(new(id,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,b,c));
-        state.Wet.Add(new(id-1,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,c,d));
-        state.WetIndex.Add(first,a,c);
-        state.WetIndex.Add(first+1,a,c);
-        var diagonal = new Portal(a,c);
-        state.Link(first,new(first+1,diagonal,diagonal.Middle,World:true));
-        state.Link(first+1,new(first,diagonal,diagonal.Middle,World:true));
+        var partition = world.Partition(h);
+        if (partition == null) { Add(h.Rect,0); }
+        else
+        {
+            for (int k = 0; k < partition.Cells.Count; k++)
+            {
+                var (bounds,owner) = partition.Cells[k];
+                if (owner == h) { Add(bounds,k); }
+            }
+        }
+        int end = state.Map.Faces.Length+state.Wet.Count;
+        if (first == end) { return; }
+        flooded[h.ID] = (first,end);
+        if (partition != null)
+        {
+            for (int i = first; i < end; i += 2)
+            for (int j = first; j < i; j += 2) { JoinWater(state,i,j); }
+            foreach (var other in world.AdjacentRooms(h))
+            {
+                if (!flooded.TryGetValue(other.ID,out var peer) || world.Partition(other) == null ||
+                    h.ConnectedGaps.Any(g => g.linkedTo.Contains(other))) { continue; }
+                for (int i = first; i < end; i += 2)
+                for (int j = peer.First; j < peer.End; j += 2) { JoinWater(state,i,j); }
+            }
+        }
         foreach (int i in state.Map.Rooms[h.ID])
         {
             var f = state.Face(i);
             var point = state.Poses[f.Part].World(f.Center);
             if (point.Y > top) { continue; }
-            int wet = MeshMath.Cross(c-a,point-a) <= 0 ? first : first+1;
-            state.Link(i,new(wet,new(point,point),point,World:true));
-            state.Link(wet,new(i,new(point,point),point,World:true));
+            int wet = WetAnchor(state,first,end,point,out var at);
+            if (Vector2.DistanceSquared(point,at) > 2) { continue; }
+            state.Link(i,new(wet,new(point,point),at,World:true));
+            state.Link(wet,new(i,new(at,at),point,World:true));
         }
+
+        void Add(Microsoft.Xna.Framework.Rectangle cell,int index)
+        {
+            int x = r.X-h.Rect.X, y = r.Y-h.Rect.Y;
+            Vector2 a = new(cell.Left+x,cell.Y-cell.Height+y);
+            Vector2 c = new(cell.Right+x,Math.Min(top,cell.Y+y));
+            if (c.Y <= a.Y) { return; }
+            int id = state.Map.Faces.Length+state.Wet.Count;
+            long key = -2L*h.ID-1-131072L*index;
+            state.Wet.Add(new(key,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,new(c.X,a.Y),c));
+            state.Wet.Add(new(key-1,0,h.Submarine?.ID,h.ID,NavTag.Swim,a,c,new(a.X,c.Y)));
+            state.WetIndex.Add(id,a,c);
+            state.WetIndex.Add(id+1,a,c);
+            var diagonal = new QPortal(a,c);
+            state.Link(id,new(id+1,diagonal,diagonal.Middle,World:true));
+            state.Link(id+1,new(id,diagonal,diagonal.Middle,World:true));
+        }
+    }
+
+    // Each wet rectangle has a lower-right and an upper-left triangle.
+    internal static void JoinWater(QuerySnapshot state,int i,int j)
+    {
+        var a = state.Face(i);
+        var b = state.Face(j);
+        var lo = Vector2.Max(a.A,b.A);
+        var hi = Vector2.Min(a.C,b.C);
+        if (hi.X == lo.X && hi.Y > lo.Y)
+        {
+            if (a.A.X == lo.X) { i++; } else { j++; }
+        }
+        else if (hi.Y == lo.Y && hi.X > lo.X)
+        {
+            if (a.C.Y == hi.Y) { i++; } else { j++; }
+        }
+        else { return; }
+        var span = new QPortal(lo,hi);
+        state.Link(i,new(j,span,span.Middle,World:true));
+        state.Link(j,new(i,span,span.Middle,World:true));
+    }
+
+    private static int WetAnchor(QuerySnapshot state,int first,int end,Vector2 goal,out Vector2 point)
+    {
+        float best = float.PositiveInfinity;
+        int result = -1;
+        point = default;
+        for (int i = first; i < end; i += 2)
+        {
+            var f = state.Face(i);
+            var candidate = Vector2.Clamp(goal,f.A,f.C);
+            float distance = Vector2.DistanceSquared(goal,candidate);
+            if (distance >= best) { continue; }
+            best = distance;
+            point = candidate;
+            result = QueryGeometry.Cross(f.C-f.A,point-f.A) <= 0 ? i : i+1;
+            if (distance == 0) { break; }
+        }
+        return result;
     }
 
     private int Anchor(QuerySnapshot state,Hull h,Vector2 goal,out Vector2 point)
     {
         point = default;
-        if (flooded.TryGetValue(h.ID,out var pair) && goal.Y <= state.Water[h.ID])
-        {
-            var f = state.Face(pair.First);
-            point = Vector2.Clamp(goal,f.A,f.C);
-            return MeshMath.Cross(f.C-f.A,point-f.A) <= 0 ? pair.First : pair.Second;
-        }
+        if (flooded.TryGetValue(h.ID,out var range) && goal.Y <= state.Water[h.ID])
+        { return WetAnchor(state,range.First,range.End,goal,out point); }
         if (!state.Map.Rooms.TryGetValue(h.ID,out var faces)) { return -1; }
         float best = 160*160;
         int index = -1;
@@ -521,22 +621,22 @@ internal sealed class QueryCapture
         return index;
     }
 
-    private void JoinRooms(QuerySnapshot state,Hull a,Gap exit,Hull b,Gap entry,bool dock)
+    private void JoinRooms(QuerySnapshot state,Hull a,Gap exit,Hull b,Gap entry,bool dock,ushort? middle = null)
     {
-        int i = Anchor(state,a,exit.WorldPosition,out var p);
-        int j = Anchor(state,b,entry.WorldPosition,out var q);
+        int i = Anchor(state,a,exit.WorldPosition.Numeric(),out var p);
+        int j = Anchor(state,b,entry.WorldPosition.Numeric(),out var q);
         if (i < 0 || j < 0) { return; }
         state.Link(i,new(j,new(p,p),q,exit.ID,dock ? NavAction.Dock :
-            exit.ConnectedWall != null ? NavAction.Breach : null,dock ? entry.ID : null,true));
+            exit.ConnectedWall != null ? NavAction.Breach : null,dock ? entry.ID : null,true,middle));
     }
 
     private void Exterior(QuerySnapshot state,Hull h,Gap gap)
     {
-        var p = gap.WorldPosition;
+        var p = gap.WorldPosition.Numeric();
         int i = Anchor(state,h,p,out var entry);
         if (i < 0) { return; }
         Vector2 normal = gap.IsHorizontal ? Vector2.UnitX : Vector2.UnitY;
-        if (Vector2.Dot(normal,p-h.WorldPosition) < 0) { normal = -normal; }
+        if (Vector2.Dot(normal,p-h.WorldPosition.Numeric()) < 0) { normal = -normal; }
         var goal = p + normal*128;
         state.Nearby(goal,128,nearby);
         foreach (int j in nearby)

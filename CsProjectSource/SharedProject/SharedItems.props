@@ -1,4 +1,7 @@
 <Project>
+  <ItemGroup>
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../../PathFindingOverhaul.Core/PathFindingOverhaul.Core.csproj" />
+  </ItemGroup>
   <ItemGroup Condition="'$(UsePublicizedAssemblies)' != 'true'">
     <PackageReference Include="Barotrauma.ReferenceAssemblies.Vanilla" GeneratePathProperty="true" Version="1.15.38.1" />
   </ItemGroup>

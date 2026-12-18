@@ -15,6 +15,22 @@ internal sealed class ExteriorObstacles
 {
     private static readonly Dictionary<Submarine, ExteriorObstacles> cache = new();
     private static ExteriorObstacles[] mobile = [];
+    private static Submarine[] loaded = [];
+    internal static bool SameFleet(Submarine[] previous, IEnumerable<Submarine> current,
+        Dictionary<Submarine,ExteriorObstacles> outlines)
+    {
+        int i = 0;
+        foreach (var sub in current)
+        {
+            if (i >= previous.Length || previous[i++] != sub || !outlines.ContainsKey(sub)) return false;
+        }
+        return i == previous.Length;
+    }
+    private static void EnsureMobile()
+    {
+        if (SameFleet(loaded,Submarine.Loaded,cache)) return;
+        PrepareMobile();
+    }
     private static readonly HashSet<Submarine> fixedScenes = new();
     private readonly Dictionary<(int, int), List<(Vector2[] Points, bool Platform)>> buckets = new();
     private Vector2 min = new(float.PositiveInfinity), max = new(float.NegativeInfinity);
@@ -57,9 +73,12 @@ internal sealed class ExteriorObstacles
             }
     }
 
-    internal static void Clear() { cache.Clear(); mobile = []; fixedScenes.Clear(); }
+    internal static void Clear() { cache.Clear(); mobile = []; loaded = []; fixedScenes.Clear(); }
     internal static void PrepareMobile()
     {
+        loaded = Submarine.Loaded.ToArray();
+        foreach (var removed in cache.Keys.Where(sub => !loaded.Contains(sub)).ToArray()) cache.Remove(removed);
+        fixedScenes.Clear();
         var moving = new List<ExteriorObstacles>();
         foreach (var sub in Submarine.Loaded)
         {
@@ -146,6 +165,11 @@ internal sealed class ExteriorObstacles
         if (hit && spans == null) { return true; }
         var lo = Vector2.Min(a,b)+shape.Low;
         var hi = Vector2.Max(a,b)+shape.High;
+        if (NavigationWorld.Instance.MovingObstacleNear(lo,hi))
+        {
+            hit |= QueryWalls(a,b,shape,spans,WallKind.MovingTerrain,ignore:key.Surface?.Body);
+            if (hit && spans == null) { return true; }
+        }
         foreach (var sub in Submarine.Loaded)
         {
             if (sub == key.Exterior || sub.Removed) { continue; }
@@ -215,7 +239,14 @@ internal sealed class ExteriorObstacles
             var bounds = new AABB(ConvertUnits.ToSimUnits(lo-offset),ConvertUnits.ToSimUnits(hi-offset));
             GameMain.World.QueryAABB(f =>
             {
-                if (f.Body != region.Key.Surface?.Body && Solid(f,kind,owner) && f.Shape is PolygonShape poly)
+                if (f.Body == region.Key.Surface?.Body || !Solid(f,kind,owner)) { return true; }
+                if (kind == WallKind.MovingTerrain && f.Shape is CircleShape circle)
+                {
+                    var ring = new Vector2[16];
+                    MovingSurface.CircleVertices(f.Body,circle,ring);
+                    Add(ring);
+                }
+                else if (f.Shape is PolygonShape poly)
                 { Add(poly.Vertices.Select(v => ConvertUnits.ToDisplayUnits(f.Body.GetWorldPoint(v))+offset)); }
                 return true;
             },ref bounds);
@@ -223,6 +254,7 @@ internal sealed class ExteriorObstacles
         if (region.Key.IsShell)
         {
             Fixtures(WallKind.Terrain);
+            if (NavigationWorld.Instance.MovingObstacleNear(lo,hi)) { Fixtures(WallKind.MovingTerrain); }
             foreach (var sub in Submarine.Loaded)
             {
                 if (sub == region.Key.Exterior || sub.Removed) { continue; }
@@ -232,6 +264,7 @@ internal sealed class ExteriorObstacles
             return result;
         }
         if (NavigationWorld.Instance.MovingObstacleNear(lo,hi)) { Fixtures(WallKind.MovingTerrain); }
+        EnsureMobile();
         foreach (var outline in mobile)
         {
             if (outline.sub.Removed || shape.Vessel?.IsConnectedTo(outline.sub) == true || !outline.Overlaps(lo,hi)) { continue; }
@@ -330,6 +363,7 @@ internal sealed class ExteriorObstacles
         Submarine? hit = null;
         var lo = Vector2.Min(a,b) + shape.Low;
         var hi = Vector2.Max(a,b) + shape.High;
+        EnsureMobile();
         foreach (var outline in mobile)
         {
             var vessel = outline.sub;
@@ -359,81 +393,15 @@ internal sealed class ExteriorObstacles
         out (float Start,float End) interval, float tolerance = 0)
         => SweepBounds(polygon,a,b,new(shape.Left,shape.Bottom,shape.Right,shape.Top),out interval,tolerance);
 
-    private static (float Min,float Max) ProjectAxis(ReadOnlySpan<Vector2> vertices, Vector2 axis)
-    {
-        float min = float.PositiveInfinity, max = float.NegativeInfinity;
-        foreach (var v in vertices)
-        {
-            float d = Vector2.Dot(axis,v);
-            min = Math.Min(min,d);
-            max = Math.Max(max,d);
-        }
-        return (min,max);
-    }
-
-    private static bool ClipSweep(Vector2 a, Vector2 b, Vector2 axis, float min, float max, ref float enter, ref float leave)
-    {
-        float start = Vector2.Dot(a,axis), speed = Vector2.Dot(b-a,axis);
-        if (Math.Abs(speed) < 0.00001f) { return start >= min && start <= max; }
-        float t1 = (min-start)/speed, t2 = (max-start)/speed;
-        enter = Math.Max(enter,Math.Min(t1,t2));
-        leave = Math.Min(leave,Math.Max(t1,t2));
-        return enter <= leave;
-    }
-
     internal static bool SweepBounds(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,NavBounds shape,
-        out (float Start,float End) interval, float tolerance = 0)
-    {
-        float enter=0, leave=1;
-        interval = default;
-        bool Clip(Vector2 axis, ReadOnlySpan<Vector2> vertices)
-        {
-            var (min,max) = ProjectAxis(vertices,axis);
-            float x1=axis.X*shape.Left,x2=axis.X*shape.Right,y1=axis.Y*shape.Bottom,y2=axis.Y*shape.Top;
-            min-=Math.Max(x1,x2)+Math.Max(y1,y2);
-            max-=Math.Min(x1,x2)+Math.Min(y1,y2);
-            // Touching a baked solid at the exact clearance limit is legal.
-            float inset = tolerance * axis.Length();
-            min += inset; max -= inset;
-            if (min >= max) { return false; }
-            return ClipSweep(a,b,axis,min,max,ref enter,ref leave);
-        }
-        if (!Clip(Vector2.UnitX,polygon) || !Clip(Vector2.UnitY,polygon)) { return false; }
-        for (int i=0;i<polygon.Length;i++)
-        {
-            var d=polygon[(i+1)%polygon.Length]-polygon[i];
-            if (d.X!=0 && d.Y!=0 && !Clip(new(-d.Y,d.X),polygon)) { return false; }
-        }
-        interval = (enter,leave);
-        return true;
-    }
-
-    private static readonly Vector2[] capsuleAxes = Enumerable.Range(1,15)
-        .Select(i => new Vector2(MathF.Cos(i*MathF.PI/16),MathF.Sin(i*MathF.PI/16))).ToArray();
+        out (float Start,float End) interval, float tolerance = 0) =>
+        QueryGeometry.SweepBounds(System.Runtime.InteropServices.MemoryMarshal.Cast<Vector2,System.Numerics.Vector2>(polygon),
+            new(a.X,a.Y),new(b.X,b.Y),shape,out interval,tolerance);
 
     internal static bool SweepCapsule(ReadOnlySpan<Vector2> polygon,Vector2 a,Vector2 b,NavBounds shape,
-        out (float Start,float End) interval)
-    {
-        // The box gives a conservative broad phase and the two axial cuts.
-        if (!SweepBounds(polygon,a,b,shape,out interval,0.01f)) { return false; }
-        var (enter,leave) = interval;
-        bool Clip(Vector2 axis, ReadOnlySpan<Vector2> vertices)
-        {
-            var (min,max) = ProjectAxis(vertices,axis);
-            // Support function of a vertical segment swept by a disc.
-            float pad = (shape.Right-0.01f)*axis.Length() + (shape.Top-shape.Right)*Math.Abs(axis.Y);
-            return ClipSweep(a,b,axis,min-pad,max+pad,ref enter,ref leave);
-        }
-        for (int i = 0; i < polygon.Length; i++)
-        {
-            var edge = polygon[(i+1)%polygon.Length]-polygon[i];
-            if (edge.X != 0 && edge.Y != 0 && !Clip(new(-edge.Y,edge.X),polygon)) { return false; }
-        }
-        // Extra separating axes conservatively bound rounded corner contacts.
-        foreach (var axis in capsuleAxes) { if (!Clip(axis,polygon)) { return false; } }
-        interval = (enter,leave);
-        return true;
-    }
+        out (float Start,float End) interval) =>
+        QueryGeometry.SweepCapsule(System.Runtime.InteropServices.MemoryMarshal.Cast<Vector2,System.Numerics.Vector2>(polygon),
+            new(a.X,a.Y),new(b.X,b.Y),shape,out interval);
 
     internal static void Dirty(Submarine? sub)
     {

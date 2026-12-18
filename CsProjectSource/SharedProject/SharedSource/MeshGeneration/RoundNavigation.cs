@@ -354,7 +354,7 @@ internal sealed partial class NavigationWorld
         {
             if (!spawn.SpawnType.HasFlag(SpawnType.Human) || spawn.CurrentHull is not Hull hull ||
                 !RegionKey.Room(hull).RequiresDockingAccess) { continue; }
-            var room = Geometry(RegionKey.Room(hull),shape);
+            var room = Geometry(RegionKey.Room(RoomAt(hull,spawn.WorldPosition)),shape);
             Enqueue(room.Project(spawn.WorldPosition,hull.Rect.Height).Face);
         }
         foreach (var (hull,gaps) in bakedPassages)

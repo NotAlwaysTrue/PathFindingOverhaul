@@ -11,6 +11,13 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
 {
     // The ladder nearest a ceiling breach can be out of tool range. Look
     // for clear footing below the breach, away from the ladder trigger.
+    internal static IEnumerable<Vector2> Alternatives(Vector2 current, Vector2 previous)
+    {
+        foreach (var center in new[]{current,previous})
+        foreach (float dx in new[]{-51f,51f,-55f,55f})
+            yield return center + new Vector2(dx,0);
+    }
+
     internal static WeldingPosition? DeckBelow(Gap leak, Hull room, AgentShape shape, QueryPolicy? policy = null)
     {
         var world = NavigationWorld.Instance;
@@ -80,6 +87,15 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
                 var inside = Vector2.Clamp(origin, new(rect.X + inset, rect.Y - rect.Height + inset),
                     new(rect.Right - inset, rect.Y - inset));
                 if (inside != origin) { (face, point) = region.ProjectFor(shape, inside, reach, Allowed); }
+            }
+            if (face == null && policy == null)
+            {
+                // The nearest point of a wide floor may lie inside a previous failure radius.
+                foreach (var candidate in Alternatives(shape.Actor.WorldPosition,failed + offset ?? origin))
+                {
+                    (face,point) = region.ProjectFor(shape,candidate,reach,Allowed);
+                    if (face != null) break;
+                }
             }
             if (face == null) { return null; }
             Penalty(face, point);

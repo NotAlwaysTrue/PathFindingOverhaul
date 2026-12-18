@@ -38,6 +38,9 @@ foreach (string platform in platforms)
         sb.Append(string.Format(
             "  <ExtraAssemblyInfo assemblypath=\"{0}/bin/{1}/{2}/Clipper2Lib.dll\" platforms=\"{1}\" targets=\"{2}\" />",
             modDir, platform, target)).Append('\n');
+        sb.Append(string.Format(
+            "  <ExtraAssemblyInfo assemblypath=\"{0}/bin/{1}/{2}/PathFindingOverhaul.Core.dll\" platforms=\"{1}\" targets=\"{2}\" />",
+            modDir, platform, target)).Append('\n');
     }
 
     if (platform != platforms[platforms.Length - 1]) sb.Append('\n');

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <PackageId>PathFindingOverhaul.ReferenceAssemblies</PackageId>
-    <PackageVersion>1.1.12</PackageVersion>
+    <PackageVersion>2.0.0-preview</PackageVersion>
     <PackageOutputPath>../bin/Packages</PackageOutputPath>
     <Authors>NotAlwaysTrue</Authors>
     <Description>Barotrauma compile-time references for PathFinding Overhaul on Windows, Linux and macOS. Install the runtime mod separately.</Description>
@@ -29,6 +29,7 @@
 
   <Target Name="PackModReferences">
     <ItemGroup>
+      <TfmSpecificPackageFile Include="../PathFindingOverhaul.Core/obj/$(Configuration)/net8.0/ref/PathFindingOverhaul.Core.dll" PackagePath="assemblies/" />
       <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Client/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingOverhaulClient.dll"
                               PackagePath="assemblies/%(ModPlatform.Identity)/" />
       <TfmSpecificPackageFile Include="../CsProjectSource/obj/%(ModPlatform.Identity)Server/%(ModPlatform.Identity)/$(Configuration)/$(TargetFramework)/ref/PathFindingOverhaulServer.dll"

@@ -64,16 +64,17 @@ public static class NavigationMarkers
         ArgumentException.ThrowIfNullOrWhiteSpace(marker.Label);
         var token = new Registration(marker);
         rules.Add(token);
-        Invalidate();
+        try { Invalidate(); }
+        catch { rules.Remove(token); throw; }
         return token;
     }
 
     /// <summary>Call after changing a rule or its presentation.</summary>
     public static void Invalidate()
     {
-        Revision++;
         Legend = [.. defaults[..((int)NavigationMark.OneWay + 1)],
             .. rules.Select(r => new Style(r.Marker.Label, r.Marker.Color))];
+        Revision++;
     }
 
     internal static void Clear()

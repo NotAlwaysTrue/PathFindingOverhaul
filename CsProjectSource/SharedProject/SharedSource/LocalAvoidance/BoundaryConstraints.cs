@@ -59,6 +59,7 @@ internal sealed class BoundaryConstraints
             }
         }
         foreach (var f in hash.Fixtures(ConvertUnits.ToDisplayUnits(self.Body.Position), reach + 800)) { Visit(f); }
+        OrderWalls(solver);
         self = default;
     }
 
@@ -66,12 +67,25 @@ internal sealed class BoundaryConstraints
     {
         var delta = point - self.Position;
         float eta = (delta.Length() - self.Radius - radius) / Math.Max(1, speed + velocity.Length());
-        if (eta > 1.2f || Obstacles.Count == 12 && eta >= Obstacles[^1].Score) { return; }
-        int index = Obstacles.Count;
-        while (index > 0 && Obstacles[index - 1].Score > eta) { index--; }
-        if (Obstacles.Count == 12) { Obstacles.RemoveAt(11); }
-        Obstacles.Insert(index, new(delta, velocity, radius, responsibility, id, eta));
+        Insert(new(delta,velocity,radius,responsibility,id,eta));
     }
+
+    internal void Insert(Neighbor item)
+    {
+        if (item.Score > 1.2f) return;
+        int index = Obstacles.Count;
+        while (index > 0 && Compare(Obstacles[index-1],item) > 0) index--;
+        if (index >= 12) return;
+        if (Obstacles.Count == 12) Obstacles.RemoveAt(11);
+        Obstacles.Insert(index,item);
+
+        static int Compare(Neighbor a, Neighbor b) =>
+            (a.Score,a.Id,a.Offset.X,a.Offset.Y,a.Velocity.X,a.Velocity.Y,a.Radius,a.Share)
+            .CompareTo((b.Score,b.Id,b.Offset.X,b.Offset.Y,b.Velocity.X,b.Velocity.Y,b.Radius,b.Share));
+    }
+
+    internal static void OrderWalls(OrcaSolver solver) => solver.Lines.Sort(static (a,b) =>
+        (a.Direction.X,a.Direction.Y,a.Point.X,a.Point.Y).CompareTo((b.Direction.X,b.Direction.Y,b.Point.X,b.Point.Y)));
 
     private bool Visit(Fixture f)
     {
@@ -97,10 +111,8 @@ internal sealed class BoundaryConstraints
         if (dist < 0.01f || dist > speed * 0.5f + radius + self.Radius) { return true; }
         var normal = offset / dist;
         float limit = Math.Max(0, dist - radius - self.Radius) / 0.5f;
-        if (Vector2.Dot(desired, normal) > limit || Obstacles.Count != 0)
-        {
-            solver.Lines.Add(new() { Point = normal * limit, Direction = new(-normal.Y, normal.X) });
-        }
+        // Later neighbours can push a safe preferred velocity into this boundary.
+        solver.Lines.Add(new() { Point = normal * limit, Direction = new(-normal.Y, normal.X) });
         return true;
     }
 

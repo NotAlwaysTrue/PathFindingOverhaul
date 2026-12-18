@@ -41,6 +41,9 @@ internal static class Swimming
     }
 
     // Null lets the original seek run with its unmodified aim, weight and attack pattern.
+    internal static bool Reversed(Vector2 before, Vector2 after) =>
+        Vector2.Dot(before,after) < -0.5f * before.Length() * after.Length();
+
     internal static Vector2? Guide(EnemyAIController ai, Vector2 goal, string mode)
     {
         using var timing = new SimulationTime.Section();
@@ -50,6 +53,13 @@ internal static class Swimming
             ? ai.SelectedAiTarget?.Entity as Entity : null;
         var boat = pursuit == null ? null : ai.wallTarget?.Structure?.Submarine ?? pursuit.Submarine;
         bool newIntent = state.Mode != mode || state.PursuitTarget != pursuit || state.PursuitVessel != boat;
+        // Compare requested directions, not the first turn of a valid detour.
+        if (mode == "Escape" && !newIntent)
+        {
+            var before = state.Goal - origin;
+            var after = goal - origin;
+            newIntent = Reversed(before,after);
+        }
         if (newIntent)
         {
             // Discard the old heading even if this tick has no search budget left.
@@ -93,7 +103,7 @@ internal static class Swimming
                 // not spend a tick trying a goal with no usable face at all.
                 var world = NavigationWorld.Instance;
                 bool exteriorOnly = room == null || !shape.Walk && !shape.Climb && world.Frozen &&
-                    !world.Geometry(RegionKey.Room(room),shape).RawFaces.Exists(f => f.Allows(shape));
+                    !world.Geometry(RegionKey.Room(world.RoomAt(room,target)),shape).RawFaces.Exists(f => f.Allows(shape));
                 hullProbe = exteriorOnly || ai.State is AIState.Attack or AIState.Aggressive;
                 // Attempt 0 is the original destination. For a pursued boat, try
                 // the selected wall before the four exterior fallback positions.

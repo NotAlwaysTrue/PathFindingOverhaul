@@ -2,11 +2,15 @@
 
 Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
 
-**Upgrading from 1.1.11.** Version 1.1.12 improves how crew choose and recheck destinations for item and character interactions. The public query API is unchanged.
+## Moving to 2.0.0
 
-**Upgrading from 1.1.10.** Version 1.1.11 adds `QueryAsync`, [passage exclusions](#passage-ids-and-stacked-doors) and [opt-in destructive paths](#destructive-paths). Existing calls continue to request ordinary routes. Check `IsPartial` when enabling destruction.
+Recompile consumers with the matching package. The game assembly supplies sessions and capture. PathFindingOverhaul.Core supplies query types and the same solver for offline use. Query vectors now use System.Numerics. Convert game coordinates explicitly with new Vector2(p.X, p.Y). Never load a second Core into a consumer plugin.
 
-**Changes in 1.1.10.** Indoor meshes now exclude walking surfaces buried in solids or blocked by a thin deck. When both ends of a walking segment are dry on a restricted ramp, PFO checks capsule clearance for humanoids whose active collider is at least as tall as it is wide. Other profiles cannot cross the restricted extension. For missing routes, enable the mesh display and run [`navmesh invalid`](NavigationMarkers.md) to inspect rejected surfaces and gap labels.
+For offline use, reference PathFindingOverhaul.Core.csproj directly. See [the runnable sample](../Examples/Offline/Program.cs). SnapshotBuilder uses zero-based triangle indices for links, stable face IDs for output and display units for positions. SnapshotWriter and SnapshotReader use the PFOS envelope with a version, length and SHA-256. Apply a SnapshotDelta to produce a new version sharing geometry. Rebuild after structural changes or changes to world-space objects that cannot be expressed as a delta.
+
+Use KeepRoute on FindPath when subsequent validation or repair is needed. Retain the route and execution cursor. ValidateRoute starts at the current actor position and checks the remaining path. Stop before FirstInvalid. RepairRoute may return a reused path, a reconnected suffix, a full replacement or failure. Dispose replaced or discarded handles. Estimate distinguishes complete travel from the first work point. After clearing, submit a new request from the actual position.
+
+BeginSearchAsync returns a result and an optional search. On InProgress call ContinueSearchAsync on that search with a positive slice budget. Resume serially. The total expansion limit covers all slices. Dispose paused work on cancellation. Never reuse work after a round change. QueueTimeout, BudgetExceeded and Expired are transient outcomes. Keep RequestId, RoundId, SubmitFrame and SnapshotFrame with diagnostics.
 
 ## Submit a batch
 
@@ -15,7 +19,7 @@ Enable the mod and let it prepare the navigation mesh for the round or editor te
 ```csharp
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Xna.Framework;
+using System.Numerics;
 using PathFindingOverhaul;
 
 // Keep this session for the round and call session.Dispose() at the end.
@@ -51,7 +55,7 @@ Disposing the last session stops pending queries. Round end, content reload, and
 
 ## Load the API from another plugin
 
-The game loads mods in separate `AssemblyLoadContext` instances. If a direct reference causes a `FileNotFoundException`, register a `Resolving` handler on your plugin's load context before calling any method that uses PathFindingOverhaul types. Return the already loaded assembly only when the requested name matches `PathFindingOverhaulClient` or `PathFindingOverhaulServer` for your target. A private copy would have independent static state.
+The game loads mods in separate `AssemblyLoadContext` instances. If a direct reference causes a `FileNotFoundException`, register a `Resolving` handler on your plugin's load context before calling any method that uses PathFindingOverhaul types. Return the already loaded assembly only when the requested name matches `PathFindingOverhaulClient` or `PathFindingOverhaulServer` for your target or `PathFindingOverhaul.Core` from the same plugin. A private copy would have independent static state.
 
 Keep value types from this API out of instance fields on the entry class until resolution is available. Construct query parameters in a method called after registration. Unregister the handler on unload.
 
@@ -113,7 +117,7 @@ A traversable local mesh edge exposes only the first required interaction. A blo
 
 ### Passage IDs and stacked doors
 
-Set `request.ExcludedPassageId` to avoid one blocked passage for this request. Use the door item ID for a door and the gap ID for a bare opening. This applies to open doors too. For docking edges, `PassageId` identifies the departure side and `ArrivalPassageId` identifies the receiving side. Either ID blocks the crossing. The local mesh retains the edge with `Traversable = false`. Projection is unaffected.
+Set `request.ExcludedPassages` to avoid multiple passages with the entire actor footprint for this request. Use the door item ID for a door and the gap ID for a bare opening. This applies to open doors too. For docking edges, `PassageId` identifies the departure side and `ArrivalPassageId` identifies the receiving side. Either ID blocks the crossing. The local mesh retains the edge with `Traversable = false`. Projection is unaffected.
 
 Vertically adjacent openings between the same two rooms can provide combined clearance. The crossing stays within its original gap. The path lists the required controls in order and can use a common button once for several doors. A shared toggle with conflicting door states can prevent passage. Check the actual opening before walking through it and query again if the state changes.
 
@@ -126,7 +130,7 @@ Vertically adjacent openings between the same two rooms can provide combined cle
 
 ## Destructive paths
 
-Use the 1.1.12 runtime and reference assembly for `NavQueryRequest.AllowedDestruction`. Existing request constructors, convenience methods and batch signatures remain available.
+Use matching 2.0.0 assemblies for destructive requests.
 
 Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
 
@@ -134,7 +138,7 @@ Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests
 var request = new NavQueryRequest(NavQueryKind.FindPath, crew, start, goal)
 {
     AllowedDestruction = NavDestruction.Door | NavDestruction.Wall,
-    ExcludedPassageId = deniedDoorId // ushort? or null
+    ExcludedPassages = [deniedDoorId, secondDoorId]
 };
 NavQueryResult result = await NavMeshQuery.QueryAsync(request, cancellationToken: ct);
 if (!result.Success) { return; }

@@ -4,13 +4,13 @@ using System.Runtime.InteropServices;
 
 namespace PathFindingOverhaul;
 
-internal sealed class EnvironmentEvaluator(HumanAIController ai)
+internal sealed class EnvironmentEvaluator(HumanAIController ai, bool observe = true)
 {
     private EnvironmentProfile? profile;
     internal EnvironmentProfile Profile => profile ??= EnvironmentProfile.For(ai);
     internal float? SampledBurn { get; private set; }
     internal float BurnMultiplier => SampledBurn ??= FireCost.BurnMultiplier(ai.Character);
-    internal readonly CombatCost Combat = CombatCost.For(ai);
+    internal readonly CombatCost Combat = observe ? CombatCost.For(ai) : CombatCost.Peek(ai);
     private List<float>? cutBuffer;
     private Hull? cachedRoom;
     private bool hasContacts;
@@ -22,7 +22,7 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
         if (room != cachedRoom)
         {
             cachedRoom = room;
-            cached = EnvironmentCostWorld.Get(room);
+            cached = observe ? EnvironmentCostWorld.Get(room) : EnvironmentCostWorld.Read(room);
             hasContacts = false;
             foreach (var contact in Combat.Known)
             {
@@ -50,13 +50,22 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai)
     }
 
     // Split at exposure boundaries before integrating. Small fires must not disappear on long edges.
+    internal static bool Unsafe(bool known, float oxygen, float air, bool item) =>
+        known && (oxygen < 30 && air > 0 || item);
+
+    internal bool Unsafe(Hull h) => ai.UnsafeHulls.Contains(h) &&
+        Unsafe(true,h.OxygenPercentage,Profile.Air,HasDangerousItem(h));
+
     internal void Integrate(Hull h, Vector2 from, Vector2 to, float distance, float drySpeed, float swimSpeed, ref RouteCost cost)
     {
         var s = Room(h);
         // Preserve unrelated native unsafe-room reasons (e.g. low air and hazardous items).
-        if (ai.UnsafeHulls.Contains(h) && (h.OxygenPercentage < 30 && Profile.Air > 0 ||
-            HasDangerousItem(h)))
-        { cost.Interaction += 4 * distance / drySpeed; }
+        if (Unsafe(h))
+        {
+            float penalty = 4 * distance / drySpeed;
+            cost.Interaction += penalty;
+            cost.Unsafe += penalty;
+        }
         if (s.Water <= 0 && s.Pressure <= 0 && s.Fires.Count == 0 && !hasContacts)
         { cost.Travel += distance / drySpeed; return; }
         using var timer = new NavigationMetrics.Sample(NavigationMetrics.Evaluation);

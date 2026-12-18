@@ -18,14 +18,14 @@ internal static class LocalDiagnostics
         byte[] grid = [];
         if (NavigationSettings.Environment && actor.AIController is HumanAIController human)
         {
-            var env = new EnvironmentEvaluator(human);
+            var env = new EnvironmentEvaluator(human, observe:false);
             grid = new byte[Columns * Rows * 4];
             static byte Pack(float f) => (byte)Math.Clamp(MathF.Round(f * 8), 0, 255);
             for (int i = 0; i < Columns * Rows; i++)
             {
                 Vector2 at = origin + Offset(i);
                 if (Hull.FindHull(at, actor.CurrentHull) is not { } room) { continue; }
-                var value = env.At(room, EnvironmentCostWorld.Get(room), at - room.WorldPosition);
+                var value = env.At(room, EnvironmentCostWorld.Read(room), at - room.WorldPosition);
                 grid[4 * i] = Pack(value.Flooding); grid[4 * i + 1] = Pack(value.Combat);
                 grid[4 * i + 2] = Pack(value.Fire); grid[4 * i + 3] = Pack(value.Pressure);
             }

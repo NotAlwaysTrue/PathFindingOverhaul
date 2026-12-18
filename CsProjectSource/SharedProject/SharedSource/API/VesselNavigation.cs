@@ -21,13 +21,22 @@ public static class VesselNavigation
     internal static void BindThread() => owner = Environment.CurrentManagedThreadId;
     internal static void Reset() { finder = null; owner = 0; }
     private static bool Valid(Vector2 v) => float.IsFinite(v.LengthSquared()) && Math.Abs(v.X) < 1e8f && Math.Abs(v.Y) < 1e8f;
+    internal static VesselQueryStatus Entry(bool available) =>
+        available ? VesselQueryStatus.Success : VesselQueryStatus.BudgetExceeded;
+    internal static VesselQueryStatus Failure(SteeringPath path) =>
+        Navigator.BudgetExceeded(path) ? VesselQueryStatus.BudgetExceeded : VesselQueryStatus.Unreachable;
+    internal static float ArcMargin(Vector2 initial, Vector2 final, float dt) =>
+        (final - initial).Length() * dt / 8;
+    internal static float Reach(float own, float other, float horizon, float margin) =>
+        2 * Math.Max(own,other) * horizon + margin + 100;
+
     private static VesselQueryStatus Check(Submarine sub, Vector2 target)
     {
         if (owner == 0) { return VesselQueryStatus.NotReady; }
         if (Environment.CurrentManagedThreadId != owner) { return VesselQueryStatus.WrongThread; }
         if (sub == null || sub.Removed || !Valid(target)) { return VesselQueryStatus.InvalidInput; }
         if (!NavigationWorld.Instance.Frozen || Level.Loaded == null) { return VesselQueryStatus.NotReady; }
-        return FrameBudget.Available ? VesselQueryStatus.Success : VesselQueryStatus.BudgetExceeded;
+        return Entry(FrameBudget.Available);
     }
 
     public static VesselRouteResult FindRoute(Submarine vessel, Vector2 destinationWorld)
@@ -39,7 +48,7 @@ public static class VesselNavigation
         var path = Navigator.Find(finder, ConvertUnits.ToSimUnits(vessel.WorldPosition), ConvertUnits.ToSimUnits(destinationWorld),
             null, 0, null, null, null, 0, null, false, "External helm", shape);
         if (path.Unreachable || path.Nodes.Count == 0)
-        { return new(VesselQueryStatus.Unreachable, Array.Empty<Vector2>(), float.PositiveInfinity); }
+        { return new(Failure(path), Array.Empty<Vector2>(), float.PositiveInfinity); }
         return new(status, Array.AsReadOnly(path.Nodes.Select(n => n.WorldPosition).ToArray()), path.Cost);
     }
 
@@ -116,12 +125,13 @@ public static class VesselNavigation
                 }
             }
             if (parts.Count == 0) { return; }
+            float fastest = 0;
             float reach = Math.Max(o.MaxSpeed, ConvertUnits.ToDisplayUnits(sub.Velocity).Length());
-            foreach (var other in Submarine.Loaded)
+            foreach (var other in GameMain.World.BodyList)
             {
-                if (!other.Removed) { reach = Math.Max(reach, ConvertUnits.ToDisplayUnits(other.Velocity).Length()); }
+                if (other.Enabled) { fastest = Math.Max(fastest, ConvertUnits.ToDisplayUnits(other.LinearVelocity).Length()); }
             }
-            var pad = new Vector2(2 * reach * o.Horizon + o.Margin + 100);
+            var pad = new Vector2(Reach(reach, fastest, o.Horizon, o.Margin));
             var box = new AABB(ConvertUnits.ToSimUnits(lo - pad), ConvertUnits.ToSimUnits(hi + pad));
             GameMain.World.QueryAABB(Visit, ref box);
         }
@@ -162,14 +172,16 @@ public static class VesselNavigation
             {
                 Vector2 next = velocity + (target - velocity).ClampLength(options.MaxAcceleration * dt);
                 Vector2 end = offset + (velocity + next) * (0.5f * dt);
+                // A constant acceleration arc deviates from its chord by at most |dv| * dt / 8.
+                float error = ArcMargin(velocity,next,dt);
                 foreach (var o in obstacles)
                 {
                     Vector2 startPos = offset - o.Velocity * (i * dt), endPos = end - o.Velocity * ((i + 1) * dt);
                     foreach (var part in parts)
                     {
                         if (!CollisionFilter.Pair(part.Fixture, o.Fixture) ||
-                            !ExteriorObstacles.SweptBoxIntersects(o.Points, part.Center + startPos, part.Center + endPos, part.Box, out _) ||
-                            !ConvexSweep.Hit(part.Points, o.Points, startPos, endPos, options.Margin, out var hit)) { continue; }
+                            error == 0 && !ExteriorObstacles.SweptBoxIntersects(o.Points, part.Center + startPos, part.Center + endPos, part.Box, out _) ||
+                            !ConvexSweep.Hit(part.Points, o.Points, startPos, endPos, options.Margin + error, out var hit)) { continue; }
                         float time = (i + hit) * dt;
                         if (time >= earliest) { continue; }
                         earliest = time; blocker = o.Fixture.Body.UserData as Entity ?? o.Fixture.UserData as Entity;

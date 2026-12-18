@@ -179,7 +179,7 @@ internal sealed partial class NavigationWorld
         }
         void SeedRoom(Hull hull, Vector2 point)
         {
-            var (face,at) = Geometry(RegionKey.Room(hull), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape));
+            var (face,at) = Geometry(RegionKey.Room(RoomAt(hull,point)), shape).Project(point, hull.Rect.Height, (candidate,_) => candidate.Allows(shape));
             if (face == null || face.Region.RequiresDockingAccess && vesselReachable?.Invoke(face.Island) == false) { return; }
             Seed(face,at,project:false);
         }

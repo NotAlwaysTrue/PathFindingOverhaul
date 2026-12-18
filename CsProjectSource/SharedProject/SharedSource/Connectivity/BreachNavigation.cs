@@ -169,6 +169,7 @@ internal sealed partial class NavigationWorld
             {
                 var center = from.Region.ToWorld(from.Center);
                 foreach (var exit in StaticExits(from,profile,center,center)) { Connect(from,exit); }
+                foreach (var exit in PlatformExits(from,profile)) { Connect(from,exit); }
                 if (index.Faces.TryGetValue(from,out var exits))
                 {
                     foreach (var exit in exits) { Connect(from,exit); }

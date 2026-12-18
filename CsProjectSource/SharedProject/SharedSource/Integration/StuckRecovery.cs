@@ -15,9 +15,10 @@ internal static class StuckRecovery
     private static readonly Identifier Message = "pfo.stuck".ToIdentifier();
     private static readonly ConditionalWeakTable<HumanAIController, Attempt> attempts = new();
 
-    private sealed class Attempt
+    internal sealed class Attempt
     {
         internal ISpatialEntity? Target;
+        internal AIObjectiveGoTo? Objective;
         internal Submarine? Frame;
         internal Vector2 Anchor;
         internal Vector2? StillPosition;
@@ -30,6 +31,23 @@ internal static class StuckRecovery
         internal int Count;
         internal double ReleaseAt;
         internal double LastUpdate;
+        internal void Track(AIObjectiveGoTo move, ISpatialEntity target, Submarine? frame,
+            Vector2 position, Vector2 offset, double now)
+        {
+            if (Objective != move || Target != target || Frame != frame || now - LastUpdate > 1 ||
+                offset.LengthSquared() > Radius * Radius)
+            {
+                Objective = move;
+                Target = target;
+                Frame = frame;
+                Anchor = position;
+                Count = 0;
+                StillPosition = null;
+                PauseAt = null;
+                ReleaseAt = 0;
+            }
+            LastUpdate = now;
+        }
     }
 
     internal static void Clear() => attempts.Clear();
@@ -126,17 +144,7 @@ internal static class StuckRecovery
             offset.Y = Math.Min(0,offset.Y + AgentShape.StandingHeight(actor.AnimController));
         }
         double interval = now - state.LastUpdate;
-        if (state.Target != target || state.Frame != actor.Submarine || interval > 1 ||
-            offset.LengthSquared() > Radius * Radius)
-        {
-            state.Target = target;
-            state.Frame = actor.Submarine;
-            state.Anchor = position;
-            state.Count = 0;
-            state.StillPosition = null;
-            if (state.ReleaseAt > 0) { state.ReleaseAt = now; }
-        }
-        state.LastUpdate = now;
+        state.Track(move,target,actor.Submarine,position,offset,now);
 
         // A partial route can end next to the bot even when the GoTo target
         // is far away. Recheck during recovery, including while awaiting help.

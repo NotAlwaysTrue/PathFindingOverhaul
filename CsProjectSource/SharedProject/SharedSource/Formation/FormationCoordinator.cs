@@ -24,11 +24,15 @@ internal static class FormationCoordinator
 
     // Keep an existing pursuit slot across brief target selection gaps. Guide
     // still requires a live matching intent before it will steer the animal.
+    internal static bool Grace(FormationSlot slot,double now,CharacterTeamType team) =>
+        slot.Key.Kind == FormationKind.Pursuit && slot.PursuitUntil > now && slot.Key.Team == team;
+    internal static bool Keep(float danger) => danger <= 0;
+    internal static float Score(float distance,float danger) => distance + (10000 + distance) * danger;
+
     private static FormationGroup? GroupFor(Character actor)
     {
         if (actor.AIController is EnemyAIController { State: AIState.Idle } enemy &&
-            slots.TryGetValue(actor, out var old) && old.Key.Kind == FormationKind.Pursuit &&
-            old.PursuitUntil > Timing.TotalTime && old.Key.Team == actor.TeamID &&
+            slots.TryGetValue(actor, out var old) && Grace(old,Timing.TotalTime,actor.TeamID) &&
             old.Key.Target is not Character { IsDead: true } &&
             (enemy.SelectedAiTarget == null || enemy.SelectedAiTarget.Entity == old.Key.Target))
         { return old.Key; }
@@ -54,6 +58,10 @@ internal static class FormationCoordinator
         if (Timing.TotalTime < next) { return; }
         using var sample = new NavigationMetrics.Sample(NavigationMetrics.Formation);
         next = Timing.TotalTime + RefreshInterval;
+        foreach (var actor in slots.Keys)
+        {
+            if (!snapshot.Agents.ContainsKey(actor)) { slots.Remove(actor); }
+        }
         foreach (var group in groups.Values) { group.Members.Clear(); }
         foreach (var m in snapshot.Agents.Values)
         {
@@ -74,7 +82,7 @@ internal static class FormationCoordinator
             {
                 if (slots.TryGetValue(m.Actor, out var old) && old.Key == key &&
                     old.Index < group.Slots.Count && !group.Used.Contains(old.Index) &&
-                    Reachable(m, group.Slots[old.Index]))
+                    Reachable(m, group.Slots[old.Index]) && !Dangerous(m, group.Slots[old.Index]))
                 {
                     group.Used.Add(old.Index);
                     slots[m.Actor] = Assign(key, m, old.Index, group.Slots[old.Index]);
@@ -95,7 +103,7 @@ internal static class FormationCoordinator
                     float distance = Vector2.DistanceSquared(p, m.Position);
                     if (distance >= score) { continue; }
                     if (env != null && m.Actor.CurrentHull is Hull h)
-                    { distance *= 1 + env.At(h, EnvironmentCostWorld.Get(h), p - h.WorldPosition).Total; }
+                    { distance = Score(distance,env.At(h, EnvironmentCostWorld.Get(h), p - h.WorldPosition).Total); }
                     if (distance >= score || !Reachable(m, p)) { continue; }
                     best = i; score = distance;
                 }
@@ -105,6 +113,11 @@ internal static class FormationCoordinator
             }
         }
     }
+
+    private static bool Dangerous(AvoidanceAgent member, Vector2 point) =>
+        NavigationSettings.Environment && member.Actor.CurrentHull is Hull room &&
+        member.Actor.AIController is HumanAIController human &&
+        !Keep(new EnvironmentEvaluator(human).At(room,EnvironmentCostWorld.Get(room),point - room.WorldPosition).Total);
 
     private static bool Reachable(AvoidanceAgent m, Vector2 point) =>
         BoundaryConstraints.Fits(m.Actor, AgentShape.ForCharacter(m.Actor.AIController), m.Position, point);

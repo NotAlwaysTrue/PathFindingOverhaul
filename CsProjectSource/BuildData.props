@@ -3,6 +3,7 @@
     <!-- 
     IMPORTANT: Don't make use of special (ie: spaces / : ; , \ < > ?) (periods "." are good) and non-english characters in the ModName.
      -->    
+    <Version>2.0.0</Version>
     <ModName>PathFindingOverhaul</ModName>
     <RepositoryURL></RepositoryURL>
 

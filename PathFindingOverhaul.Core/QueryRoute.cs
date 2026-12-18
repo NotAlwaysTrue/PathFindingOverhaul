@@ -1,15 +1,17 @@
-using Microsoft.Xna.Framework;
+using System.Numerics;
 
 namespace PathFindingOverhaul;
 
 internal sealed partial class QueryKernel
 {
     private readonly record struct Step(Location At, NavAction Action, NavInteraction? Operation = null);
-    private readonly record struct Visit(Location At, int Previous, float Cost, int First, int Count);
+    private readonly record struct Visit(Location At, int Previous, float Cost, int First, int Count, long Entry);
     // Store accepted transitions contiguously. The worker reuses this buffer across searches.
+    private readonly Dictionary<int,QLink> crossed = [];
+    private readonly List<(int Node,QLink Link)> crossings = [];
     private readonly List<Step> transitions = [];
     private readonly List<Visit> visits = [];
-    private readonly Dictionary<(int,NavAction),int> best = [];
+    private readonly Dictionary<(int,NavAction,long),int> best = [];
     private readonly PriorityQueue<int,(float,int)> frontier = new();
     private readonly List<int> reverse = [];
     private readonly List<Step> steps = [];
@@ -17,6 +19,8 @@ internal sealed partial class QueryKernel
 
     private void ClearSearch()
     {
+        crossed.Clear();
+        crossings.Clear();
         doorVisit = -1;
         breakingDoors = false;
         best.Clear();
@@ -50,11 +54,13 @@ internal sealed partial class QueryKernel
         for (int i = reverse.Count-1; i >= 0; i--)
         {
             var visit = visits[reverse[i]];
+            if (request.KeepRoute && crossed.TryGetValue(reverse[i],out var link))
+                crossings.Add((path.Count+visit.Count-1,link));
             for (int j = 0; j < visit.Count; j++) { Append(transitions[visit.First+j]); }
         }
     }
 
-    private bool Route(Location from,Location to,bool straight,bool collectDoors = false)
+    private async ValueTask<bool> Route(Location from,Location to,bool straight,bool collectDoors = false)
     {
         ClearSearch();
         breakingDoors = collectDoors;
@@ -68,17 +74,18 @@ internal sealed partial class QueryKernel
         {
             if (Clear(source,from.Point,to.Point,Box(from.Mode))) { Append(new(to,to.Mode)); return true; }
             if (straight) { return false; }
-            if (SeaRoute(from,to)) { return true; }
+            if (await SeaRoute(from,to).ConfigureAwait(false)) { return true; }
+            reverse.Clear();
+            steps.Clear();
         }
-        visits.Add(new(from,-1,0,0,0));
+        visits.Add(new(from,-1,0,0,0,-1));
         frontier.Enqueue(0,(0,0));
-        best.Add((from.Face,from.Mode),0);
         while (frontier.TryDequeue(out int index,out _))
         {
-            Check(true);
+            await Expand().ConfigureAwait(false);
             var current = visits[index];
             var at = current.At;
-            if (best[(at.Face,at.Mode)] != index) { continue; }
+            if (Best(at,current.Entry) != index) { continue; }
             var face = world.Face(at.Face);
             var lowGoal = to.Point + Rise(target,NavAction.Crouch) - Rise(target,to.Mode);
             bool standAtGoal = !straight && at.Face == to.Face && at.Mode == NavAction.Crouch &&
@@ -94,9 +101,12 @@ internal sealed partial class QueryKernel
                 Smooth();
                 return true;
             }
-            foreach (var e in face.Links) { Explore(index,current,e,from,to,straight); }
+            // Each directed portal has a stable ordinal within this immutable snapshot.
+            // Revisiting it with a slightly different floating-point intercept is not a new state.
+            long entry = (long)at.Face << 32;
+            foreach (var e in face.Links) { await Explore(index,current,e,entry++,from,to,straight).ConfigureAwait(false); }
             if (world.Extra.TryGetValue(at.Face,out var extra))
-            { foreach (var e in extra) { Explore(index,current,e,from,to,straight); } }
+            { foreach (var e in extra) { await Explore(index,current,e,entry++,from,to,straight).ConfigureAwait(false); } }
             if (profile.CanCrouch && !Vessel && !straight &&
                 Mode(face,at.Point,at.Mode != NavAction.Crouch) is { } other && other != at.Mode)
             {
@@ -105,7 +115,7 @@ internal sealed partial class QueryKernel
                 {
                     steps.Clear();
                     steps.Add(new(new(at.Face,p,other),other));
-                    Enqueue(index,current,to);
+                    Enqueue(index,current,to,current.Entry);
                 }
             }
         }
@@ -114,11 +124,11 @@ internal sealed partial class QueryKernel
 
     private void Smooth()
     {
-        int n = 1;
+        int n = 1, nextCrossing = 0;
         for (int i = 1; i < path.Count; i++)
         {
             var next = path[i];
-            while (n >= 2)
+            while (n >= 2 && (nextCrossing == 0 || crossings[nextCrossing-1].Node < n-1))
             {
                 var prev = path[n-1];
                 var a = path[n-2];
@@ -132,6 +142,11 @@ internal sealed partial class QueryKernel
                 else if (prev.Action is NavAction.Walk or NavAction.Crouch || !world.Face(visits[0].At.Face).Sea ||
                     !Clear(world.Face(visits[0].At.Face),a.Position,next.Position,Box(prev.Action))) { break; }
                 n--;
+            }
+            if (nextCrossing < crossings.Count && crossings[nextCrossing].Node == i)
+            {
+                crossings[nextCrossing] = (n,crossings[nextCrossing].Link);
+                nextCrossing++;
             }
             path[n] = next with { Cost = path[n-1].Cost + Vector2.Distance(path[n-1].Position,next.Position) };
             n++;
@@ -149,15 +164,44 @@ internal sealed partial class QueryKernel
         }
     }
 
-    private void Explore(int index,Visit current,QLink edge,Location from,Location to,bool straight)
+    private ValueTask Explore(int index,Visit current,QLink edge,long entry,Location from,Location to,bool straight)
     {
-        var dest = world.Face(edge.To);
-        if (!Visible(dest)) { return; }
-        if (!Cross(current.At,edge,from.Point,to.Point,straight,out _,out _)) { return; }
-        Enqueue(index,current,to);
+        if (!Visible(world.Face(edge.To))) return default;
+        var crossing = Cross(current.At,edge,from.Point,to.Point,straight);
+        if (!crossing.IsCompletedSuccessfully) return ResumeCross(crossing,index,current,edge,entry,to);
+        if (crossing.Result) AcceptCross(index,current,edge,entry,to);
+        return default;
     }
 
-    private void Enqueue(int index,Visit current,Location to)
+    private async ValueTask ResumeCross(ValueTask<bool> crossing,int index,Visit current,QLink edge,long entry,Location to)
+    {
+        if (await crossing.ConfigureAwait(false)) AcceptCross(index,current,edge,entry,to);
+    }
+
+    private void AcceptCross(int index,Visit current,QLink edge,long entry,Location to)
+    {
+        int before = visits.Count;
+        Enqueue(index,current,to,entry);
+        if (request.KeepRoute && before < visits.Count && (edge.Gate != null || edge.Action != null))
+            crossed[before] = edge;
+    }
+
+    // Small searches avoid hashing a point for every relaxation. Preserve the same
+    // (face, posture, incoming portal) labels when switching to the indexed frontier.
+    private const int SmallFrontier = 8;
+    private int Best(Location at,long entry)
+    {
+        if (visits.Count > SmallFrontier && best.TryGetValue((at.Face,at.Mode,entry),out int found))
+            return found;
+        for (int i = Math.Min(visits.Count,SmallFrontier)-1; i >= 0; i--)
+        {
+            if (visits[i].Entry == entry && visits[i].At.Mode == at.Mode && visits[i].At.Face == at.Face && (i == 0 || transitions[visits[i].First + visits[i].Count - 1].Action != NavAction.BreakDoor))
+                return i;
+        }
+        return -1;
+    }
+
+    private void Enqueue(int index,Visit current,Location to,long entry)
     {
         float cost = current.Cost;
         Vector2 p = current.At.Point;
@@ -174,37 +218,40 @@ internal sealed partial class QueryKernel
         }
         else
         {
-            var key = (at.Face,at.Mode);
-            if (best.TryGetValue(key,out int old) && visits[old].Cost <= cost+0.001f) { return; }
-            best[key] = visits.Count;
+            int old = Best(at,entry);
+            if (old >= 0 && visits[old].Cost <= cost+0.001f) { return; }
+            if (visits.Count >= SmallFrontier)
+                best[(at.Face,at.Mode,entry)] = visits.Count;
             frontier.Enqueue(visits.Count,(cost+Vector2.Distance(p,to.Point),visits.Count));
         }
-        visits.Add(new(at,index,cost,transitions.Count,steps.Count));
+        visits.Add(new(at,index,cost,transitions.Count,steps.Count,entry));
         transitions.AddRange(steps);
     }
 
-    private Portal Span(QFace face,QLink edge,NavAction mode)
+    private QPortal Span(QFace face,QLink edge,NavAction mode)
     {
         if (edge.World) { return edge.Span; }
         var pose = world.Poses[face.Part];
-        return new Portal(pose.World(edge.Span.A),pose.World(edge.Span.B)).Offset(Rise(face,mode));
+        return new QPortal(pose.World(edge.Span.A),pose.World(edge.Span.B)).Offset(Rise(face,mode));
     }
 
-    private static bool OnLine(Portal span,Vector2 from,Vector2 to,out Vector2 p)
+    private static bool OnLine(QPortal span,Vector2 from,Vector2 to,out Vector2 p)
     {
         if (span.TryIntersect(from,to,out p)) { return true; }
-        p = MeshMath.Closest(from,to,span.A);
+        p = QueryGeometry.Closest(from,to,span.A);
         if (Vector2.DistanceSquared(span.A,p) <= 0.01f) { return true; }
-        p = MeshMath.Closest(from,to,span.B);
+        p = QueryGeometry.Closest(from,to,span.B);
         if (Vector2.DistanceSquared(span.B,p) <= 0.01f) { return true; }
-        p = MeshMath.Closest(span.A,span.B,from);
+        p = QueryGeometry.Closest(span.A,span.B,from);
         if (Vector2.DistanceSquared(from,p) <= 0.01f) { return true; }
-        p = MeshMath.Closest(span.A,span.B,to);
+        p = QueryGeometry.Closest(span.A,span.B,to);
         return Vector2.DistanceSquared(to,p) <= 0.01f;
     }
 
-    private bool Cross(Location at,QLink edge,Vector2 start,Vector2 goal,bool straight,
-        out NavInteraction? operation,out NavAction action)
+    private NavInteraction? operation;
+    private NavAction action;
+    private NavInteraction lastOperation;
+    private ValueTask<bool> Cross(Location at,QLink edge,Vector2 start,Vector2 goal,bool straight)
     {
         steps.Clear();
         operation = null;
@@ -221,14 +268,15 @@ internal sealed partial class QueryKernel
         if (edge.Gate is ushort key)
         {
             if (!world.Gates.TryGetValue(key,out var gate) || !gate.Enabled ||
-                gate.PassageId == request.ExcludedPassageId) { return false; }
+                Excluded(gate.PassageId)) { return new(false); }
+            gate = Clearance(gate,false);
             var original = span;
             if (!Clip(ref span,gate,box) || straight && !OnLine(span,at.Point,goal,out _))
             {
-                if (!profile.CanInteract || edge.ArrivalGate != null || gate.Stack is not { } planned) { return false; }
+                if (!profile.CanInteract || edge.ArrivalGate != null || gate.Stack is not { } planned) { return new(false); }
                 span = original;
-                if (!Clip(ref span,gate with { ExtraBelow = planned.Below, ExtraAbove = planned.Above },box))
-                { return false; }
+                if (!Clip(ref span,Clearance(gate,true),box))
+                { return new(false); }
                 stack = planned;
                 stackCenter = gate.Center.Y;
             }
@@ -237,68 +285,104 @@ internal sealed partial class QueryKernel
             {
                 var peer = span.Offset(delta);
                 if (!world.Gates.TryGetValue(other,out var remote) || !remote.Enabled ||
-                    remote.PassageId == request.ExcludedPassageId || !Clip(ref peer,remote,box)) { return false; }
+                    Excluded(remote.PassageId) || !Clip(ref peer,Clearance(remote,false),box)) { return new(false); }
                 span = peer.Offset(-delta);
                 if (!remote.Open) { arrivalDoor = remote; }
             }
+        }
+        if (edge.MiddleGate is ushort middle)
+        {
+            if (!world.Gates.TryGetValue(middle,out var opening) || !opening.Enabled || !opening.Open ||
+                Excluded(opening.PassageId) || !Clip(ref span,opening,box)) return new(false);
         }
         Vector2 via = span.Middle;
         if (straight)
         {
             if (!OnLine(span,at.Point,goal,out via) ||
-                Vector2.DistanceSquared(via+delta,MeshMath.Closest(via,goal,via+delta)) > 0.01f) { return false; }
+                Vector2.DistanceSquared(via+delta,QueryGeometry.Closest(via,goal,via+delta)) > 0.01f) { return new(false); }
         }
         else if (OnLine(span,at.Point,goal,out var hit)) { via = hit; }
         var land = via+delta;
         if (Mode(dest,land,at.Mode == NavAction.Crouch) is not { } mode)
         {
-            if (at.Mode != NavAction.Crouch || Mode(dest,land) is not { } fallback) { return false; }
+            if (at.Mode != NavAction.Crouch || Mode(dest,land) is not { } fallback) { return new(false); }
             mode = fallback;
         }
         var otherBox = Box(mode);
         bool Connected(Vector2 p)
         {
             var q = p+delta;
-            if (!Clear(face,at.Point,p,box) || !Clear(dest,q,q,otherBox)) { return false; }
+            if (Mode(dest,q,mode == NavAction.Crouch) != mode || !Clear(face,at.Point,p,box) || !Clear(dest,q,q,otherBox)) { return false; }
+            if (p == q) { return true; } // Both endpoint checks above already cover a zero-length seam.
             if (face.Sea != dest.Sea && edge.Gate != null)
             { return Clear(face.Sea ? dest : face,p,q,box); }
             return Clear(face,p,q,box) && Clear(dest,p,q,otherBox);
         }
         if (!Connected(via))
         {
-            if (straight || span.A == span.B) { return false; }
+            if (straight || span.A == span.B) { return new(false); }
             bool valid = false;
             for (int i = 0; i <= 12; i++)
             {
                 var p = Vector2.Lerp(span.A,span.B,i/12f);
                 if (Connected(p)) { via = p; land = p+delta; valid = true; break; }
             }
-            if (!valid) { return false; }
+            if (!valid) { return new(false); }
         }
+        if (arrivalDoor == null && stack == null)
+        {
+            if (door is not { } single) return new(FinishCross(at,edge,via,land,mode,null));
+            var pending = Operate(at,single,via,start,straight);
+            if (!pending.IsCompletedSuccessfully)
+                return ResumeDoor(pending,at,edge,via,land,mode,single);
+            return new(CompleteDoor(pending.Result,at,single,via) && FinishCross(at,edge,via,land,mode,null));
+        }
+        return OperateCross(at,edge,start,straight,via,land,mode,door,arrivalDoor,stack,stackCenter);
+    }
+
+    private async ValueTask<bool> ResumeDoor(ValueTask<bool> pending,Location at,QLink edge,
+        Vector2 via,Vector2 land,NavAction mode,QGate gate) =>
+        CompleteDoor(await pending.ConfigureAwait(false),at,gate,via) && FinishCross(at,edge,via,land,mode,null);
+
+    private bool CompleteDoor(bool reached,Location at,QGate gate,Vector2 via)
+    {
+        if (!reached) return BreakDoor(at,gate,via);
+        operation = lastOperation;
+        if (steps.Count == 0)
+            steps.Add(new(at with { Point = lastOperation.Position },NavAction.Door,lastOperation));
+        return true;
+    }
+
+    private async ValueTask<bool> OperateCross(Location at,QLink edge,Vector2 start,bool straight,
+        Vector2 via,Vector2 land,NavAction mode,QGate? door,QGate? arrivalDoor,QStack? stack,float stackCenter)
+    {
         // Prefer the passage side of the receiving hatch. With the departure
         // hatch open, a short passage or a wired button can require operating
         // the receiving hatch from the source room before entering the dock.
         NavInteraction? afterExit = null;
         if (arrivalDoor is { } arrival)
         {
-            if (Operate(new(edge.To,via,mode),arrival,land,via,true,out var remoteOp,inPassage:true))
-            { afterExit = remoteOp; }
+            if (await Operate(new(edge.To,via,mode),arrival,land,via,true,inPassage:true).ConfigureAwait(false))
+            { afterExit = lastOperation; }
             else if (door == null) { door = arrival; }
             else { return false; }
         }
         if (stack != null)
         {
-            if (!OperateStack(at,door,stack,via.Y-stackCenter,via,start,straight,out operation)) { return false; }
+            if (!await OperateStack(at,door,stack,via.Y-stackCenter,via,start,straight).ConfigureAwait(false)) { return false; }
         }
         else if (door is { } closed)
         {
-            if (Operate(at,closed,via,start,straight,out var op))
-            {
-                operation = op;
-                if (steps.Count == 0) { steps.Add(new(at with { Point = op.Position },NavAction.Door,op)); }
-            }
-            else if (!BreakDoor(at,closed,via)) { return false; }
+            if (!CompleteDoor(await Operate(at,closed,via,start,straight).ConfigureAwait(false),at,closed,via))
+                return false;
         }
+        return FinishCross(at,edge,via,land,mode,afterExit);
+    }
+
+    private bool FinishCross(Location at,QLink edge,Vector2 via,Vector2 land,NavAction mode,NavInteraction? afterExit)
+    {
+        var face = world.Face(at.Face);
+        var dest = world.Face(edge.To);
         if (steps.Count > 0 && steps[^1].Action == NavAction.BreakDoor) { return true; }
         if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
         if (afterExit is { } peerOp)
@@ -319,7 +403,28 @@ internal sealed partial class QueryKernel
         return true;
     }
 
-    private static bool Clip(ref Portal span,QGate gate,NavBounds box)
+    private QGate Clearance(QGate gate,bool planned)
+    {
+        if (gate.Stack is not { } stack) return gate;
+        if (stack.Sections == null)
+            return planned ? gate with { ExtraBelow = stack.Below, ExtraAbove = stack.Above } : gate;
+        float half = gate.Size/2, lo = -half, hi = half;
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var part in stack.Sections)
+            {
+                if (part.Bottom > hi || part.Top < lo || !world.Gates.TryGetValue(part.Gate,out var neighbor) ||
+                    !neighbor.Enabled || Excluded(neighbor.PassageId) || (!planned && !neighbor.Open)) continue;
+                if (part.Bottom < lo) { lo = part.Bottom; changed = true; }
+                if (part.Top > hi) { hi = part.Top; changed = true; }
+            }
+        } while (changed);
+        return gate with { ExtraBelow = (int)(-half-lo), ExtraAbove = (int)(hi-half) };
+    }
+
+    private static bool Clip(ref QPortal span,QGate gate,NavBounds box)
     {
         float half = gate.Size/2;
         var axis = gate.Horizontal ? Vector2.UnitY : Vector2.UnitX;

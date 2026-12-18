@@ -11,7 +11,7 @@ internal readonly record struct EnvironmentCost(float Flooding, float Combat, fl
 
 internal struct RouteCost
 {
-    internal float Travel, Interaction;
+    internal float Travel, Interaction, Unsafe;
     internal EnvironmentCost Environment;
     internal readonly float Total => Travel + Interaction + Environment.Total;
     internal readonly string Describe() =>

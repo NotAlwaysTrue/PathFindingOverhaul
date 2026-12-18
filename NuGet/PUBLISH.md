@@ -21,9 +21,9 @@ Only the publish job can request the short-lived API key via [NuGet Trusted Publ
 
 ## Run a release
 
-1. Check `PackageVersion` in [the package project](PathFindingOverhaul.ReferenceAssemblies.csproj) and update the [package README](README.md). Keep the version equal to `modversion` in `filelist.xml`. Confirm the package owner, license terms and the availability of the intended version on nuget.org. No license is declared in the project.
+1. Check `PackageVersion` in [the package project](PathFindingOverhaul.ReferenceAssemblies.csproj) and update the [package README](README.md). Match the numeric portion of the package version to `modversion` in `filelist.xml`. For example, package `2.0.0-preview` targets mod `2.0.0`. Confirm the package owner, license terms and the availability of the intended version on nuget.org. No license is declared in the project.
 2. Select **Actions > NuGet reference assemblies > Run workflow**. Leave `publish_version` empty for a build-only run. Download the `reference-package` artifact and compare its SHA-256 with the run summary if testing locally.
-3. To publish, run the workflow on `main` and enter the exact `PackageVersion` without a leading `v`. This run rebuilds from source, compares all six DLLs with the compiler outputs and verifies the artifact checksum before uploading. A version mismatch or duplicate push fails the run. Pushes, tags and releases never start the workflow.
+3. To publish, run the workflow on `main` and enter the exact `PackageVersion` without a leading `v`. This run rebuilds from source, compares the six game references and the Core reference with the compiler outputs and verifies the artifact checksum before uploading. A version mismatch or duplicate push fails the run. Pushes, tags and releases never start the workflow.
 4. After indexing, restore the version shown in the [package README](README.md) from nuget.org in a plugin that directly references PFO. Build it for both Client and Server. AdvancedAIFramework binds PFO at runtime and its template needs no PFO package reference.
 
 For a local build with the same checks, run `./NuGet/Pack.ps1` in PowerShell 7. The package stays in `bin/Packages`. Local builds never upload files.
