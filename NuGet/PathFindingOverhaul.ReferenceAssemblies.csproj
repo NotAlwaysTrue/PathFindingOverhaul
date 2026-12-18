@@ -11,6 +11,7 @@
     <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IncludeBuildOutput>false</IncludeBuildOutput>
     <EnableDefaultItems>false</EnableDefaultItems>
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackModReferences</TargetsForTfmSpecificContentInPackage>
@@ -19,6 +20,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <None Include="../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../Content/Clipper2-License.txt;../Content/RVO2-CS-LICENSE.txt" Pack="true" PackagePath="licenses/" />
     <ModPlatform Include="Windows;Linux;Mac" />
     <ProjectReference Include="@(ModPlatform->'../CsProjectSource/ClientProject/%(Identity)Client.csproj');@(ModPlatform->'../CsProjectSource/ServerProject/%(Identity)Server.csproj')"
                       ReferenceOutputAssembly="false" PrivateAssets="all" />
