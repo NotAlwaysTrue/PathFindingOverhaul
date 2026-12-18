@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <Version>2.0.0</Version>
-    <PackageVersion>2.0.0-preview</PackageVersion>
+    <PackageVersion>2.0.0</PackageVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Description>Game-independent navigation snapshots and path queries.</Description>
