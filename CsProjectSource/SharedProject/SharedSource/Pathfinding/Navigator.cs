@@ -24,6 +24,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal Gap? BlockedStack { get; init; }
     internal WallApproach? BlockedWall { get; set; }
     internal ExteriorApproach? BlockedExterior { get; set; }
+    internal ObstacleTool? ApproachTool { get; set; }
     internal bool IsApproach => blockedDoor != null || BlockedWall != null || BlockedExterior != null;
     internal bool HasContinuation { get; init; }
     // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
@@ -322,7 +323,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 current.Top != shape.Top || current.Bottom != shape.Bottom) { return false; }
         }
         if (path.CurrentNode is WayPoint at && at.CurrentHull == null &&
-            !(BlockedExterior is { } contact && shape.Actor is { } swimmer && contact.InReach(swimmer)))
+            !(BlockedExterior is { } contact && shape.Actor is { } swimmer && contact.HasLine(swimmer) &&
+                ApproachTool?.HasReach(swimmer,this) == true))
         {
             var pos = shape.Actor?.WorldPosition ?? shape.Vessel?.WorldPosition;
             if (pos.HasValue && ExteriorObstacles.SegmentBlocked(PathViews.RegionOf(at),pos.Value,at.WorldPosition,shape)) { return false; }

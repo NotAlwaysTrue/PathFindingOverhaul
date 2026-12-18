@@ -169,12 +169,12 @@ A successful partial result has `IsPartial = true` and exactly one `DestructionT
 
 The settings below govern built-in crew behavior. External callers choose their own allowed targets on each request. If an automatic door opens or an obstacle disappears, submit a new query after the change reaches a later snapshot.
 
-In 1.1.9 the built-in crew AI can wait for a door, recheck the route and use a carried cutter when no route is available. This can damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
+The built-in crew AI can wait for a door, recheck the route and use carried equipment when no route is available. Tools and melee weapons share first priority, followed by loaded ranged weapons and finally explosives. Crew prefer removing a weld when possible. Range depends on the selected equipment and ammunition. Crew check the line of fire and avoid using explosives when someone is within the estimated blast area. Shots and blasts can still damage the crew's own submarine and consume supplies. These settings require **NavMesh Pathfinding** and **Crew AI Improvements**. They take effect at round start. In multiplayer the server owner or a client with `ManageSettings` can change them in the lobby.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | Crew Can Break Doors and Walls (`PathFindingRework.ClearObstacles`) | On | Allows bots to clear blocking doors, walls, ice and destructible objects. |
-| Maximum Obstacle Breaking Time (`PathFindingRework.ObstacleBreakSeconds`) | 20 seconds | Accepts 1–120 seconds per obstacle and task. The timer starts with the first damage. Door waiting time is excluded and all sections of one wall share the limit. |
+| Maximum Obstacle Breaking Time (`PathFindingRework.ObstacleBreakSeconds`) | 60 seconds | Accepts 1–60 seconds of active work per obstacle and task. Aiming, swinging and reloading count. Travel, door waiting and path refreshes are excluded. Switching equipment or widening the same breach shares the remaining time. |
 
 ## Sessions and scheduling
 

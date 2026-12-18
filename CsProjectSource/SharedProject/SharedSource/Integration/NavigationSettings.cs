@@ -90,10 +90,10 @@ internal static class NavigationSettings
     private static readonly Feature crew = new("Crew", "Crew AI Improvements",
         "Improve outdoor tasks, reactor selection and repair positions. Stuck crew call for help and try ragdolling to get free.");
     private static readonly Feature clearObstacles = new("ClearObstacles", "Crew Can Break Doors and Walls",
-        "With Crew AI Improvements enabled, bots may use a carried cutter and its supplies to clear blocking doors, walls, ice and breakable objects when no route is found. This includes their own submarine.");
-    private static readonly NumberSetting breakTime = new("ObstacleBreakSeconds", 20, 1, 120,
+        "With Crew AI Improvements enabled, bots may use carried tools or melee weapons, then ranged weapons, then explosives to clear obstructions. This can consume ammunition and damage their own submarine.");
+    private static readonly NumberSetting breakTime = new("ObstacleBreakSeconds", 60, 1, 60,
         "Maximum Obstacle Breaking Time (seconds)",
-        "Allow 1 to 120 seconds per obstacle and task, starting with the first damage. Waiting for a door does not count. All sections of a wall share the same limit." + TimingHint);
+        "Allow 1 to 60 seconds of active work per obstacle and task. Waiting and travel do not count. All tools and sections of a wall share the same limit." + TimingHint);
     private static readonly NumberSetting orderScore = new("OrderScore", 75, -1, 110, "Crew Order Score (-1 to 110)",
         "Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.");
     private static readonly Feature creatures = new("Creatures", "Creature Pathfinding",

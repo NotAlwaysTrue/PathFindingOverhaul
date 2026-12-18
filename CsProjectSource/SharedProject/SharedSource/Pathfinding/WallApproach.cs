@@ -21,19 +21,23 @@ internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vec
         }
     }
 
-    internal bool Intact => Barrier is Item item ? CanCut(item) :
+    internal bool Intact => Barrier is Item item ? CanBreak(item) :
         Barrier is Structure { Removed: false, HasBody: true, Indestructible: false,
             IsPlatform: false, StairDirection: Direction.None, Submarine.GodMode: false, Prefab.MinHealth: <= 0 } wall &&
         Section >= 0 && Section < wall.SectionCount &&
         !wall.Sections[Section].NoPhysicsBody && !wall.SectionBodyDisabled(Section);
 
-    internal static bool CanCut(Item item) => item is { Removed:false, ParentInventory:null,
-        Indestructible:false, InvulnerableToDamage:false, Condition: > 0, Prefab.DamagedByRepairTools:true }
-        && item.Submarine?.GodMode != true;
+    // The public query's cutting capability still only promises a cutter.
+    internal static bool CanCut(Item item) => CanBreak(item) && item.Prefab.DamagedByRepairTools;
+
+    internal static bool CanBreak(Item item) => item is { Removed:false, ParentInventory:null,
+        Indestructible:false, InvulnerableToDamage:false, Condition: > 0 } && item.Submarine?.GodMode != true &&
+        (item.Prefab.DamagedByRepairTools || item.Prefab.DamagedByMeleeWeapons ||
+         item.Prefab.DamagedByProjectiles || item.Prefab.DamagedByExplosions);
 
     private static bool ClearsPassage(Item item, Body body, Character actor)
     {
-        if (!CanCut(item) || !item.IsInteractable(actor) || !ClearsOnBreak(item,body)) { return false; }
+        if (!CanBreak(item) || !item.IsInteractable(actor) || !ClearsOnBreak(item,body)) { return false; }
         if (item.GetComponent<SelectiveColliderComponent>() is { } gate && gate.collider?.FarseerBody == body)
         { return gate.ColliderEnabled && gate.ShouldBlockCharacter(actor); }
         return true;
@@ -67,11 +71,10 @@ internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vec
         return body?.UserData as Structure;
     }
 
-    internal bool InReach(Character actor)
+    internal bool HasLine(Character actor)
     {
         var from = actor.WorldPosition - Barrier.Submarine.Position;
-        return Vector2.DistanceSquared(from,LocalPoint) <= 130 * 130 &&
-            FirstWall(from,LocalPoint,actor) == Barrier &&
+        return FirstWall(from,LocalPoint,actor) == Barrier &&
             (Barrier is not Structure wall ||
                 wall.FindSectionIndex(ConvertUnits.ToDisplayUnits(Submarine.LastPickedPosition)) == Section);
     }
@@ -150,7 +153,6 @@ internal static partial class Navigator
             var key = room != null ? RegionKey.Room(room) : world.OpenWaterKey(point,shape,sub);
             return world.Geometry(key,shape).ProjectFor(shape,point,80,
                 (face,p) => Vector2.Dot(p-sub.Position-surface,side) > 0 &&
-                    Vector2.DistanceSquared(p-sub.Position,contact) < 110*110 &&
                     !ExteriorObstacles.SegmentBlocked(key,p,p,shape) &&
                     policy.AllowsApproach(face.Region,p));
         }

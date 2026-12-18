@@ -195,6 +195,16 @@ internal sealed partial class NavigationWorld
             if (exit.Gap is not Gap gap || !Usable(gap,width,shape)) { continue; }
             var entry = face.Region.ToWorld(exit.Via);
             var landing = exit.To.Region.ToWorld(exit.Landing);
+            // The cached sweep tests the projected center. When walking
+            // between decks the higher floor can force the head into a
+            // remaining section. Check live water levels on both sides.
+            if (gap is { IsHorizontal:true, IsRoomToRoom:true, Submarine: { } sub } &&
+                shape.Walk && shape.WalkOffset > 0)
+            {
+                var height = Math.Max(face.Region.BreachCenterY(entry,shape),exit.To.Region.BreachCenterY(landing,shape));
+                if (height > Math.Max(entry.Y,landing.Y) + 1 &&
+                    !ExteriorObstacles.BreachClear(sub,new(entry.X,height),new(landing.X,height),shape)) { continue; }
+            }
             // The two meshes move with the submarine, but nearby terrain and other vessels may move relative to it.
             RegionKey exterior = face.Region.Key.Hull == null ? face.Region.Key : exit.To.Region.Key;
             if (exterior.Hull == null && ExteriorObstacles.SegmentBlocked(exterior,entry,landing,shape,gap.Submarine)) { continue; }

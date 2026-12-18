@@ -122,7 +122,7 @@ internal sealed partial class NavigationWorld
     }
 
     internal static bool CanCutSection(Door door, Character actor) =>
-        door.IsFullyClosed && !door.Impassable && WallApproach.CanCut(door.Item) &&
+        door.IsFullyClosed && !door.Impassable && WallApproach.CanBreak(door.Item) &&
         door.Item.IsInteractable(actor) && !ObstacleSteering.AlreadyTried(actor,door.Item);
 
     private static bool OpenSection(Gap gap, Character? actor, bool query, bool cuts) =>

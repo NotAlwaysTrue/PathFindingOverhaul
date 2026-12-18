@@ -22,8 +22,7 @@ internal readonly record struct ExteriorApproach(IDamageable Obstacle, Body Body
             collisionCategory: Physics.CollisionLevel | Physics.CollisionWall,
             customPredicate: f => !f.IsSensor && (f.CollidesWith & Physics.CollisionCharacter) != 0);
 
-    internal bool InReach(Character actor) => Intact && actor.Submarine == null && actor.AnimController.InWater &&
-        Vector2.DistanceSquared(actor.WorldPosition,Contact) <= 120*120 &&
+    internal bool HasLine(Character actor) => Intact && actor.Submarine == null && actor.AnimController.InWater &&
         FirstBody(actor.WorldPosition,Vector2.Lerp(actor.WorldPosition,Contact,1.05f)) == Body;
 }
 
@@ -52,7 +51,9 @@ internal static partial class Navigator
         var obstacle = new ExteriorApproach(blocker,body,contact);
         // At the ice the swimmer's clearance box can overlap the surface.
         // No movement is needed in reach. The full crossing was checked above.
-        var point = obstacle.InReach(actor) ? start : contact + normal*(shape.High.Length()+22);
+        var near = contact + normal*(shape.High.Length()+22);
+        var point = Vector2.DistanceSquared(start,contact) <= Vector2.DistanceSquared(near,contact) &&
+            obstacle.HasLine(actor) ? start : near;
         var tiles = new List<Region>();
         if (point != start && !world.SegmentFits(start,point,shape,tiles)) { return null; }
         var origin = world.Geometry(RegionKey.Ocean(start),shape);

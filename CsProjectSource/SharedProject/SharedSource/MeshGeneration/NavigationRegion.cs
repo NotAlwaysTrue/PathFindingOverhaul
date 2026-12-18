@@ -436,6 +436,26 @@ internal sealed partial class Region
         return false;
     }
 
+    // A ladder can project a breach entry below the height at which the
+    // controller can actually walk off it. Only count decks under the entry.
+    internal float BreachCenterY(Vector2 entry, AgentShape shape)
+    {
+        if (roomGeometry == null || !shape.Walk || shape.WalkOffset <= 0 ||
+            QueryPolicy.BelowWater(this,entry)) { return entry.Y; }
+        var at = ToLocal(entry) - bakeOffset;
+        float lift = 0;
+        for (int i = 0; i < roomGeometry.PhysicalCount; i++)
+        {
+            var (line,_,platform,_) = roomGeometry.Supports[i];
+            if (at.X < line.A.X || at.X > line.B.X || line.B.X <= line.A.X ||
+                platform is { IsDisabled:true } or { Removed:true } ||
+                roomGeometry.Condition(i)?.Carries(shape.Actor) == false) { continue; }
+            float floor = MathHelper.Lerp(line.A.Y,line.B.Y,(at.X-line.A.X)/(line.B.X-line.A.X));
+            if (floor <= at.Y) { lift = Math.Max(lift,floor + shape.WalkOffset - at.Y); }
+        }
+        return entry.Y + lift;
+    }
+
     // Platform spans track the walking band. Recover the actual surface at the
     // collider in submarine coordinates. Climbers hang to one side of the ladder.
     internal float? LadderLanding(float colliderX, float exitY)
