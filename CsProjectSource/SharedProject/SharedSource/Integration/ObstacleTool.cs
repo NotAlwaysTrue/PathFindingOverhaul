@@ -392,7 +392,7 @@ internal sealed class ObstacleTool
     {
         static bool Prefix(MeleeWeapon __instance,Fixture __1, ref bool __result)
         {
-            if (!swings.TryGetValue(__instance,out var swing) || swing.Actor != __instance.User ||
+            if (!NavigationSettings.Crew || !swings.TryGetValue(__instance,out var swing) || swing.Actor != __instance.User ||
                 Matches(swing.Route,__1.Body)) { return true; }
             __result = false;
             return false;
@@ -402,7 +402,10 @@ internal sealed class ObstacleTool
     [HarmonyPatch(typeof(MeleeWeapon),"RestoreCollision")]
     private static class SwingEnd
     {
-        static void Postfix(MeleeWeapon __instance) => swings.Remove(__instance);
+        static void Postfix(MeleeWeapon __instance)
+        {
+            if (NavigationSettings.Crew) { swings.Remove(__instance); }
+        }
     }
 
     private static bool Matches(RouteRecord route,Body body) => route.BlockedWall is { } wall
@@ -418,7 +421,7 @@ internal sealed class ObstacleTool
     {
         static bool Prefix(RepairTool __instance, Character user, Body targetBody)
         {
-            if (current is not { } operation || operation.Tool != __instance || operation.User != user)
+            if (!NavigationSettings.Crew || current is not { } operation || operation.Tool != __instance || operation.User != user)
             { return true; }
             return Matches(operation.Route,targetBody);
         }

@@ -1,6 +1,6 @@
 # PathFindingOverhaul.ReferenceAssemblies
 
-Compile a .NET 8 Barotrauma plugin against [PathFinding Overhaul](https://github.com/NotAlwaysTrue/PathFindingOverhaul). This package contains six target-specific compiler references and the shared PathFindingOverhaul.Core reference for Barotrauma 1.15.38.1.
+Compile a .NET 8 Barotrauma plugin against [PathFinding Overhaul](https://github.com/NotAlwaysTrue/PathFindingOverhaul). This package contains six target-specific compiler references and the shared PathFindingOverhaul.Core reference for Barotrauma 1.15.40.0.
 
 Add the package to your BaroPlugin project's `CsProjectSource/References.props`.
 

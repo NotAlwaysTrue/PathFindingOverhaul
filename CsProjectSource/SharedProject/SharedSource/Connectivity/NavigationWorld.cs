@@ -584,7 +584,19 @@ internal sealed partial class NavigationWorld
                     bool covered = false;
                     foreach (var gap in hull.ConnectedGaps)
                     {
-                        if (!gap.linkedTo.Contains(other) || !CoversSeam(gap,c.Edge,shape)) { continue; }
+                        if (!gap.linkedTo.Contains(other))
+                        {
+                            // A thin third hull can fill the hatch frame while the
+                            // gap links the decks directly. Entering that hull must
+                            // operate the same hatch, even when approaching from below.
+                            if (!FillsHatch(gap,other)) { continue; }
+                            covered = true;
+                            if (Usable(gap,gapWidth,shape,ignoreDoorAccess) &&
+                                ClipOpening(c.Edge,gap,shape,out var entry))
+                            { yield return new(c.To,entry,entry.Middle,gap); }
+                            continue;
+                        }
+                        if (!CoversSeam(gap,c.Edge,shape)) { continue; }
                         covered = true;
                         // A stair can cross a wide open stairwell far from the
                         // center of its Gap. Use the shared part of the opening.
@@ -673,6 +685,17 @@ internal sealed partial class NavigationWorld
         int width = Math.Min(a.Right,b.Right) - Math.Max(a.Left,b.Left);
         int height = Math.Min(a.Y,b.Y) - Math.Max(a.Y-a.Height,b.Y-b.Height);
         return width >= 0 && height >= 0 && (width > 0 || height > 0);
+    }
+
+    internal static bool FillsHatch(Gap gap, Hull room)
+    {
+        if (!gap.IsRoomToRoom || gap.IsHorizontal || gap.ConnectedDoor == null ||
+            gap.Submarine != room.Submarine) { return false; }
+        var opening = gap.Rect;
+        var bounds = room.Rect;
+        return bounds.Y > gap.ConnectedDoor.Item.Position.Y && bounds.Y - bounds.Height < gap.ConnectedDoor.Item.Position.Y &&
+            bounds.Left >= opening.Left && bounds.Right <= opening.Right &&
+            bounds.Y <= opening.Y && bounds.Y - bounds.Height >= opening.Y - opening.Height;
     }
 
     private static bool CoversSeam(Gap gap, Portal edge, AgentShape shape)

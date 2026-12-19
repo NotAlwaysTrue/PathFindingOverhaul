@@ -172,9 +172,9 @@ internal static class LadderRepairRecovery
     [HarmonyPostfix, HarmonyPatch(typeof(AIObjectiveFixLeak), "GetPriority")]
     static void YieldToOtherLeaks(AIObjectiveFixLeak __instance, ref float __result)
     {
-        if (!retries.TryGetValue(__instance,out var retry)) { return; }
+        if (!NavigationSettings.Crew || !retries.TryGetValue(__instance,out var retry)) { return; }
         var actor = __instance.character;
-        if (!NavigationSettings.Crew || !retry.Active(Timing.TotalTimeUnpaused,
+        if (!retry.Active(Timing.TotalTimeUnpaused,
             actor.IsClimbing,actor.AnimController.InWater,__instance.operateObjective != null))
         { retries.Remove(__instance); return; }
         if (Gap.GapList.Any(g => g != __instance.Leak && !g.Removed && g.Open > 0 &&

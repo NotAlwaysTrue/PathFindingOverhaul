@@ -7,7 +7,7 @@ internal readonly record struct FormationGroup(FormationKind Kind, Entity Target
 {
     internal static FormationGroup? For(Character actor)
     {
-        if (actor.AIController is HumanAIController human && actor.AnimController.InWater &&
+        if (NavigationSettings.Crew && actor.AIController is HumanAIController human && actor.AnimController.InWater &&
             human.ObjectiveManager?.CurrentObjective is AIObjectiveGoTo
                 { IsFollowOrder: true, CurrentSubObjective: null, Target: Character leader } &&
             leader is { Removed: false, IsDead: false, Enabled: true, AnimController.InWater: true } &&

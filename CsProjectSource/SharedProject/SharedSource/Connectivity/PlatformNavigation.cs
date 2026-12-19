@@ -58,6 +58,10 @@ internal sealed partial class NavigationWorld
                 var start = Vector2.Lerp(span.A, span.B, (x - span.A.X) / (span.B.X - span.A.X));
                 float bottom = rect.Y - rect.Height + origin.Y;
                 if (start.Y <= bottom || start.Y > rect.Y + origin.Y) { continue; }
+                // At a stair head the tread can support the actor instead of the
+                // platform. DropSteering requires contact with this exact platform
+                // to release it. Leave the stairs and other departure samples usable.
+                if (room.StairsAt(start) != null) { continue; }
                 var end = new Vector2(start.X, bottom);
                 Collect(room, start, end);
                 if (hits.Count == 0 || hits[0].Enter > 0 || hits[0].Face.Has(NavTag.Swim) ||
@@ -160,6 +164,7 @@ internal sealed partial class NavigationWorld
             var seam = new Vector2(at.X, room.Key.Hull!.WorldRect.Y - room.Key.Hull.Rect.Height);
             foreach (var gap in room.Key.Hull.ConnectedGaps)
             {
+                if (FillsHatch(gap,to.Region.Key.Hull!)) { return false; }
                 if (gap.linkedTo.Contains(to.Region.Key.Hull!) && CoversSeam(gap,new(seam,seam),shape) &&
                     !DropAllowed(gap.ConnectedDoor != null,Usable(gap,0,shape),FitsOpening(gap,seam,shape))) { return false; }
             }

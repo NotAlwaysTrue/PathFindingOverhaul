@@ -37,7 +37,7 @@ internal static class CommandObjectivePriority
 
     private static float SelectionScore(AIObjective order)
     {
-        if (!NavigationSettings.Core || order.objectiveManager.ForcedOrder != null || !order.character.IsOnPlayerTeam)
+        if (!NavigationSettings.Crew || order.objectiveManager.ForcedOrder != null || !order.character.IsOnPlayerTeam)
         { return order.Priority; }
         if (!(order.Priority > 0) || order.Abandon || !order.IsAllowed ||
             order is AIObjectiveGoTo { Target: null or Entity { Removed: true } } or
@@ -233,6 +233,7 @@ internal static class GroundPostureSteering
     static void Postfix(HumanAIController __instance)
     {
         if (__instance.SteeringManager is not IndoorsSteeringManager steering ||
+            !NavigationSettings.Crew && !NavigationSettings.FollowingMesh(steering) ||
             __instance.Character is not { IsClimbing: false, CurrentHull: Hull hull,
                 AnimController: HumanoidAnimController { InWater: false } anim } actor) { return; }
         // Simple physics skips the normal swimming -> standing transition.
@@ -325,10 +326,10 @@ internal static class LadderExitSteering
     [HarmonyPostfix]
     static void CheckArrival(AIObjectiveGoTo __instance, ref bool __result)
     {
-        if (!__result) { return; }
+        if (!NavigationSettings.Crew || !__result) { return; }
         // The center of a shallow entrance can be within swimming range
         // while the diver is still outside, even before a path is requested.
-        if (NavigationSettings.Crew && __instance.character.CurrentHull == null &&
+        if (__instance.character.CurrentHull == null &&
             __instance.Target is Hull { Submarine: not null } or OrderTarget { Hull: not null })
         { __result = false; return; }
         if (__instance.character is not { AnimController: HumanoidAnimController anim,
@@ -348,10 +349,39 @@ internal static class LadderExitSteering
             route.ActivePlatformDrop == current) { __result = false; }
     }
 
+    // A bot can fall past the start of a refreshed descent before steering
+    // grabs the ladder. At the bottom, aim at the actual exit instead of
+    // climbing back to that stale start. Leave the release to normal steering.
+    private static void AdvanceToLadderFoot(Character actor, SteeringPath path)
+    {
+        if (path.CurrentNode is not { Ladders: Ladder ladder, CurrentHull: Hull hull } current ||
+            path.Unreachable || actor.AnimController.InWater || actor.CurrentHull != hull || actor.Submarine != hull.Submarine ||
+            actor.IsClimbing && actor.SelectedSecondaryItem != ladder.Item ||
+            current.Position.Y - actor.Position.Y <= 2 * Region.WalkBandHalfHeight ||
+            !Navigator.Routes.TryGetValue(path,out var route)) { return; }
+
+        for (int i = path.CurrentIndex; i + 1 < route.Steps.Length; i++)
+        {
+            var step = route.Steps[i];
+            var node = step.Target;
+            if (step.Action != NavAction.Climb || node.Ladders != ladder || node.CurrentHull != hull ||
+                node.IsInWater || node.Stairs != null || node.ConnectedGap != null) { return; }
+            var next = route.Steps[i + 1];
+            if (next.Action != NavAction.Walk) { continue; }
+            if (next.Target.CurrentHull == hull && !next.Target.IsInWater &&
+                Math.Abs(node.Position.Y - actor.Position.Y) <= 2 * Region.WalkBandHalfHeight &&
+                Math.Abs(node.Position.X - actor.Position.X) <= route.Shape.Right - route.Shape.Left)
+            { path.SkipToNode(i); }
+            return;
+        }
+    }
+
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
-        if (__instance.character is not { IsClimbing: true, AnimController: HumanoidAnimController anim } actor ||
-            __instance.CurrentPath is not { } path || !TryExit(actor,path,out var landing)) { return true; }
+        if (__instance.character is not { AnimController: HumanoidAnimController anim } actor ||
+            __instance.CurrentPath is not { } path) { return true; }
+        AdvanceToLadderFoot(actor,path);
+        if (!actor.IsClimbing || !TryExit(actor,path,out var landing)) { return true; }
 
         __result = landing.Rise < 0 ? -Vector2.UnitY : Vector2.UnitY;
         if (landing.Rise < -Region.WalkBandHalfHeight ||
@@ -368,6 +398,9 @@ internal static class LadderExitSteering
             anim.IgnorePlatforms = true;
             return false;
         }
+        // Clear the previous climb input before native AI blends in the walk.
+        // A residual downward request re-enables IgnorePlatforms on release.
+        __instance.ResetY();
         actor.StopClimbing();
         path.SkipToNode(landing.NextIndex);
         __result = path.CurrentNode is WayPoint next
@@ -709,7 +742,7 @@ internal static class ObstacleSteering
     [HarmonyPriority(Priority.First)]
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
-        if (__instance.CurrentPath is not { Unreachable: false } path ||
+        if (!NavigationSettings.Crew || __instance.CurrentPath is not { Unreachable: false } path ||
             !Navigator.Routes.TryGetValue(path,out var route) || !route.IsApproach ||
             __instance.character is not Character actor) { return true; }
         var approach = path.Nodes[^1];
@@ -824,9 +857,10 @@ internal static class VerticalWalkSteering
             if (descending && start.Y - end.Y <= Math.Abs(end.X - start.X)) { break; }
             Vector2 diff = end - actor.WorldPosition;
             bool atHeight = descending ? diff.Y >= -8 : diff.Y <= 8;
-            // Check the supporting floor when the collider has not settled at its resting height.
+            // A short rise into the walking band can also occur on solid decking
+            // at a ladder foot. Steering straight up there never reaches the ladder.
             if (!atHeight && !descending && diff.Y <= LookAhead && anim.OnGround &&
-                anim.floorFixture?.Body.UserData is Structure { IsPlatform: true } &&
+                anim.floorFixture?.Body.UserData is Structure { StairDirection: Direction.None } &&
                 actor.Submarine == step.Target.Submarine)
             {
                 float standingY = ConvertUnits.ToDisplayUnits(anim.standOnFloorY) + route.Shape.WalkOffset;

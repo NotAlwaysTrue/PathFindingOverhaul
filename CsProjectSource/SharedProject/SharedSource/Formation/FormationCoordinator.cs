@@ -158,7 +158,7 @@ internal static class FollowArrival
 {
     static void Postfix(AIObjectiveGoTo __instance, ref bool __result)
     {
-        if (!NavigationSettings.Avoidance || !__instance.IsFollowOrder ||
+        if (!NavigationSettings.Crew || !NavigationSettings.Avoidance || !__instance.IsFollowOrder ||
             __instance.objectiveManager.CurrentObjective != __instance ||
             !FormationCoordinator.TryActive(__instance.character, out var slot) ||
             !AvoidanceAgent.Autonomous(__instance.character)) { return; }

@@ -3,15 +3,15 @@
     <ProjectReference Include="$(MSBuildThisFileDirectory)../../PathFindingOverhaul.Core/PathFindingOverhaul.Core.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(UsePublicizedAssemblies)' != 'true'">
-    <PackageReference Include="Barotrauma.ReferenceAssemblies.Vanilla" GeneratePathProperty="true" Version="1.15.38.1" />
+    <PackageReference Include="Barotrauma.ReferenceAssemblies.Vanilla" GeneratePathProperty="true" Version="1.15.40.0" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UsePublicizedAssemblies)' == 'true'">
-    <PackageReference Include="Barotrauma.ReferenceAssemblies.Vanilla.Publicized" GeneratePathProperty="true" Version="1.15.38.1" />
+    <PackageReference Include="Barotrauma.ReferenceAssemblies.Vanilla.Publicized" GeneratePathProperty="true" Version="1.15.40.0" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Barotrauma.ReferenceAssemblies.Libraries" Version="1.15.38.1" />
+    <PackageReference Include="Barotrauma.ReferenceAssemblies.Libraries" Version="1.15.40.0" />
     <PackageReference Include="HarmonyX" Version="2.16.0" />
   </ItemGroup>
 

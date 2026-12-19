@@ -493,7 +493,8 @@ internal static partial class Navigator
                 finder.GetNodePenalty?.Target is Steering { navigateTactically: false } helm &&
                 end == ConvertUnits.ToSimUnits(helm.LevelEndSelected ? level.EndExitPosition : level.StartExitPosition))
             {
-                path = SearchHelmExit(a, b, level, shape, policy, visibility, description);
+                var exit = helm.LevelEndSelected ? level.EndExitPosition : level.StartExitPosition;
+                path = SearchHelmExit(a, exit, level, shape, policy, visibility, description);
             }
             else if (NavigationSettings.Crew && endFilter != null && shape.Actor?.AIController is HumanAIController human &&
                 human.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: Gap leak } approach &&
@@ -926,14 +927,15 @@ internal static partial class Navigator
         }
     }
 
-    internal static bool Visible(Vector2 a, Vector2 b, Region r)
+    internal static bool Visible(Vector2 a, Vector2 b, Region r, FarseerPhysics.Dynamics.Body? ignore = null)
     {
         if (Vector2.DistanceSquared(a, b) < 16) { return true; }
         var offset = r.Key.Hull?.Submarine?.Position ?? Vector2.Zero;
         var start = ConvertUnits.ToSimUnits(a - offset);
         var end = ConvertUnits.ToSimUnits(b - offset);
         return Submarine.PickBody(start, end, collisionCategory: r.Key.Hull == null ? Physics.CollisionLevel : Physics.CollisionWall,
-            customPredicate: f => r.Key.Hull == null || f.Body.UserData is Structure { IsPlatform: false, StairDirection: Direction.None }) == null;
+            customPredicate: f => r.Key.Hull == null ? f.Body != ignore :
+                f.Body.UserData is Structure { IsPlatform: false, StairDirection: Direction.None }) == null;
     }
 
     // A speculative shortcut must not add an extra door to clear just to
@@ -1132,12 +1134,15 @@ internal static partial class Navigator
                 world.SegmentFits(sourcePoint,recovery.Point,shape))
             { source = (recovery.Face,recovery.Point); }
         }
+        // A passage marker on the ceiling starts the visibility ray on the
+        // barrier itself. The ocean mesh still keeps the entire hull below it.
+        var barrier = end.Y == level.Size.Y ? level.TopBarrier : null;
         foreach (var target in world.ClosestOceanPoints(end, level, shape))
         {
             if (policy.Budget.Exhausted) { break; }
             var region = target.Face.Region;
             if (!policy.Endpoint(target.Face, target.Point, false) ||
-                visibility && !Visible(end, target.Point, region)) { continue; }
+                visibility && !Visible(end, target.Point, region, barrier)) { continue; }
             var path = SearchRoute(start, target.Point, shape, policy, reason, false, null, source, target);
             if (path.Unreachable && source.Point != sourcePoint)
             {
@@ -1932,7 +1937,7 @@ internal static partial class Navigator
                 { old.Ladders ??= v.Face.Region.LadderAt(crossing.Landing - v.Face.Region.Offset); }
             }
             region = v.Face.Region; anchor = crossing.Landing;
-            AddLanding(result, crossing, ref platformDrops, ref swimPassages);
+            AddLanding(result, crossing, shape, ref platformDrops, ref swimPassages);
             if (crossing.ArrivalGap!=null) { result.Nodes[^1].ConnectedGap=crossing.ArrivalGap; }
         }
         if (policy.EnvironmentAction(last.Node,dst).HasValue) { Flush(last.Node.World); }
@@ -2000,15 +2005,23 @@ internal static partial class Navigator
         }
     }
 
-    // A shallow water layer can split a continuous ladder inside a hatch. Native
-    // steering must see the hatch as NextNode before the closed lid stops the bot.
-    private static void TrimHatchApproach(List<WayPoint> nodes, Door hatch,
+    // A shallow water layer can split a ladder just above a closed hatch. Native
+    // steering needs the hatch as NextNode before the climber hits the lid.
+    private static void TrimHatchApproach(List<WayPoint> nodes, Door hatch, in AgentShape shape,
         Dictionary<WayPoint, PlatformDrop>? drops, Dictionary<WayPoint, Portal>? swimPassages)
     {
         var gate = nodes[^1];
         if (gate.Ladders is not Ladder ladder || gate.CurrentHull is not Hull hull ||
             gate.Submarine != hatch.Item.Submarine) { return; }
 
+        // The waypoint tracks the collider center. Include the full vertical
+        // extent of a climber approaching from either deck.
+        var blocked = hatch.Item.Rect;
+        if (shape.Character && shape.Climb)
+        {
+            blocked.Y -= shape.Bottom;
+            blocked.Height += shape.Top - shape.Bottom;
+        }
         int first = nodes.Count - 1;
         while (first > 1)
         {
@@ -2018,7 +2031,7 @@ internal static partial class Navigator
                 point.CurrentHull != hull || approach.CurrentHull != hull ||
                 point.ConnectedGap != null || point.Stairs != null ||
                 drops?.ContainsKey(point) == true || swimPassages?.ContainsKey(point) == true ||
-                !Submarine.RectContains(hatch.Item.Rect,point.Position,inclusive: true)) { break; }
+                !Submarine.RectContains(blocked,point.Position,inclusive: true)) { break; }
             first--;
         }
         if (first == nodes.Count - 1) { return; }
@@ -2030,13 +2043,31 @@ internal static partial class Navigator
         nodes.RemoveRange(first,nodes.Count - 1 - first);
     }
 
-    private static void AddLanding(SteeringPath path, in Crossing crossing, ref Dictionary<WayPoint, PlatformDrop>? drops,
-        ref Dictionary<WayPoint,Portal>? swimPassages)
+    private static void AddLanding(SteeringPath path, in Crossing crossing, in AgentShape shape,
+        ref Dictionary<WayPoint, PlatformDrop>? drops, ref Dictionary<WayPoint,Portal>? swimPassages)
     {
-        if (crossing.Gap?.ConnectedDoor is { IsHorizontal: true } hatch)
-        { TrimHatchApproach(path.Nodes,hatch,drops,swimPassages); }
         var room = crossing.To.Region;
-        Add(path, room, crossing.Landing);
+        var landing = crossing.Landing;
+        if (crossing.Gap?.ConnectedDoor is { IsHorizontal: true } hatch)
+        {
+            TrimHatchApproach(path.Nodes,hatch,shape,drops,swimPassages);
+            // Native door checks infer travel direction from the next waypoint.
+            // A rounded landing or the near edge of a hull inside the frame
+            // can make the bot close the hatch before crossing it.
+            if (shape.Character && path.Nodes[^1].Ladders != null && crossing.ArrivalGap == null &&
+                !crossing.RequiresWater && crossing.Drop == null &&
+                room.Key.Hull is Hull destination && destination.Submarine == hatch.Item.Submarine &&
+                (Math.Abs(landing.Y - hatch.Item.WorldPosition.Y) < 1 ||
+                 NavigationWorld.FillsHatch(crossing.Gap,destination)))
+            {
+                float center = hatch.Item.Position.Y;
+                bool descending = path.Nodes[^1].CurrentHull is Hull source
+                    ? source.Position.Y > destination.Position.Y : destination.Position.Y < center;
+                float y = descending ? MathF.Ceiling(center) - 1 : MathF.Floor(center) + 1;
+                landing.Y = hatch.Item.WorldPosition.Y + (y - center);
+            }
+        }
+        Add(path, room, landing);
         if (crossing.RequiresWater)
         {
             (swimPassages ??= [])[path.Nodes[^1]] = new(room.ToLocal(crossing.Via),room.ToLocal(crossing.Landing));
@@ -2056,7 +2087,7 @@ internal static partial class Navigator
             var crossing = buffers.Exits[v.Exit];
             AddDescent(path, buffers.Visits[v.Parent].Face.Region, crossing.Via, shape);
             if (crossing.Gap != null) { path.Nodes[^1].ConnectedGap = crossing.Gap; }
-            AddLanding(path, crossing, ref drops, ref swimPassages);
+            AddLanding(path, crossing, shape, ref drops, ref swimPassages);
             if ((crossing.ArrivalGap ?? crossing.Gap) is Gap arrivalGap) { path.Nodes[^1].ConnectedGap = arrivalGap; }
         }
         AddDescent(path, dst.Region, dst.World, shape);

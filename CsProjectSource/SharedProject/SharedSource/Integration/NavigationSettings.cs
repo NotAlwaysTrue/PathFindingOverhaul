@@ -49,7 +49,8 @@ internal static class NavigationSettings
             NumberInput.OnAddedToGUIUpdateList = component =>
             {
                 update?.Invoke(component);
-                if (!core.PendingValue) { NumberInput.Enabled = false; }
+                if (!core.PendingValue || !crew.PendingValue || this == breakTime && !clearObstacles.PendingValue)
+                { NumberInput.Enabled = false; }
             };
         }
 #endif
@@ -75,7 +76,7 @@ internal static class NavigationSettings
             TickBox.OnAddedToGUIUpdateList = component =>
             {
                 update?.Invoke(component);
-                if (!core.PendingValue) { TickBox.Enabled = false; }
+                if (!core.PendingValue || this == clearObstacles && !crew.PendingValue) { TickBox.Enabled = false; }
             };
         }
 #endif
@@ -86,16 +87,16 @@ internal static class NavigationSettings
     private static readonly Feature environment = new("Environment", "Environmental Awareness",
         "Let crew weigh fire, flooding, water pressure and nearby threats when choosing routes and swimming positions. Turn this off to use vanilla fire, flooding and pressure penalties for routes.");
     private static readonly Feature avoidance = new("Avoidance", "Local Avoidance and Formation",
-        "Let swimming crew and creatures steer around obstacles and each other, spread out when following and swim in formation.");
+        "Steer around obstacles and other swimmers. Crew follow formations require Crew AI Improvements.");
     private static readonly Feature crew = new("Crew", "Crew AI Improvements",
-        "Improve outdoor tasks, reactor selection and repair positions. Stuck crew call for help and try ragdolling to get free.");
+        "Improve outdoor tasks, reactor selection, repairs and stuck recovery. Turn this off to keep navigation while leaving crew orders, priorities, following and task completion to the game or other mods.");
     private static readonly Feature clearObstacles = new("ClearObstacles", "Crew Can Break Doors and Walls",
         "With Crew AI Improvements enabled, bots may use carried tools or melee weapons, then ranged weapons, then explosives to clear obstructions. This can consume ammunition and damage their own submarine.");
     private static readonly NumberSetting breakTime = new("ObstacleBreakSeconds", 60, 1, 60,
         "Maximum Obstacle Breaking Time (seconds)",
         "Allow 1 to 60 seconds of active work per obstacle and task. Waiting and travel do not count. All tools and sections of a wall share the same limit." + TimingHint);
     private static readonly NumberSetting orderScore = new("OrderScore", 75, -1, 110, "Crew Order Score (-1 to 110)",
-        "Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.");
+        "Requires Crew AI Improvements. Enter -1 to use each order's own score, or 0 to 110 to override it. Scores above 100 outrank vanilla emergencies. Autonomous tasks win ties. Applies at the next task selection.");
     private static readonly Feature creatures = new("Creatures", "Creature Pathfinding",
         "Use NavMesh routes for creatures indoors and when roaming, pursuing targets or fleeing in open water.");
     private static readonly Feature autopilot = new("Autopilot", "Autopilot Pathfinding",
@@ -132,6 +133,10 @@ internal static class NavigationSettings
         Creatures = Core && creatures.Value;
         Autopilot = Core && autopilot.Value;
     }
+
+    internal static bool FollowingMesh(SteeringManager? steering) =>
+        steering is IndoorsSteeringManager { CurrentPath: { Unreachable: false, Finished: false } path } &&
+        Navigator.Routes.TryGetValue(path, out _);
 
     internal static bool UseMesh(Character? character) =>
         Core && (Creatures || character?.AIController is not EnemyAIController);

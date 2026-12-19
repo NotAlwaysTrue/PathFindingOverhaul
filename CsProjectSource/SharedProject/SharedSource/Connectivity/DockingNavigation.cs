@@ -230,7 +230,7 @@ internal static class ReturnThroughOpenWater
     static void Postfix(AIObjectiveReturn __instance)
     {
         // Leave the unrestricted fallback and custom filters intact.
-        if (!NavigationSettings.Core ||
+        if (!NavigationSettings.Crew ||
             __instance.moveOutsideObjective is not { ExtraNodeFilter: { } filter } move ||
             filter.Method.DeclaringType?.DeclaringType != typeof(AIObjectiveReturn) ||
             filter.GetInvocationList().Length != 1 || Harmony.GetPatchInfo(filter.Method)?.Owners.Any() == true)
