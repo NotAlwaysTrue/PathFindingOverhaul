@@ -97,6 +97,31 @@ internal sealed partial class QueryKernel
         return inPassage && Math.Abs(side) < 0.1f ? Vector2.Zero : normal*Math.Sign(side);
     }
 
+    // The nearest point on the face can be too close to a closed door, while
+    // stepping straight back from the portal can leave a sloping triangle.
+    // Intersect the face with the clearance line and stay as close to the
+    // control as possible along the resulting segment.
+    private Vector2? FaceAtInset(QFace face,NavAction mode,Vector2 normal,Vector2 line,Vector2 target)
+    {
+        var pose = world.Poses[face.Part];
+        var rise = Rise(face,mode);
+        var a = pose.World(face.A)+rise;
+        var b = pose.World(face.B)+rise;
+        var c = pose.World(face.C)+rise;
+        float da = Vector2.Dot(a-line,normal);
+        float db = Vector2.Dot(b-line,normal);
+        float dc = Vector2.Dot(c-line,normal);
+        if (da < 0 && db < 0 && dc < 0 || da >= 0 && db >= 0 && dc >= 0) return null;
+
+        // Put the lone vertex on one side of the line at A. Both incident
+        // edges then cross the line, possibly at the same vertex.
+        if ((da < 0) == (db < 0)) { (a,c) = (c,a); (da,dc) = (dc,da); }
+        else if ((da < 0) == (dc < 0)) { (a,b) = (b,a); (da,db) = (db,da); }
+        var first = a+(b-a)*(da/(da-db));
+        var last = a+(c-a)*(da/(da-dc));
+        return QueryGeometry.Closest(first,last,target);
+    }
+
     private ValueTask<bool> Operate(Location at,QGate gate,Vector2 via,Vector2 start,bool straight,
         bool inPassage = false)
     {
@@ -121,13 +146,15 @@ internal sealed partial class QueryKernel
             var target = t.RequiredPosition ?? t.Position;
             var near = via + normal*Math.Max(0,inset-Vector2.Dot(via-gate.Center,normal));
             var online = QueryGeometry.Closest(straight ? start : at.Point,via,target);
-            for (int i = 0; i < (straight ? 3 : 5); i++)
+            for (int i = 0; i < (straight ? 3 : 6); i++)
             {
-                var p = i switch
+                var candidate = i switch
                 {
-                    0 => online, 1 => near, 2 => at.Point, 3 => Closest(face,target,at.Mode), _ => target
+                    0 => online, 1 => near, 2 => at.Point, 3 => Closest(face,target,at.Mode), 4 => target,
+                    _ when !float.IsFinite(bestDistance) => FaceAtInset(face,at.Mode,normal,gate.Center+normal*inset,target),
+                    _ => null
                 };
-                if (Vector2.Dot(normal,p-gate.Center) < inset-0.1f ||
+                if (candidate is not { } p || Vector2.Dot(normal,p-gate.Center) < inset-0.1f ||
                     straight && Vector2.DistanceSquared(p,QueryGeometry.Closest(start,via,p)) > 0.01f ||
                     (!inPassage && Mode(face,p,at.Mode == NavAction.Crouch) != at.Mode) || !CanOperate(t,p,face,at.Mode)) { continue; }
                 float dist = Vector2.Distance(at.Point,p)+Vector2.Distance(p,via);
