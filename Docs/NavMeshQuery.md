@@ -130,7 +130,7 @@ Vertically adjacent openings between the same two rooms can provide combined cle
 
 ## Destructive paths
 
-Use matching 2.0.0 assemblies for destructive requests.
+Use matching 2.0.1 assemblies for destructive requests.
 
 Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
 
