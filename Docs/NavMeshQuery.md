@@ -121,7 +121,7 @@ Set `request.ExcludedPassages` to avoid multiple passages with the entire actor 
 
 Vertically adjacent openings between the same two rooms can provide combined clearance. The crossing stays within its original gap. The path lists the required controls in order and can use a common button once for several doors. A shared toggle with conflicting door states can prevent passage. Check the actual opening before walking through it and query again if the state changes.
 
-## Retained path segments
+## Retained path segments in 2.1.0
 
 `NavMeshQuery.SegmentConstraintsVersion` is 1. Request a humanoid path with `KeepRoute`. The returned `RouteHandle.SegmentConstraints` is immutable. An empty array provides no permission. Otherwise element i describes the incoming edge to Path[i]. Element zero has no incoming edge. Use only the exact flags `NavSegmentFlags.Ladder | NavSegmentFlags.PauseCandidate` with a matching live LadderId. PauseFrom and PauseTo are open, normalized limits along that edge in travel order. Adjacent interior edges can share one safe climb interval. Interaction, gate, transition and forced movement prohibit a stop.
 
@@ -136,7 +136,7 @@ Check `RouteValidation.SegmentConstraintsValid` on the current snapshot as well 
 
 ## Destructive paths
 
-Use matching 2.0.1 assemblies for destructive requests.
+Use matching 2.1.0 assemblies for destructive requests.
 
 Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
 

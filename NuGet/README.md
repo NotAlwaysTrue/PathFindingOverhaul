@@ -6,7 +6,7 @@ Add the package to your BaroPlugin project's `CsProjectSource/References.props`.
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="[2.0.1]" PrivateAssets="all" />
+  <PackageReference Include="PathFindingOverhaul.ReferenceAssemblies" Version="[2.1.0]" PrivateAssets="all" />
 </ItemGroup>
 ```
 
