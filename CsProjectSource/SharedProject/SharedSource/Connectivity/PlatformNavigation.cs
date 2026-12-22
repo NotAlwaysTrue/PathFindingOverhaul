@@ -141,8 +141,8 @@ internal sealed partial class NavigationWorld
         if (platform.Removed || platform.IsDisabled || to.Region.Obsolete || !to.Allows(shape)) { return false; }
         var at = room.ToWorld(start);
         var landing = to.Region.ToWorld(end);
-        // Keep physically open drops visible to reachability. The route
-        // search defers risky ones until all ordinary postures fail.
+        // Keep physically open drops visible to reachability. Route search
+        // defers all drops and admits risky ones only after ordinary drops.
         bool forced = false;
         bool platformLanding = to.Has(NavTag.Platform) && !to.Has(NavTag.Floor);
         if (shape.Actor?.AnimController is HumanoidAnimController anim)

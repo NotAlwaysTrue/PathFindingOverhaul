@@ -478,6 +478,13 @@ internal static class DropSteering
             __instance.Character is not { IsClimbing: false, AnimController: HumanoidAnimController { InWater: false } anim } actor ||
             !Navigator.Routes.TryGetValue(path,out var route) || (uint)path.CurrentIndex >= (uint)route.Steps.Length) { return; }
         var step = route.Steps[path.CurrentIndex];
+        // Native AI can turn downward input into a platform release while
+        // still approaching the ladder. Keep support until the grab succeeds.
+        if (step.Action == NavAction.Climb && step.Target.Ladders != null)
+        {
+            anim.IgnorePlatforms = false;
+            return;
+        }
         if (step is { Direction: VerticalDirection.Drop, DropSurface: null } && path.PrevNode is WayPoint previous)
         {
             // Walk down shallow treads. On overlapping vertical platforms,

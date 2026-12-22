@@ -75,14 +75,26 @@ internal static class PathViews
 
 internal readonly record struct RoutePoint(Region Region, Vector2 World, Gap? Gap = null);
 
+internal enum DropAllowance { None, Ordinary, Forced }
+
 // Charge once when a face's exits are built, not once per incoming label.
 // Rebuilding a face for a different posture or a door retry costs another unit.
 internal sealed class SearchBudget(bool character, bool localSwimProbe = false)
 {
     internal const int InitialFaceLimit = 512;
     private const int CharacterFaceLimit = 2 * InitialFaceLimit;
-    internal bool DeferredDrop { get; set; }
-    internal bool AllowForcedDrops { get; set; }
+    internal DropAllowance AllowedDrops { get; set; }
+    internal DropAllowance DeferredDrops { get; set; }
+
+    // Retry only the least risky class actually encountered. A forced edge
+    // pruned on the first pass will be seen again on the ordinary pass.
+    internal bool DeferDrop(PlatformDrop drop)
+    {
+        var required = drop.Forced ? DropAllowance.Forced : DropAllowance.Ordinary;
+        if (required <= AllowedDrops) { return false; }
+        if (DeferredDrops == DropAllowance.None || required < DeferredDrops) { DeferredDrops = required; }
+        return true;
+    }
     // Helm and level-progress queries can span the entire ocean map.
     internal bool ReserveForCrouch { get; set; }
     private int FaceLimit => !character ? 16384 : ReserveForCrouch ? InitialFaceLimit : CharacterFaceLimit;

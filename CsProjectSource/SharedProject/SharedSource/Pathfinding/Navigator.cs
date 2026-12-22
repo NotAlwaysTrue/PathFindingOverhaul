@@ -483,9 +483,20 @@ internal static partial class Navigator
         bool resumedWall = false;
         SteeringPath path;
         QueryPolicy policy;
-        // Only retry if an otherwise open drop was actually pruned. Share
-        // the query budget and preserve every filter, including door access.
-        while (true)
+        // Try standing and crouching without platform drops before admitting
+        // ordinary drops, then forced ones. All passes share the same budget.
+        bool RetryWithDrops(SteeringPath result)
+        {
+            if (budget.DeferredDrops == DropAllowance.None || budget.Exhausted) { return false; }
+            if (!result.Unreachable && !(allowSegments && NavigationSettings.ClearObstacles &&
+                Routes.TryGetValue(result,out var approach) && approach.BlockedDoor != null)) { return false; }
+            budget.AllowedDrops = budget.DeferredDrops;
+            budget.DeferredDrops = DropAllowance.None;
+            string label = budget.AllowedDrops == DropAllowance.Forced ? "Forced drop" : "Platform drop";
+            description = $"[{label}] {cause} ({reason})";
+            return true;
+        }
+        do
         {
             policy = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
                 outsidePenalty, startFilter, endFilter, nodeFilter, budget:budget);
@@ -558,14 +569,14 @@ internal static partial class Navigator
                                 {
                                     var retryDoor = new DoorRetry(home,(from.Face,from.Point),(to.Face,to.Point));
                                     path = retryDoor.TryApproach(a,b,shape,policy,description,path,active);
-                                    if (!path.Unreachable) { break; }
+                                    if (!path.Unreachable) { continue; }
                                 }
                             }
                             var retryLow = new DoorRetry(home,saved.Source,saved.Target);
                             path = retryLow.TryApproach(a,b,low,lowPolicy,label,path,lowRequest);
                         }
                         if (!path.Unreachable) { policy = lowPolicy; }
-                        break;
+                        continue;
                     }
                 }
                 path = Search(a, b, shape, startHull, policy, visibility, description, currentStairs, currentPath,
@@ -620,12 +631,7 @@ internal static partial class Navigator
                 }
                 else if (retry is { } pending) { path = pending.TryApproach(a,b,shape,policy,description,path,request); }
             }
-            if (!budget.DeferredDrop || budget.AllowForcedDrops || budget.Exhausted) { break; }
-            if (!path.Unreachable && !(allowSegments && NavigationSettings.ClearObstacles &&
-                Routes.TryGetValue(path,out var approachRoute) && approachRoute.BlockedDoor != null)) { break; }
-            budget.AllowForcedDrops = true;
-            description = $"[Forced drop] {description}";
-        }
+        } while (RetryWithDrops(path));
         // Only the live steering request may substitute an approach for a
         // failed route. A feasibility query must not promise a future breach.
         if (path.Unreachable && !resumedWall && !policy.IsolatedDestination && request.HasValue && CanClearObstacle(shape,policy))
@@ -938,15 +944,15 @@ internal static partial class Navigator
                 f.Body.UserData is Structure { IsPlatform: false, StairDirection: Direction.None }) == null;
     }
 
-    // A speculative shortcut must not add an extra door to clear just to
-    // save walking time. Keep the count separate from travel cost so it
-    // also orders competing labels at a merge, regardless of route length.
-    private readonly record struct SearchCost(float Travel, int Doors = 0) : IComparable<SearchCost>
+    // Even when one drop is unavoidable, prefer the ladder on other legs.
+    // Compare counts before travel time, including at merged search labels.
+    private readonly record struct SearchCost(float Travel, int Doors = 0, int Drops = 0) : IComparable<SearchCost>
     {
         internal static readonly SearchCost Infinity = new(float.PositiveInfinity,int.MaxValue);
         public int CompareTo(SearchCost other) =>
-            Doors == other.Doors ? Travel.CompareTo(other.Travel) : Doors.CompareTo(other.Doors);
-        public static SearchCost operator +(SearchCost cost, float travel) => new(cost.Travel + travel,cost.Doors);
+            Doors != other.Doors ? Doors.CompareTo(other.Doors) :
+            Drops != other.Drops ? Drops.CompareTo(other.Drops) : Travel.CompareTo(other.Travel);
+        public static SearchCost operator +(SearchCost cost, float travel) => new(cost.Travel + travel,cost.Doors,cost.Drops);
         public static bool operator <(SearchCost a, SearchCost b) => a.CompareTo(b) < 0;
         public static bool operator >(SearchCost a, SearchCost b) => a.CompareTo(b) > 0;
         public static bool operator <=(SearchCost a, SearchCost b) => a.CompareTo(b) <= 0;
@@ -1510,11 +1516,7 @@ internal static partial class Navigator
             void Clip(Crossing crossing)
             {
                 if (!crossing.To.Allows(shape)) { return; }
-                if (crossing.Drop is { Forced: true } && !budget.AllowForcedDrops)
-                {
-                    budget.DeferredDrop = true;
-                    return;
-                }
+                if (crossing.Drop is { } drop && budget.DeferDrop(drop)) { return; }
                 if (crossing.Action || crossing.Edge.A == crossing.Edge.B)
                 {
                     buffers.Clipped.Add(crossing);
@@ -1791,7 +1793,9 @@ internal static partial class Navigator
                         crossing = float.IsFinite(step) && via != landing
                             ? policy.Step(via,landing,v.Node,ignoreDoorAccess:true) : 0;
                     }
-                    var score = new SearchCost(v.G.Travel + step + crossing, v.G.Doors + (blockedDoor == null ? 0 : Math.Max(1,bounds.Cuts)));
+                    var score = new SearchCost(v.G.Travel + step + crossing,
+                        v.G.Doors + (blockedDoor == null ? 0 : Math.Max(1,bounds.Cuts)),
+                        v.G.Drops + (c.Drop.HasValue ? 1 : 0));
                     if (!float.IsFinite(score.Travel) || knownCost <= score) { continue; }
                     bool stopAtDoor = false;
                     if (obstacleGoal != null && blockedDoor != null)

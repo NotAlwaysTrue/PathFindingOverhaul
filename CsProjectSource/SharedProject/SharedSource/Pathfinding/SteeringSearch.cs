@@ -36,7 +36,7 @@ internal static partial class Navigator
         private readonly long permissions = NavigationWorld.Instance.DoorRevision(request.Shape.Actor);
         private readonly Vector2 offset = source.Face.Region.Offset;
         private readonly Vector2 position = start;
-        private readonly bool forced = budget.AllowForcedDrops, deferred = budget.DeferredDrop;
+        private readonly DropAllowance allowed = budget.AllowedDrops, deferred = budget.DeferredDrops;
 
         internal bool Restore(SteeringRequest next, Vector2 from, QueryPolicy policy)
         {
@@ -56,8 +56,8 @@ internal static partial class Navigator
             Source.Point += delta;
             Target.Point += delta;
             if (delta != Vector2.Zero) { Buffers.Translate(delta); }
-            policy.Budget.AllowForcedDrops = forced;
-            policy.Budget.DeferredDrop = deferred;
+            policy.Budget.AllowedDrops = allowed;
+            policy.Budget.DeferredDrops = deferred;
             Buffers.Suspended = false;
             Buffers.Trail.Clear();
             Buffers.FunnelEdges.Clear();
