@@ -31,9 +31,87 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal float TravelCost { get; init; } = float.PositiveInfinity;
     internal int RegionCount => regions.Length;
 
+    // Both flights must end on the same side of the stairwell, at the
+    // landing. Crossing stairs and consecutive flights in a line don't turn.
+    private bool SwitchbackAt(WayPoint node)
+    {
+        if (node.Stairs is not { Removed: false, IsDisabled: false } stair || node.CurrentHull is not Hull hull ||
+            RegionFor(RegionKey.Room(hull)) is not Region room) { return false; }
+        var point = room.ToLocal(node.WorldPosition);
+        bool right = node.Position.X > stair.Position.X;
+        // Include the short connections from tread ends to the deck.
+        const float reach = 48;
+        foreach (var (other, run) in room.StairRuns)
+        {
+            if (other.StairDirection == stair.StairDirection || other.Removed || other.IsDisabled ||
+                (node.Position.X > other.Position.X) != right) { continue; }
+            if (Vector2.DistanceSquared(point,right ? run.B : run.A) <= reach * reach) { return true; }
+        }
+        return false;
+    }
+
+    // A short wait order can be inside the arrival radius while the bot
+    // is still on the stairs, on the wrong side of the open room boundary.
+    internal bool PendingOrderEntry(Character actor, SteeringPath path, bool wait)
+    {
+        if (PendingRampEntry(actor,path)) { return true; }
+        if (!wait || actor.AnimController.InWater || path.Unreachable || HasContinuation || IsApproach || path.Nodes.Count < 2 ||
+            path.Nodes[^1] is { IsInWater: true } or { Ladders: not null } or { ConnectedGap: not null } ||
+            actor.CurrentHull is not Hull from || path.Nodes[^1].CurrentHull is not Hull to ||
+            from == to || actor.Submarine != to.Submarine) { return false; }
+        for (int i = path.Nodes.Count - 2; i >= 0; i--)
+        {
+            var node = path.Nodes[i];
+            if (node.Stairs == null || node.Ladders != null || node.IsInWater) { return false; }
+            if (node.CurrentHull == to && node.ConnectedGap == null) { continue; }
+            return node.ConnectedGap is { IsHorizontal: true, ConnectedDoor: null, ConnectedWall: null, Open: >= 1 } gap &&
+                gap.linkedTo.Contains(from) && gap.linkedTo.Contains(to) && SwitchbackAt(node);
+        }
+        return false;
+    }
+
+    // Momentum can carry a descending bot past the turn onto the outgoing
+    // deck. Don't send it back up to the missed stair waypoint.
+    internal bool AdvancePastSwitchback(Character actor, HumanoidAnimController anim, SteeringPath path)
+    {
+        if (!anim.OnGround || anim.Stairs != null || actor.CurrentHull is not Hull deck ||
+            path.CurrentNode is not { Stairs: not null, CurrentHull: not null } current ||
+            current.Submarine != actor.Submarine || ActivePlatformDrop != null ||
+            anim.floorFixture?.Body.UserData is not Structure { StairDirection: Direction.None } floor ||
+            floor.Submarine != actor.Submarine ||
+            Math.Abs(anim.Collider.LinearVelocity.Y) >= PlatformDrop.ReleaseSpeed(anim) ||
+            // A path refreshed in midair may start at deck height before the collider settles.
+            current.Position.Y < actor.Position.Y - Region.WalkBandHalfHeight ||
+            RegionFor(RegionKey.Room(deck)) is not Region room) { return false; }
+
+        for (int i = path.CurrentIndex; i < Steps.Length; i++)
+        {
+            var step = Steps[i];
+            var node = step.Target;
+            if (node.Submarine != actor.Submarine || node.IsInWater || node.Ladders != null ||
+                node.CurrentHull != current.CurrentHull && node.CurrentHull != deck ||
+                node.ConnectedDoor != null || step.RequiresCrouch || step.DropSurface is { IsPlatform: true } ||
+                node.ConnectedGap is { } gap && (!gap.IsHorizontal || gap.Open < 1 ||
+                    gap.ConnectedWall != null || !gap.linkedTo.Contains(deck) || !gap.linkedTo.Contains(current.CurrentHull))) { return false; }
+            if (node.Stairs != null) { continue; }
+            if (i == path.CurrentIndex || node.CurrentHull != deck || node.ConnectedGap != null) { return false; }
+            var exit = Steps[i - 1].Target;
+            var start = actor.WorldPosition;
+            var end = node.WorldPosition;
+            if (Math.Abs(end.Y - start.Y) > Region.WalkBandHalfHeight ||
+                Math.Abs(exit.WorldPosition.Y - end.Y) > Region.WalkBandHalfHeight ||
+                (start.X - exit.WorldPosition.X) * (end.X - start.X) < 0 ||
+                !SwitchbackAt(exit) || room.Blocked(start,end,shape) ||
+                !room.CoversWalkingSegment(start,end,actor:actor)) { return false; }
+            path.SkipToNode(i);
+            return true;
+        }
+        return false;
+    }
+
     // A short final subdivision can fit completely inside GoTo's arrival
     // radius. Require crossing its open seam for a point on a compressed ramp.
-    internal bool PendingRampEntry(Character actor, SteeringPath path)
+    private bool PendingRampEntry(Character actor, SteeringPath path)
     {
         if (HasContinuation || IsApproach || path.Nodes.Count == 0 ||
             path.Nodes[^1] is not { CurrentHull: Hull room } end ||

@@ -341,8 +341,9 @@ internal static class LadderExitSteering
             return;
         }
         if (__instance.Target is OrderTarget target && target.Hull != actor.CurrentHull &&
-            Navigator.Routes.TryGetValue(path,out var ramp) && ramp.PendingRampEntry(actor,path) &&
-            path.Nodes[^1].CurrentHull == target.Hull)
+            Navigator.Routes.TryGetValue(path,out var arrival) && path.Nodes.Count > 0 &&
+            path.Nodes[^1].CurrentHull == target.Hull &&
+            arrival.PendingOrderEntry(actor,path,__instance.IsWaitOrder))
         { __result = false; return; }
         if (!anim.InWater && (!anim.OnGround || anim.Collider.LinearVelocity.Y <= -PlatformDrop.ReleaseSpeed(anim)) &&
             path.CurrentNode is WayPoint current && Navigator.Routes.TryGetValue(path,out var route) &&
@@ -419,6 +420,12 @@ internal static class DropSteering
             __instance.CurrentPath is not { Unreachable: false, CurrentNode: WayPoint current } path ||
             !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
 
+        if (current.Stairs != null && route.AdvancePastSwitchback(actor,anim,path))
+        {
+            // Discard the horizontal input aimed back at the missed tread.
+            __instance.ResetX();
+            current = path.CurrentNode;
+        }
         int index = path.CurrentIndex;
         // Keep steering on the landing until contact. Advancing to a walking
         // node in midair can turn IgnorePlatforms back on over the landing.
@@ -826,10 +833,11 @@ internal static class VerticalWalkSteering
         if (__instance.character is not { AnimController: HumanoidAnimController { CanWalk: true } anim, IsClimbing: false } actor ||
             __instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
             !Navigator.Routes.TryGetValue(path, out var route)) { return true; }
-        if (path.IsAtEndNode && route.PendingRampEntry(actor,path) &&
+        if (path.IsAtEndNode && actor.CurrentHull != path.CurrentNode.CurrentHull &&
             actor.AIController is HumanAIController ai &&
-            ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: OrderTarget target } &&
-            target.Hull == path.CurrentNode.CurrentHull)
+            ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: OrderTarget target } order &&
+            target.Hull == path.CurrentNode.CurrentHull &&
+            route.PendingOrderEntry(actor,path,order.IsWaitOrder))
         {
             __result = ConvertUnits.ToSimUnits(path.CurrentNode.WorldPosition - actor.WorldPosition);
             return false;
