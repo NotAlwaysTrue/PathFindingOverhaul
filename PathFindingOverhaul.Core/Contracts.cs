@@ -2,6 +2,18 @@ using System.Numerics;
 
 namespace PathFindingOverhaul;
 
+[Flags]
+public enum NavSegmentFlags : ushort
+{
+    None = 0, Ladder = 1, Interaction = 2, Gate = 4,
+    Transition = 8, ForcedMovement = 16, PauseCandidate = 32
+}
+
+/// <summary>Incoming edge at Node. Only Ladder | PauseCandidate permits considering a pause
+/// strictly between the normalized endpoints, subject to live validation.</summary>
+public readonly record struct NavSegmentConstraint(int Node, NavSegmentFlags Flags, ushort? LadderId,
+    float PauseFrom, float PauseTo);
+
 public enum NavQueryType : byte { Humanoid, Creature, Vessel }
 public enum NavQueryKind : byte { ProjectPoint, CanTraverse, IsReachable, GetPathCost, FindPath, QueryLocalMesh }
 public enum NavQueryMode : byte { LowLatency, Throughput }

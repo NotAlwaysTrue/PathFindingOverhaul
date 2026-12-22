@@ -5,7 +5,10 @@ namespace PathFindingOverhaul;
 
 public readonly record struct Passage(int Node,ushort Id,Vector2 Entrance,Vector2 Exit,Vector2? WaitAt,float Distance);
 public sealed record RouteValidation(bool Valid,int FirstInvalid,int SafeThrough,int SuffixStart,string? Reason,
-    ushort? EntityId,long SnapshotFrame);
+    ushort? EntityId,long SnapshotFrame)
+{
+    public bool SegmentConstraintsValid { get; init; }
+}
 public enum RepairKind { Reused, Reconnected, FullSearch, Failed }
 public sealed record RouteRepair(RepairKind Kind,NavQueryResult Result,float ReusedDistance);
 public enum Reachability { Complete, WorkPoint, Unknown, Unreachable }
@@ -24,9 +27,15 @@ public sealed class RouteHandle : IDisposable
     internal void AssignRound(long round) { if (data is { } d) data = d with { Round = round }; }
     internal Data? Read() => Volatile.Read(ref data);
     public ImmutableArray<Passage> Passages { get; }
+    public ImmutableArray<NavSegmentConstraint> SegmentConstraints { get; }
     public long Id { get; } = Interlocked.Increment(ref counter);
     private static long counter;
-    internal RouteHandle(Data data,ImmutableArray<Passage> passages) => (this.data,Passages) = (data,passages);
+    internal RouteHandle(Data data,ImmutableArray<Passage> passages, QuerySnapshot map)
+    {
+        this.data = data;
+        Passages = passages;
+        SegmentConstraints = RouteSegments.Build(data,map);
+    }
     public void Dispose() => Interlocked.Exchange(ref data,null);
 
     internal static RouteHandle Capture(QuerySnapshot map,NavQueryRequest request,NavQueryResult result,
@@ -91,7 +100,7 @@ public sealed class RouteHandle : IDisposable
             i = last;
         }
         return new(new(request,nodes,gates.ToImmutable(),anchors.ToImmutable(),result.DestructionTarget,result.RoundId),
-            [..passages.OrderBy(p=>p.Distance)]);
+            [..passages.OrderBy(p=>p.Distance)],map);
     }
 }
 
@@ -116,6 +125,7 @@ public sealed partial class QuerySnapshot
         int first = -1,last = -1;
         string? reason = null;
         ushort? entity = null;
+        bool constraintsValid = !route.SegmentConstraints.IsDefaultOrEmpty;
         Vector2 previous = current.Start;
         void Invalid(int i,string why,ushort? id)
         {
@@ -128,6 +138,14 @@ public sealed partial class QuerySnapshot
             var a = data.Anchors[i];
             if (!TryFace(n.FaceId,out var face) || face.Part != a.Part || face.Hull != n.HullId || face.Sub != n.SubmarineId)
             { Invalid(i,"Face removed",n.HullId); continue; }
+            if (!route.SegmentConstraints.IsDefaultOrEmpty && route.SegmentConstraints[i] is { LadderId: ushort ladder } segment)
+            {
+                if (face.Ladder != ladder || !Ladders.TryGetValue(ladder,out var target) || !target.Allows(current.Profile.Species))
+                    Invalid(i,"Ladder changed",ladder);
+                else if (segment.Flags.HasFlag(NavSegmentFlags.PauseCandidate) &&
+                    (!RouteSegments.Supports(this,data,i,ladder) || !RouteSegments.Supports(this,data,i-1,ladder)))
+                    constraintsValid = false;
+            }
             var pose = Poses[face.Part];
             var point = pose.World(a.Pose.Local(n.Position));
             var delta = point-n.Position;
@@ -158,7 +176,8 @@ public sealed partial class QuerySnapshot
         if (first >= 0 && entity is ushort blocked)
             for (int i = cursor; i < first; i++)
                 if (data.Nodes[i].Interaction?.PassageId == blocked) { safe = i-1; break; }
-        return new(first < 0,first,safe,last+1,reason,entity,Version);
+        return new(first < 0,first,safe,last+1,reason,entity,Version)
+            { SegmentConstraintsValid = first < 0 && constraintsValid };
     }
 
     public RouteRepair RepairRoute(RouteHandle route,int cursor,NavQueryRequest input,NavQueryOptions? options = null,
@@ -189,7 +208,7 @@ public sealed partial class QuerySnapshot
                         Anchors = head.Anchors.AddRange(data.Anchors.Skip(join+1)),
                         Gates = head.Gates.AddRange(data.Gates.Where(d => d.Node > join).Select(d => d with { Node = d.Node+offset })) },
                         prefix.Route.Passages.AddRange(route.Passages.Where(p => p.Node > join)
-                            .Select(p => p with { Node = p.Node+offset, Distance = merged[p.Node+offset].Cost })));
+                            .Select(p => p with { Node = p.Node+offset, Distance = merged[p.Node+offset].Cost })),this);
                     if (ValidateRoute(combined,0,input).Valid)
                     {
                         prefix.Route.Dispose();

@@ -20,6 +20,7 @@ public sealed class NavQuerySession : IDisposable
 public static partial class NavMeshQuery
 {
     public const int ApiMajor = 2;
+    public const int SegmentConstraintsVersion = 1;
     public static Type ContractType => typeof(NavQueryRequest);
     internal static bool Owns(QueryPool pool) => ReferenceEquals(Volatile.Read(ref current),pool);
     private static readonly object sync = new();

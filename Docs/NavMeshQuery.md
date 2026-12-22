@@ -121,6 +121,12 @@ Set `request.ExcludedPassages` to avoid multiple passages with the entire actor 
 
 Vertically adjacent openings between the same two rooms can provide combined clearance. The crossing stays within its original gap. The path lists the required controls in order and can use a common button once for several doors. A shared toggle with conflicting door states can prevent passage. Check the actual opening before walking through it and query again if the state changes.
 
+## Retained path segments
+
+`NavMeshQuery.SegmentConstraintsVersion` is 1. Request a humanoid path with `KeepRoute`. The returned `RouteHandle.SegmentConstraints` is immutable. An empty array provides no permission. Otherwise element i describes the incoming edge to Path[i]. Element zero has no incoming edge. Use only the exact flags `NavSegmentFlags.Ladder | NavSegmentFlags.PauseCandidate` with a matching live LadderId. PauseFrom and PauseTo are open, normalized limits along that edge in travel order. Adjacent interior edges can share one safe climb interval. Interaction, gate, transition and forced movement prohibit a stop.
+
+Check `RouteValidation.SegmentConstraintsValid` on the current snapshot as well as the ordinary safe prefix. A change of ladder or landing can invalidate a pause without making the remaining path unreachable. Replace the array with that of the returned handle on every repair. Discard it on loss of the route, session or snapshot validity. Recheck occupancy, physical clearance, stationarity and the selected ladder in the consumer. These fields do not issue input or change steering. See [the offline example](../Examples/Offline/Program.cs) and [the segment tests](../Verification/Segments/Program.cs).
+
 ## Configure a profile
 
 - **Character size.** Supply positive `Width` and `Height`. Optional `GroundedSize` and `SwimSize` override the base dimensions. `GroundCenterHeight` measures the distance from the supporting surface to the center. Zero uses the baked height. Crouching requires `CanWalk`, `CanCrouch`, and `CrouchSize`. You can also set `CrouchCenterHeight`.

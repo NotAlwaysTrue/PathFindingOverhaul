@@ -54,9 +54,10 @@ internal sealed partial class QueryKernel
         for (int i = reverse.Count-1; i >= 0; i--)
         {
             var visit = visits[reverse[i]];
-            if (request.KeepRoute && crossed.TryGetValue(reverse[i],out var link))
-                crossings.Add((path.Count+visit.Count-1,link));
             for (int j = 0; j < visit.Count; j++) { Append(transitions[visit.First+j]); }
+            // Append can coalesce points. Map every crossing to the emitted cursor.
+            if (request.KeepRoute && crossed.TryGetValue(reverse[i],out var link))
+                crossings.Add((path.Count-1,link));
         }
     }
 
