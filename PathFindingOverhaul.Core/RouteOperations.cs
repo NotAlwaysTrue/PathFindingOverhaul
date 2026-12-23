@@ -122,6 +122,19 @@ public sealed partial class QuerySnapshot
             return Reject("Capabilities changed");
         var check = new QueryKernel();
         if (!check.Prepare(this,current)) return Reject("Invalid profile");
+        if (current.GroundedHullId is ushort deck && current.Profile.Type == NavQueryType.Humanoid &&
+            Map.Rooms.ContainsKey(deck) && !RemovedRooms.Contains(deck) &&
+            data.Nodes[cursor] is { HullId: ushort intended, Action: NavAction.Walk or NavAction.Stairs or NavAction.Crouch } next)
+        {
+            var anchor = data.Anchors[cursor];
+            if (anchor.Part >= Poses.Length) return Reject("Face removed");
+            var point = Poses[anchor.Part].World(anchor.Pose.Local(next.Position));
+            float height = current.Profile.GroundCenterHeight > 0 ? current.Profile.GroundCenterHeight : current.Profile.Height/2;
+            if (deck != intended && Math.Abs(point.Y-current.Start.Y) > height && !data.Nodes.Any(n => n.HullId == deck))
+                return Reject("Off route deck");
+            if (next.Action == NavAction.Stairs && check.PastLanding(data,cursor,deck))
+                return Reject("Stair landing passed");
+        }
         int first = -1,last = -1;
         string? reason = null;
         ushort? entity = null;
@@ -153,6 +166,7 @@ public sealed partial class QuerySnapshot
             if (n.HullId is ushort hull && Risks.GetValueOrDefault(hull) is var risk &&
                 (risk.Fire > a.Risk.Fire || risk.Pressure > a.Risk.Pressure || risk.Flooding > a.Risk.Flooding+.05f ||
                  risk.OxygenDeficit > a.Risk.OxygenDeficit+.05f)) Invalid(i,"Risk increased",hull);
+            QGate? crossing = null;
             foreach (var d in data.Gates)
             {
                 if (d.Node != i) continue;
@@ -160,12 +174,16 @@ public sealed partial class QuerySnapshot
                     g.Open != d.Open || g.Size != d.Size || g.Horizontal != d.Horizontal || Vector2.DistanceSquared(g.Center,d.Center+delta) > .01f ||
                     !current.ExcludedPassages.IsDefaultOrEmpty && current.ExcludedPassages.Contains(d.Id))
                     Invalid(i,"Passage changed",d.Id);
+                else crossing ??= g;
                 if (n.Action == NavAction.Dock && (!Extra.Values.Any(edges => edges.Any(e =>
                     e.Action == NavAction.Dock && e.To == Map.ById.GetValueOrDefault(n.FaceId,-1) &&
                     (e.Gate == d.Key || e.ArrivalGate == d.Key || e.MiddleGate == d.Key)))))
                     Invalid(i,"Dock disconnected",d.Id);
             }
-            if (!check.Segment(face,n,previous,point)) Invalid(i,"Posture, operation or obstruction changed",n.Interaction?.ObjectId);
+            QFace? source = null;
+            if (crossing != null && i > 0 && !TryFace(data.Nodes[i-1].FaceId,out source))
+                Invalid(i,"Passage approach removed",data.Nodes[i-1].HullId);
+            if (!check.Segment(face,n,previous,point,source,crossing)) Invalid(i,"Posture, operation or obstruction changed",n.Interaction?.ObjectId);
             previous = point;
         }
         if (data.Obstacle == null && Vector2.DistanceSquared(previous,current.End) >
@@ -251,6 +269,41 @@ public sealed partial class QuerySnapshot
 
 internal sealed partial class QueryKernel
 {
+    // The snapshot has no live stair fixtures. Require a supported outgoing
+    // walk beyond the last tread and requery instead of skipping any nodes.
+    internal bool PastLanding(RouteHandle.Data data,int cursor,ushort deck)
+    {
+        const float band = 12;
+        var nodes = data.Nodes;
+        var first = nodes[cursor];
+        Vector2 Position(int i)
+        {
+            var a = data.Anchors[i];
+            return world.Poses[a.Part].World(a.Pose.Local(nodes[i].Position));
+        }
+        var start = request.Start;
+        if (Position(cursor).Y < start.Y-band) return false;
+        bool onDeck = false;
+        for (int i = cursor; i < nodes.Length; i++)
+        {
+            var n = nodes[i];
+            if (n.SubmarineId != first.SubmarineId || n.HullId != first.HullId && n.HullId != deck ||
+                data.Anchors[i].Part >= world.Poses.Length || n.Interaction != null ||
+                (n.Tags & (NavTag.Platform | NavTag.Swim | NavTag.Climb)) != 0) return false;
+            if (!onDeck && n.Action == NavAction.Stairs) continue;
+            if (n.Action != NavAction.Walk || n.HullId != deck) return false;
+            var exit = Position(i-1);
+            var end = Position(i);
+            if (Math.Abs(end.Y-start.Y) > band) return false;
+            if (Math.Abs(exit.Y-end.Y) <= band && (start.X-exit.X)*(end.X-start.X) > 0)
+                return Supported(deck,start,end,NavAction.Walk);
+            // A zero-length portal emits only the receiving walk node at the turn.
+            if (onDeck) return false;
+            onDeck = true;
+        }
+        return false;
+    }
+
     internal bool Prepare(QuerySnapshot map,NavQueryRequest input)
     {
         world = map;
@@ -260,10 +313,10 @@ internal sealed partial class QueryKernel
         return Valid();
     }
 
-    internal bool Segment(QFace face,NavPathNode node,Vector2 start,Vector2 point)
+    internal bool Segment(QFace face,NavPathNode node,Vector2 start,Vector2 point,QFace? source,QGate? crossing)
     {
         if (!Visible(face) || Mode(face,point,node.Action == NavAction.Crouch) is not { } mode) return false;
-        if (node.Action is NavAction.Climb or NavAction.Swim or NavAction.Walk or NavAction.Crouch or NavAction.Steer &&
+        if (node.Action is NavAction.Climb or NavAction.Swim or NavAction.Walk or NavAction.Stairs or NavAction.Crouch or NavAction.Steer &&
             node.Action != mode) return false;
         if (node.Interaction is { } op)
         {
@@ -275,6 +328,12 @@ internal sealed partial class QueryKernel
             else if (!world.Gates.Values.Any(g => g.PassageId == op.PassageId && g.Enabled && !g.Open &&
                 !Excluded(g.PassageId) && g.Controls.Any(t => t.Id == op.ObjectId && t.Method == op.Method &&
                 CanOperate(t,point,face,mode)))) return false;
+        }
+        if (source != null && source.Sea != face.Sea && crossing is { } gate)
+        {
+            if (Mode(source,start) is not { } from) return false;
+            return ExteriorPassage(source,face,start,point,Box(from),gate,gate.Stack != null) &&
+                Clear(face,point,point,Box(mode));
         }
         return Clear(face,start,point,Box(mode));
     }

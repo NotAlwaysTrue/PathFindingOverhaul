@@ -121,6 +121,14 @@ Set `request.ExcludedPassages` to avoid multiple passages with the entire actor 
 
 Vertically adjacent openings between the same two rooms can provide combined clearance. The crossing stays within its original gap. The path lists the required controls in order and can use a common button once for several doors. A shared toggle with conflicting door states can prevent passage. Check the actual opening before walking through it and query again if the state changes.
 
+## Retained routes and live movement
+
+For a retained humanoid route, pass the current world position in `Start` to validation and repair. This checkout adds the optional `NavQueryRequest.GroundedHullId`. Set it to the current hull ID only after stable contact with a dry, level deck. Leave it null in water, in transit through a dock, during a fall, on stairs or on a ladder. It does not affect endpoint projection or ordinary searches.
+
+A height change to a mapped room outside the route can invalidate the current step in either direction. If the actor has passed the last stair node and a continuous walk to the outgoing point is available, validation also rejects the old cursor. Stop at `SafeThrough` and repair from the actual position. Repair can return a full replacement. Never skip interactions on the old route. If control changes, discard the old handle and pending results even when the position barely changes.
+
+At a gated exterior crossing the search and validation sweep the room geometry and check terrain and other vessels. Only the connected vessel's exterior approximation is exempt along the crossing. The live controller still owns door operation, local avoidance, movement and arrival. Confirm entry into the destination room before reporting arrival at a point near a landing.
+
 ## Retained path segments in 2.1.0
 
 `NavMeshQuery.SegmentConstraintsVersion` is 1. Request a humanoid path with `KeepRoute`. The returned `RouteHandle.SegmentConstraints` is immutable. An empty array provides no permission. Otherwise element i describes the incoming edge to Path[i]. Element zero has no incoming edge. Use only the exact flags `NavSegmentFlags.Ladder | NavSegmentFlags.PauseCandidate` with a matching live LadderId. PauseFrom and PauseTo are open, normalized limits along that edge in travel order. Adjacent interior edges can share one safe climb interval. Interaction, gate, transition and forced movement prohibit a stop.

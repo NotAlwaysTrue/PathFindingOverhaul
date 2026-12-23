@@ -72,6 +72,10 @@ public readonly record struct NavQueryRequest(NavQueryKind Kind, NavQueryProfile
     /// <summary>Skip these passages in route and mesh queries. Use the door item ID or the gap ID for a doorless opening.</summary>
     public System.Collections.Immutable.ImmutableArray<ushort> ExcludedPassages { get; init; }
 
+    /// <summary>Optional live hull for retained route validation and repair. Supply only for a
+    /// humanoid settled on a dry, level deck, outside ladders, stairs and docking passages.</summary>
+    public ushort? GroundedHullId { get; init; }
+
     /// <summary>For humanoid FindPath only. Allow an approach to the first obstacle if ordinary routing fails.</summary>
     public bool KeepRoute { get; init; }
     public long RequestId { get; init; }

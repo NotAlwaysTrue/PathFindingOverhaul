@@ -57,4 +57,5 @@ foreach (int direction in new[]{1,-1})
     route.Dispose();
     Check(!world.ValidateRoute(route,1,request).SegmentConstraintsValid,"disposed");
 }
+CrossingTests.Run(Check);
 Console.WriteLine($"PASS segments checks={checks}");

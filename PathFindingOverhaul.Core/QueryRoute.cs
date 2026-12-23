@@ -315,8 +315,8 @@ internal sealed partial class QueryKernel
             var q = p+delta;
             if (Mode(dest,q,mode == NavAction.Crouch) != mode || !Clear(face,at.Point,p,box) || !Clear(dest,q,q,otherBox)) { return false; }
             if (p == q) { return true; } // Both endpoint checks above already cover a zero-length seam.
-            if (face.Sea != dest.Sea && edge.Gate != null)
-            { return Clear(face.Sea ? dest : face,p,q,box); }
+            if (face.Sea != dest.Sea && edge.Gate is ushort gateId)
+                return ExteriorPassage(face,dest,p,q,box,world.Gates[gateId],stack != null);
             return Clear(face,p,q,box) && Clear(dest,p,q,otherBox);
         }
         if (!Connected(via))
@@ -402,6 +402,29 @@ internal sealed partial class QueryKernel
         action = edge.Action ?? (land.Y > via.Y+32 && mode == NavAction.Swim ? NavAction.Ascend : mode);
         steps.Add(new(new(edge.To,land,mode),action));
         return true;
+    }
+
+    // The room's exterior shell covers its open doors too. Ignore only that
+    // shell on the gated span, retaining real walls, terrain and other vessels.
+    private bool ExteriorPassage(QFace source,QFace target,Vector2 start,Vector2 end,
+        NavBounds box,QGate gate,bool planned)
+    {
+        var room = source.Sea ? target : source;
+        var sea = source.Sea ? source : target;
+        var delta = end-start;
+        float travel = gate.Horizontal ? delta.X : delta.Y;
+        float distance = gate.Horizontal ? gate.Center.X-start.X : gate.Center.Y-start.Y;
+        var at = Math.Abs(travel) < .001f ? end : start + delta*Math.Clamp(distance/travel,0,1);
+        var opening = new QPortal(at,at);
+        if (!Clip(ref opening,Clearance(gate,planned),box) || !Clear(room,start,end,box)) return false;
+        // Flood triangles are world-space and can have Part == 0 even on a vessel.
+        int owner = -1;
+        if (room.Sub is ushort id)
+        {
+            for (int i = 0; i < world.Map.Parts.Length; i++)
+                if (world.Map.Parts[i].Owner == id) { owner = i; break; }
+        }
+        return !Hit(sea,start,end,box,out _,out _,owner);
     }
 
     private QGate Clearance(QGate gate,bool planned)
