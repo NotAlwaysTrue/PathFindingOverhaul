@@ -10,14 +10,15 @@ namespace PathFindingOverhaul;
 
 // SteerThroughGap resets the path and aims at the room receiving water.
 // At a hatch this can steer a diver into the plating beside the opening.
-// Let path steering line up with the door. Keep the shortcut for breaches.
+// Keep a route through doors and permanent exterior openings even when
+// there is no door item. Preserve the shortcut for damaged walls.
 [HarmonyPatch(typeof(AIObjectiveGoTo), "SeekGaps")]
 internal static class ExteriorDoorApproach
 {
     static void Postfix(AIObjectiveGoTo __instance)
     {
         if (NavigationSettings.Crew && __instance.UsePathingOutside &&
-            __instance.TargetGap is { ConnectedDoor: not null } &&
+            __instance.TargetGap is { ConnectedDoor: not null } or { IsRoomToRoom: false, ConnectedWall: null } &&
             __instance.character is { CurrentHull: null, AIController: HumanAIController ai } &&
             ai.SteeringManager == ai.PathSteering)
         { __instance.TargetGap = null; }

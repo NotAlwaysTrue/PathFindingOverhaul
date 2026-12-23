@@ -19,36 +19,84 @@ internal sealed class BoundaryConstraints
     {
         if (actor.CurrentHull is Hull hull)
         {
-            if (!Submarine.RectContains(hull.WorldRect,b)) { return EnteringThroughDoor(actor,shape,a,b); }
+            if (!Submarine.RectContains(hull.WorldRect,b)) { return CrossingGap(actor,shape,a,b); }
             if (b.Y > hull.WorldSurface) { return false; }
             return !NavigationWorld.Instance.Geometry(RegionKey.Room(hull), shape).Blocked(a, b, shape, NavAction.Swim);
         }
-        if (ExteriorObstacles.Blocked(a,b,shape)) { return EnteringThroughDoor(actor,shape,a,b); }
+        if (ExteriorObstacles.Blocked(a,b,shape)) { return CrossingGap(actor,shape,a,b); }
         return !NavigationWorld.Instance.OceanClearanceBlocked(a,b,shape,null);
     }
 
-    // The half-second prediction can reach a door before its waypoint becomes
-    // current. Swimming can also advance past it before entering the room.
-    // Look across the adjacent landing or approach corner, never past a door.
-    private static bool EnteringThroughDoor(Character actor, AgentShape shape, Vector2 from, Vector2 to)
+    // The half-second sweep can reach an opening before its waypoint is
+    // current. Look across one approach corner or landing, never another gap.
+    private static int AdjacentGapIndex(SteeringPath path, WayPoint node, int step)
+    {
+        int index = path.CurrentIndex + step;
+        if ((uint)index < (uint)path.Nodes.Count && path.Nodes[index] is { ConnectedGap: null } corner &&
+            corner.CurrentHull == node.CurrentHull) { index += step; }
+        return index;
+    }
+
+    // A replan can discard the exit waypoint before the swimmer clears the
+    // vessel outline. Only consider an opening still touching the collider
+    // in the room immediately behind it, in the same physics frame.
+    private static Gap? OverlappingExit(Submarine sub, AgentShape shape, Vector2 from, Vector2 to)
+    {
+        var back = (from-to).ClampLength(Math.Max(shape.Right,shape.Top));
+        if (Hull.FindHull(from+back) is not Hull room || room.Submarine != sub) { return null; }
+        foreach (var gap in room.ConnectedGaps)
+        {
+            if (gap.IsRoomToRoom || gap.Submarine != sub || gap.ConnectedWall != null) { continue; }
+            var offset = from - gap.WorldPosition;
+            bool overlaps = gap.IsHorizontal
+                ? Math.Abs(offset.X) <= gap.Rect.Width * 0.5f + shape.Right
+                : Math.Abs(offset.Y) <= gap.Rect.Height * 0.5f + shape.Top;
+            if (overlaps && NavigationWorld.FitsOpening(gap,from,shape)) { return gap; }
+        }
+        return null;
+    }
+
+    private static bool CrossingGap(Character actor, AgentShape shape, Vector2 from, Vector2 to)
     {
         if (actor.AIController is not HumanAIController { SteeringManager: IndoorsSteeringManager
-                { CurrentPath: { Unreachable: false, CurrentNode: { } node } path } }) { return false; }
+                { CurrentPath: { Unreachable: false, CurrentNode: { } node } path } } ||
+            !Navigator.Routes.TryGetValue(path,out var route) || route.Shape.Actor != actor) { return false; }
         var origin = actor.CurrentHull;
         bool approaching = node.CurrentHull == origin;
-        int step = approaching ? 1 : -1;
-        int index = path.CurrentIndex + step;
-        if ((uint)index >= (uint)path.Nodes.Count) { return false; }
-        var crossing = path.Nodes[index];
-        if (crossing.ConnectedGap == null && crossing.CurrentHull == node.CurrentHull &&
-            (uint)(index + step) < (uint)path.Nodes.Count) { crossing = path.Nodes[index + step]; }
-        if (crossing.ConnectedGap is not { ConnectedDoor: { } door,
-                Submarine: { Removed: false } vessel } gap ||
-            !Navigator.Routes.TryGetValue(path,out var route) ||
-            route.Shape.Actor != actor || !NavigationWorld.Usable(gap,0,shape)) { return false; }
+        int index = path.CurrentIndex;
+        bool clearingExit = false;
+        // The hull changes before the swimmer's trailing edge clears the
+        // vessel outline. The first ocean waypoint may already be behind us.
+        if (node.ConnectedGap == null)
+        {
+            if (origin == null && approaching)
+            {
+                index = AdjacentGapIndex(path,node,-1);
+                clearingExit = (uint)index < (uint)path.Nodes.Count &&
+                    path.Nodes[index] is { CurrentHull: not null, ConnectedGap.IsRoomToRoom: false };
+            }
+            if (!clearingExit) { index = AdjacentGapIndex(path,node,approaching ? 1 : -1); }
+        }
+        Gap? opening = (uint)index < (uint)path.Nodes.Count ? path.Nodes[index].ConnectedGap : null;
+        if (opening == null && origin == null && approaching && actor.Submarine is { Removed: false } sub)
+        {
+            opening = OverlappingExit(sub,shape,from,to);
+            clearingExit = opening != null;
+        }
+        if (opening is not { ConnectedWall: null, Submarine: { Removed: false } vessel } gap ||
+            !NavigationWorld.Usable(gap,0,shape)) { return false; }
 
+        var door = gap.ConnectedDoor;
+        bool exiting = !gap.IsRoomToRoom && (origin != null || clearingExit);
         Hull room;
-        if (origin == null)
+        if (exiting)
+        {
+            if (door is { CanBeTraversed: false } || gap.linkedTo is not [Hull exit] ||
+                exit.Submarine != vessel || (origin != null && exit != origin) ||
+                (!clearingExit && (index + 1 >= path.Nodes.Count || path.Nodes[index + 1].CurrentHull != null))) { return false; }
+            room = exit;
+        }
+        else if (origin == null)
         {
             if (gap.IsRoomToRoom || gap.linkedTo is not [Hull entry] ||
                 (!approaching && node.CurrentHull != entry)) { return false; }
@@ -57,8 +105,8 @@ internal sealed class BoundaryConstraints
         else
         {
             // From a flooded airlock the next room may already be dry. Only
-            // accept the actual destination across this open interior door.
-            if (!gap.IsRoomToRoom || !door.CanBeTraversed || !gap.linkedTo.Contains(origin) ||
+            // accept the actual destination across this open passage.
+            if (door is { CanBeTraversed: false } || !gap.linkedTo.Contains(origin) ||
                 node.CurrentHull is not Hull destination || destination == origin ||
                 origin.Submarine != vessel || destination.Submarine != vessel ||
                 !gap.linkedTo.Contains(destination) || !Submarine.RectContains(destination.WorldRect,to)) { return false; }
@@ -68,12 +116,12 @@ internal sealed class BoundaryConstraints
         var center = gap.WorldPosition;
         var delta = to - from;
         float travel = gap.IsHorizontal ? delta.X : delta.Y;
-        var inward = room.WorldPosition - center;
-        if (travel * (gap.IsHorizontal ? inward.X : inward.Y) <= 0) { return false; }
+        var direction = exiting ? center - room.WorldPosition : room.WorldPosition - center;
+        if (travel * (gap.IsHorizontal ? direction.X : direction.Y) <= 0) { return false; }
         float distance = gap.IsHorizontal ? center.X - from.X : center.Y - from.Y;
         float margin = gap.IsHorizontal ? gap.Rect.Width * 0.5f + shape.Right : gap.Rect.Height * 0.5f + shape.Top;
         if (Math.Abs(distance) > Math.Abs(travel) + margin) { return false; }
-        if (!door.CanBeTraversed)
+        if (door is { CanBeTraversed: false })
         {
             // Don't project through a closed door while seeking its control.
             // Stop the sweep at the outside waypoint and keep the collider out.
@@ -87,7 +135,7 @@ internal sealed class BoundaryConstraints
         float t = Math.Clamp(distance / travel,0,1);
         var at = from + delta * t;
         if (!NavigationWorld.FitsOpening(gap,at,shape)) { return false; }
-        if (origin == null)
+        if (origin == null || exiting)
         {
             // The ocean outline covers the whole vessel. Sweep its real walls
             // and keep all other vessels and terrain in the obstacle check.
