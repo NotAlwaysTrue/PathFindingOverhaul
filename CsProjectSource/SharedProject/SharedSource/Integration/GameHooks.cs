@@ -211,6 +211,13 @@ internal static class RouteInvalidation
                 }
             }
         }
+        // A new objective can inherit the old search cooldown halfway up a ladder.
+        // Request its route now, still respecting the frame budget and retry delay.
+        if (previous == null && LadderRecovery.CanRecover(__instance.character))
+        {
+            __instance.Reset();
+            __instance.findPathTimer = -1;
+        }
         bool needsPath = previous == null || previous.Finished || previous.Unreachable;
         bool due = needsPath && __instance.findPathTimer < 0;
         if (!FrameBudget.CanSeek(due ? __instance : null) && __instance.findPathTimer <= 0)
@@ -404,7 +411,29 @@ internal static class LadderExitSteering
         if (__instance.character is not { AnimController: HumanoidAnimController anim } actor ||
             __instance.CurrentPath is not { } path) { return true; }
         AdvanceToLadderFoot(actor,path);
-        if (!actor.IsClimbing || !TryExit(actor,path,out var landing)) { return true; }
+        if (!actor.IsClimbing) { return true; }
+        if (!TryExit(actor,path,out var landing))
+        {
+            // A replan can start on a walk node, or end a descent on a solid
+            // deck (TryExit only matches platforms). Native steering releases
+            // up to half a collider early when the next node is a walk.
+            if (path.CurrentNode is not { IsInWater: false, ConnectedGap: null } current ||
+                !LadderRecovery.CanRecover(actor) ||
+                !Navigator.Routes.TryGetValue(path,out _)) { return true; }
+            // Keep direct transfers between aligned ladder sections. A second
+            // ladder across the room still requires walking on the deck first.
+            if (path.NextNode?.Ladders is Ladder nextLadder &&
+                (current.Ladders == null || nextLadder == current.Ladders ||
+                 Math.Abs(nextLadder.Item.WorldPosition.X - current.Ladders.Item.WorldPosition.X) <=
+                    ConvertUnits.ToDisplayUnits(anim.Collider.GetSize().X))) { return true; }
+            if (current.Ladders != null &&
+                (current.Ladders.Item != actor.SelectedSecondaryItem || path.NextNode is not { IsInWater: false } ||
+                 current.CurrentHull != actor.CurrentHull || current.Position.Y > actor.Position.Y ||
+                 actor.Position.Y - current.Position.Y > AgentShape.StandingHeight(anim))) { return true; }
+            __result = LadderRecovery.Land(__instance,anim);
+            if (!actor.IsClimbing && current.Ladders != null) { path.SkipToNode(path.CurrentIndex + 1); }
+            return false;
+        }
 
         __result = landing.Rise < 0 ? -Vector2.UnitY : Vector2.UnitY;
         if (landing.Rise < -Region.WalkBandHalfHeight ||
