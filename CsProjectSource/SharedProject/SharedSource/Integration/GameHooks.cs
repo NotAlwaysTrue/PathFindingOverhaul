@@ -97,6 +97,19 @@ internal static class LegacyOutdoorGraph
     }
 }
 
+// CrewManager resets the previous controller before handing it back to AI.
+// The order survives, but its path may still start on the player's old deck.
+[HarmonyPatch(typeof(HumanAIController), nameof(HumanAIController.Reset))]
+internal static class CrewRouteReset
+{
+    static void Postfix(HumanAIController __instance)
+    {
+        if (NavigationSettings.Core && __instance.Character is { IsOnPlayerTeam: true } &&
+            __instance.PathSteering is { } manager)
+        { RouteInvalidation.ResetForControlChange(manager); }
+    }
+}
+
 [HarmonyPatch(typeof(IndoorsSteeringManager), "CalculateSteeringSeek")]
 internal static class RouteInvalidation
 {
@@ -135,6 +148,15 @@ internal static class RouteInvalidation
     }
 
     private static readonly ConditionalWeakTable<IndoorsSteeringManager, Retry> retries = new();
+
+    internal static void ResetForControlChange(IndoorsSteeringManager manager)
+    {
+        retries.Remove(manager);
+        if (manager.CurrentPath is { } path && !Navigator.Routes.TryGetValue(path,out _) &&
+            !Navigator.Failures.TryGetValue(path,out _)) { return; }
+        manager.ResetPath();
+        manager.findPathTimer = -1;
+    }
 
     internal static void Discard(IndoorsSteeringManager manager)
     {

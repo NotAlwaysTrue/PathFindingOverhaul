@@ -19,11 +19,84 @@ internal sealed class BoundaryConstraints
     {
         if (actor.CurrentHull is Hull hull)
         {
-            if (!Submarine.RectContains(hull.WorldRect, b) || b.Y > hull.WorldSurface) { return false; }
+            if (!Submarine.RectContains(hull.WorldRect,b)) { return EnteringThroughDoor(actor,shape,a,b); }
+            if (b.Y > hull.WorldSurface) { return false; }
             return !NavigationWorld.Instance.Geometry(RegionKey.Room(hull), shape).Blocked(a, b, shape, NavAction.Swim);
         }
-        return !ExteriorObstacles.Blocked(a, b, shape) &&
-            !NavigationWorld.Instance.OceanClearanceBlocked(a, b, shape, null);
+        if (ExteriorObstacles.Blocked(a,b,shape)) { return EnteringThroughDoor(actor,shape,a,b); }
+        return !NavigationWorld.Instance.OceanClearanceBlocked(a,b,shape,null);
+    }
+
+    // The half-second prediction can reach a door before its waypoint becomes
+    // current. Swimming can also advance past it before entering the room.
+    // Look across the adjacent landing or approach corner, never past a door.
+    private static bool EnteringThroughDoor(Character actor, AgentShape shape, Vector2 from, Vector2 to)
+    {
+        if (actor.AIController is not HumanAIController { SteeringManager: IndoorsSteeringManager
+                { CurrentPath: { Unreachable: false, CurrentNode: { } node } path } }) { return false; }
+        var origin = actor.CurrentHull;
+        bool approaching = node.CurrentHull == origin;
+        int step = approaching ? 1 : -1;
+        int index = path.CurrentIndex + step;
+        if ((uint)index >= (uint)path.Nodes.Count) { return false; }
+        var crossing = path.Nodes[index];
+        if (crossing.ConnectedGap == null && crossing.CurrentHull == node.CurrentHull &&
+            (uint)(index + step) < (uint)path.Nodes.Count) { crossing = path.Nodes[index + step]; }
+        if (crossing.ConnectedGap is not { ConnectedDoor: { } door,
+                Submarine: { Removed: false } vessel } gap ||
+            !Navigator.Routes.TryGetValue(path,out var route) ||
+            route.Shape.Actor != actor || !NavigationWorld.Usable(gap,0,shape)) { return false; }
+
+        Hull room;
+        if (origin == null)
+        {
+            if (gap.IsRoomToRoom || gap.linkedTo is not [Hull entry] ||
+                (!approaching && node.CurrentHull != entry)) { return false; }
+            room = entry;
+        }
+        else
+        {
+            // From a flooded airlock the next room may already be dry. Only
+            // accept the actual destination across this open interior door.
+            if (!gap.IsRoomToRoom || !door.CanBeTraversed || !gap.linkedTo.Contains(origin) ||
+                node.CurrentHull is not Hull destination || destination == origin ||
+                origin.Submarine != vessel || destination.Submarine != vessel ||
+                !gap.linkedTo.Contains(destination) || !Submarine.RectContains(destination.WorldRect,to)) { return false; }
+            room = destination;
+        }
+
+        var center = gap.WorldPosition;
+        var delta = to - from;
+        float travel = gap.IsHorizontal ? delta.X : delta.Y;
+        var inward = room.WorldPosition - center;
+        if (travel * (gap.IsHorizontal ? inward.X : inward.Y) <= 0) { return false; }
+        float distance = gap.IsHorizontal ? center.X - from.X : center.Y - from.Y;
+        float margin = gap.IsHorizontal ? gap.Rect.Width * 0.5f + shape.Right : gap.Rect.Height * 0.5f + shape.Top;
+        if (Math.Abs(distance) > Math.Abs(travel) + margin) { return false; }
+        if (!door.CanBeTraversed)
+        {
+            // Don't project through a closed door while seeking its control.
+            // Stop the sweep at the outside waypoint and keep the collider out.
+            if (!approaching) { return false; }
+            delta = delta.ClampLength(Vector2.Distance(from,node.WorldPosition));
+            to = from + delta;
+            travel = gap.IsHorizontal ? delta.X : delta.Y;
+            float clearance = gap.IsHorizontal ? shape.Right : shape.Top;
+            if (travel == 0 || Math.Sign(travel) * (distance - travel) < clearance) { return false; }
+        }
+        float t = Math.Clamp(distance / travel,0,1);
+        var at = from + delta * t;
+        if (!NavigationWorld.FitsOpening(gap,at,shape)) { return false; }
+        if (origin == null)
+        {
+            // The ocean outline covers the whole vessel. Sweep its real walls
+            // and keep all other vessels and terrain in the obstacle check.
+            return ExteriorObstacles.ApproachClear(vessel,from,to,shape) &&
+                ExteriorObstacles.BreachClear(vessel,from,to,shape);
+        }
+        var world = NavigationWorld.Instance;
+        return !world.Geometry(RegionKey.Room(origin),shape).Blocked(from,at,shape,NavAction.Swim) &&
+            !world.Geometry(RegionKey.Room(room),shape).Blocked(at,to,shape,NavAction.Swim);
     }
 
     internal void Collect(AvoidanceAgent agent, Vector2 preferred, OrcaSolver output, SpatialHash hash, List<AvoidanceAgent> candidates)

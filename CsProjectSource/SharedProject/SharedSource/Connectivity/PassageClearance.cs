@@ -106,7 +106,7 @@ internal sealed partial class NavigationWorld
         return new(span.Middle.X,Math.Clamp(y,span.A.Y+1,span.B.Y-1));
     }
 
-    private static bool FitsOpening(Gap gap, Vector2 at, AgentShape shape)
+    internal static bool FitsOpening(Gap gap, Vector2 at, AgentShape shape)
     {
         var (min,max) = OpeningLimits(gap,shape);
         float value = gap.IsHorizontal ? at.Y : at.X;

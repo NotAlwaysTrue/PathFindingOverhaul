@@ -387,12 +387,14 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         if (BlockedExterior is { } ice && !ice.Intact) { return false; }
         if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor &&
             AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
-        // A broken floor can drop a walker below an otherwise valid, baked
-        // route. Replan from the actual room instead of steering at the ceiling.
+        // A fall or a change of control can put the walker on another deck.
+        // A detour back to the old node doesn't make that node a direct step.
+        // Discard before a reachability flood consumes the next seek's budget.
         if (shape.StandingOffset > 0 && shape.Actor is { AIController: HumanAIController, IsClimbing: false,
                 CurrentHull: Hull landed, AnimController: { InWater: false, Stairs: null } } walker &&
             path.CurrentNode is { CurrentHull: Hull intended } next && intended != landed &&
-            next.Submarine == walker.Submarine && next.WorldPosition.Y - walker.WorldPosition.Y > shape.StandingOffset &&
+            next.Submarine == walker.Submarine && Math.Abs(next.WorldPosition.Y - walker.WorldPosition.Y) > shape.StandingOffset &&
+            !NavigationWorld.Instance.IsDockingPassage(landed) &&
             RegionFor(RegionKey.Room(NavigationWorld.Instance.RoomAt(landed,walker.WorldPosition))) == null) { return false; }
         if (shape.Vessel is Submarine sub)
         {
