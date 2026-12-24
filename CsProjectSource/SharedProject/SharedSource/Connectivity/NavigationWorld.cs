@@ -743,7 +743,18 @@ internal sealed partial class NavigationWorld
     internal static bool HiddenInteriorDoor(Gap gap) =>
         gap.IsRoomToRoom && gap.ConnectedDoor?.Item.IsHidden == true;
 
-    internal static bool HiddenPassage(Gap gap) => gap.IsHidden ||
+    // HiddenInGame also occurs on open seams between the Hulls of one room.
+    // It must not grant access to a hidden door, wall breach or exterior gap.
+    private static bool OpenRoomSeam(Gap gap) =>
+        gap.IsRoomToRoom && !gap.Removed && !gap.IsDisabled && !gap.IsHiddenByLinkedEntity && !gap.IsDiagonal &&
+        gap.ConnectedDoor == null && gap.ConnectedWall == null && gap.Open >= 1 &&
+        gap.linkedTo[0] is Hull { Removed: false, IsDisabled: false } a &&
+        gap.linkedTo[1] is Hull { Removed: false, IsDisabled: false } b &&
+        a != b && a.Submarine != null && a.Submarine == b.Submarine && gap.Submarine == a.Submarine;
+
+    private static bool HiddenGap(Gap gap) => gap.IsHidden && !(gap.HiddenInGame && OpenRoomSeam(gap));
+
+    internal static bool HiddenPassage(Gap gap) => HiddenGap(gap) ||
         gap.ConnectedDoor is { Item.IsHidden: true } door && (!gap.IsRoomToRoom || !door.CanBeTraversed);
 
     internal static bool DockingOpening(Gap gap, float size, AgentShape shape) =>

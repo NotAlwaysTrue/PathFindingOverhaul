@@ -185,7 +185,7 @@ internal sealed partial class NavigationWorld
         }
         foreach (var hull in Hull.HullList)
         {
-            bakedPassages.Add(hull,hull.ConnectedGaps.Where(gap => !gap.Removed && !gap.IsHidden &&
+            bakedPassages.Add(hull,hull.ConnectedGaps.Where(gap => !gap.Removed && !HiddenGap(gap) &&
                 (gap.IsRoomToRoom || RegionKey.Room(hull).RequiresDockingAccess || !HiddenPassage(gap))).ToArray());
         }
         var timer = Stopwatch.StartNew();

@@ -139,6 +139,45 @@ internal sealed partial class NavigationWorld
         CombinedOpening(gap,NavigationSettings.Crew && shape.Actor?.AIController is HumanAIController ? shape.Actor : null,
             out _,cuts:shape.PlanStackCuts);
 
+    // A single opening can meet two vertically stacked Hulls on one side.
+    // Borrow clearance only at an open T junction. The crossing itself must
+    // still use the original gap and lead to its original destination.
+    private static Gap? SplitSection(Gap gap, Hull side, Hull shared, int y, bool above)
+    {
+        int Edge(Rectangle r) => above ? r.Y : r.Y-r.Height;
+        if (Edge(side.Rect) != y) { (side,shared) = (shared,side); }
+        var bounds = shared.Rect;
+        if (Edge(side.Rect) != y || (above ? bounds.Y <= y : bounds.Y-bounds.Height >= y)) { return null; }
+
+        bool left = side.Rect.Right == bounds.Left;
+        if (!left && side.Rect.Left != bounds.Right) { return null; }
+        int x = left ? bounds.Left : bounds.Right;
+        var opening = gap.Rect;
+        if (x < opening.Left || x > opening.Right || !OpenRoomSeam(gap)) { return null; }
+        foreach (var other in shared.ConnectedGaps)
+        {
+            if (other == gap || !other.IsHorizontal) { continue; }
+            var r = other.Rect;
+            if (r.Left > x || r.Right < x || (above ? r.Y-r.Height : r.Y) != y ||
+                r.Y > bounds.Y || r.Y-r.Height < bounds.Y-bounds.Height || !OpenRoomSeam(other)) { continue; }
+            var neighbor = (Hull)(other.linkedTo[0] == shared ? other.linkedTo[1] : other.linkedTo[0]);
+            var next = neighbor.Rect;
+            if ((left ? next.Right : next.Left) != x || (above ? next.Y-next.Height : next.Y) != y ||
+                r.Y > next.Y || r.Y-r.Height < next.Y-next.Height) { continue; }
+            foreach (var joint in side.ConnectedGaps)
+            {
+                if (joint.IsHorizontal || !joint.linkedTo.Contains(neighbor) || !OpenRoomSeam(joint)) { continue; }
+                var j = joint.Rect;
+                // The perpendicular gap can stop at the inside edge of the
+                // opening's frame. A connection elsewhere in the room won't do.
+                if (j.Y-j.Height <= y && j.Y >= y &&
+                    (left ? j.Left < x && j.Right >= Math.Max(opening.Left,r.Left)
+                          : j.Right > x && j.Left <= Math.Min(opening.Right,r.Right))) { return other; }
+            }
+        }
+        return null;
+    }
+
     private static OpeningSpan CombinedOpening(Gap gap, Character? actor, out List<Gap>? doors,
         bool collect = false, Gap? exclude = null, bool query = false, bool cuts = false, List<QSection>? snapshotSections = null)
     {
@@ -157,8 +196,21 @@ internal sealed partial class NavigationWorld
         float plane = Math.Clamp((left.Right+right.Left)*0.5f,rect.Left,rect.Right);
         int floor = int.MinValue, ceiling = int.MaxValue;
         var gaps = a.ConnectedGaps;
-        Span<OpeningSpan> sections = gaps.Count <= 32 ? stackalloc OpeningSpan[gaps.Count] : new OpeningSpan[gaps.Count];
+        int capacity = gaps.Count + 2;
+        Span<OpeningSpan> sections = capacity <= 34 ? stackalloc OpeningSpan[capacity] : new OpeningSpan[capacity];
         int count = 0;
+        if (gap.ConnectedDoor == null && gap.ConnectedWall == null)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                var extra = SplitSection(gap,a,b,i == 0 ? single.Bottom : single.Top,above:i != 0);
+                if (extra == null) { continue; }
+                int topY = extra.Rect.Y, bottomY = topY-extra.Rect.Height;
+                sections[count++] = new(bottomY,topY,false);
+                float center = rect.Y-rect.Height*.5f;
+                snapshotSections?.Add(new(extra.ID,bottomY-center,topY-center));
+            }
+        }
         foreach (var other in gaps)
         {
             if (other == gap || !other.IsHorizontal || other.IsDiagonal || !other.IsRoomToRoom ||
