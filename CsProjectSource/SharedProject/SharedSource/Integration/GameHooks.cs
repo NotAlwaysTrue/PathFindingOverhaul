@@ -598,16 +598,36 @@ internal static class DropSteering
     private static float ExitReach(RouteRecord route) => Math.Max(16,(route.Shape.Right - route.Shape.Left) / 2f);
 }
 
-// Native steering waits for the door it pressed. Other leaves on the same
-// button can have a longer opening animation.
 [HarmonyPatch(typeof(IndoorsSteeringManager), "GetDiffAndAdvance")]
-internal static class StackClearance
+internal static class DoorArrival
 {
     static bool Prefix(IndoorsSteeringManager __instance, ref Vector2 __result)
     {
         if (__instance.CurrentPath is not { Unreachable: false, Finished: false } path ||
-            !Navigator.Routes.TryGetValue(path,out var route) ||
-            !route.WaitingForStack(path.CurrentNode) && !route.WaitingForStack(path.NextNode)) { return true; }
+            !Navigator.Routes.TryGetValue(path,out var route)) { return true; }
+        if (__instance.character is { AIController: HumanAIController ai } actor)
+        {
+            var world = NavigationWorld.Instance;
+            var node = path.CurrentNode?.ConnectedDoor is { CanBeTraversed: false }
+                ? path.CurrentNode : path.NextNode;
+            if (node?.ConnectedDoor is { CanBeTraversed: false } door &&
+                route.IsNearDoor(actor,door,node.WorldPosition))
+            {
+                if (!world.WaitForDoor(actor,door))
+                {
+                    RouteInvalidation.Discard(__instance);
+                    __result = Vector2.Zero;
+                    return false;
+                }
+                // Keep the original steering and button logic running. A sensor
+                // can require a closer approach or a limb moving on the ladder.
+                StuckRecovery.HoldPosition(ai);
+                if (float.IsPositiveInfinity(__instance.checkDoorsTimer)) { __instance.checkDoorsTimer = 0.3f; }
+            }
+            else { world.StopWaiting(actor); }
+        }
+        // Other leaves on the same button can have a longer opening animation.
+        if (!route.WaitingForStack(path.CurrentNode) && !route.WaitingForStack(path.NextNode)) { return true; }
         __result = Vector2.Zero;
         return false;
     }
@@ -622,13 +642,12 @@ internal static class DoorRejection
     static void Postfix(IndoorsSteeringManager __instance, bool __state)
     {
         if (!__state || __instance.CurrentPath is not { Unreachable: true } path ||
-            __instance.character is not { AIController: HumanAIController } actor ||
-            !Navigator.Routes.TryGetValue(path,out var route)) { return; }
-        var node = path.NextNode?.ConnectedDoor != null ? path.NextNode : path.CurrentNode;
-        if (node?.ConnectedDoor is Door door && !route.IsNearDoor(actor,door,node.WorldPosition))
-        {
-            path.Unreachable = false;
-        }
+            __instance.character?.AIController is not HumanAIController ||
+            !Navigator.Routes.TryGetValue(path,out _)) { return; }
+        // A negative button check says nothing about proximity sensors or
+        // external controls. DoorArrival owns the timeout even while stationary.
+        if (path.NextNode?.ConnectedDoor != null || path.CurrentNode?.ConnectedDoor != null)
+        { path.Unreachable = false; }
     }
 }
 
@@ -636,7 +655,7 @@ internal static class DoorRejection
 internal static class ObstacleSteering
 {
     // Replanning or widening a breach must not restart the work budget.
-    private const double ResponseTime = 5;
+    private const double ResponseTime = NavigationWorld.DoorResponseTime;
     private sealed class Attempt(double until)
     {
         internal double WaitUntil = until;
@@ -726,7 +745,9 @@ internal static class ObstacleSteering
         if (Expired(move,key)) { return false; }
         if (!attempts.TryGetValue(key,out var attempt))
         {
-            attempt = new(door is { IsStuck: false, IsJammed: false } ? now + ResponseTime : now)
+            // A timed-out crossing has already had its full response window.
+            attempt = new(door is { IsStuck: false, IsJammed: false } &&
+                NavigationWorld.Instance.DoorAllowed(door,steering.character) ? now + ResponseTime : now)
             { Tool = route.ApproachTool! };
             attempts.Add(key,attempt);
             // Replan on arrival, then once more after waiting for automation.
@@ -837,7 +858,8 @@ internal static class ObstacleSteering
             // while waiting at a valid end node for the next path refresh.
             if (route.BlockedExterior != null) { __instance.IsPathDirty = false; }
             if (door?.LinkedGap is { } gap && (route.BlockedStack != null
-                ? NavigationWorld.CheckDoor(door,actor,approach.CurrentHull?.WorldPosition)
+                ? NavigationWorld.Instance.DoorAllowed(door,actor) &&
+                    NavigationWorld.CheckDoor(door,actor,approach.CurrentHull?.WorldPosition)
                 : NavigationWorld.Usable(gap,0,route.Shape)))
             {
                 var waypoint = PathViews.Location(approach.WorldPosition,approach.Submarine,approach.CurrentHull);

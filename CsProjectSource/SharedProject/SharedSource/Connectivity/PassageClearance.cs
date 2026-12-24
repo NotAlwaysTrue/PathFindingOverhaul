@@ -128,8 +128,8 @@ internal sealed partial class NavigationWorld
     private static bool OpenSection(Gap gap, Character? actor, bool query, bool cuts) =>
         !gap.Removed && !gap.IsDisabled && !HiddenPassage(gap) && gap.ConnectedWall == null &&
         (gap.ConnectedDoor is { } door ? !door.Impassable && (door.IsFullyOpen || door.IsBroken ||
-            !door.IsStuck && !door.IsJammed && door.OpeningSpeed > 0 &&
-            (query || actor != null && (door.IsOpen || Instance.DoorAllowed(door,actor))) ||
+            query && !door.IsStuck && !door.IsJammed && door.OpeningSpeed > 0 ||
+            actor != null && (door.IsOpen || Instance.DoorAllowed(door,actor)) ||
             query && door.IsFullyClosed && WallApproach.CanCut(door.Item) ||
             cuts && actor != null && CanCutSection(door,actor)) : OpenBreach(gap));
 

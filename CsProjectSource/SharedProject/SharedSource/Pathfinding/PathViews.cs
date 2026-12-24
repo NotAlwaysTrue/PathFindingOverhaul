@@ -330,13 +330,10 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             if (door.CanBeTraversed) { continue; }
             var point = new RoutePoint(from,at,gap);
             if (!PassesFilter(point) || NavigationWorld.ConflictingToggle(gap,doors)) { return false; }
-            // Door.IsOpen can change one update before Gap.Open. Vanilla
-            // skips the button-side predicate while the gap still reads open.
             var actor = shape.Actor!;
-            if (!door.IsStuck && !door.IsJammed && door.OpeningSpeed > 0 &&
-                NavigationWorld.Instance.DoorAllowed(door,actor) &&
-                (gap.Open < 0.9f || NavigationWorld.CheckDoor(door,actor,approach)) &&
-                SinglePenalty(point,approach) is float cost && float.IsFinite(cost)) { continue; }
+            if (NavigationWorld.Instance.DoorAllowed(door,actor) &&
+                (CanApproachBlockedDoors || SinglePenalty(point,approach) is float cost && float.IsFinite(cost)))
+            { continue; }
             if (!shape.PlanStackCuts || protectedGoal == door.Item || protectedGoal == gap ||
                 !NavigationWorld.CanCutSection(door,actor)) { return false; }
             blocker ??= door;
@@ -520,8 +517,11 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // A missing wall section can have a fluid opening below 0.9 even though the collider is gone.
         // Keep the real gap for caller filters and route invalidation.
         bool openWall = b.Gap is { ConnectedWall: not null } opening && NavigationWorld.OpenBreach(opening);
-        var destination = openWall || ignoreDoorAccess && b.Gap?.ConnectedDoor is { CanBeTraversed: false }
-            ? b with { Gap = null } : b;
+        // Skip vanilla's speculative button check only for the native crew
+        // callbacks. Filters, costs and the returned path still see the door.
+        bool deferAccess = b.Gap?.ConnectedDoor is { CanBeTraversed: false } &&
+            (ignoreDoorAccess || CanApproachBlockedDoors);
+        var destination = openWall || deferAccess ? b with { Gap = null } : b;
         float? singleCost = nativeStep && destination.Gap == null ? 0f : SinglePenalty(destination,approach);
         if (singleCost == null || !PassesFilter(b))
         {
@@ -536,7 +536,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             var rates = movement!.Value;
             bool climb = Climbs(a,b);
             IntegratePassage(origin, b.Region.Key.Hull, a.World,b.World,exposure,rates,climb,ref cost);
-            AddDoorTime(a.Gap?.ConnectedDoor,destination.Gap?.ConnectedDoor,ref cost);
+            AddDoorTime(a.Gap?.ConnectedDoor,b.Gap?.ConnectedDoor,ref cost);
             return cost.Total + Math.Max(0,singleCost.Value) / rates.Fastest;
         }
         var destinationView = HasCallbacks ? View(destination) : null;
@@ -544,7 +544,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         float? penalty = sourceView != null && !nativeStep ? finder.GetNodePenalty!(sourceView,destinationView!) : singleCost;
         if (!penalty.HasValue && CanWalkDirectlyUp && Region.IsDirectAscent(a,b,NativeActor))
         {
-            penalty = DirectAscentPenalty(a,b);
+            penalty = DirectAscentPenalty(a,destination);
         }
         if (!penalty.HasValue || !float.IsFinite(penalty.Value))
         { BlockedReason = "Movement or edge callback rejected passage"; return float.PositiveInfinity; }
@@ -552,6 +552,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         // when a custom node predicate prevents isolating vanilla room costs.
         if (UsesCrewRates && origin != null && (NavigationSettings.Environment || NativeNodes)) { penalty = singleCost; }
         var result = new RouteCost();
+        if (deferAccess && movement.HasValue) { AddDoorTime(a.Gap?.ConnectedDoor,b.Gap?.ConnectedDoor,ref result); }
         Accumulate(sourceView?.Waypoint, destinationView?.Waypoint, a.Region.Key.Hull, b.Region.Key.Hull,
             a.World,b.World,exposure,ref result);
         return result.Total + Math.Max(0, penalty.Value) / (movement?.Fastest ?? 1);

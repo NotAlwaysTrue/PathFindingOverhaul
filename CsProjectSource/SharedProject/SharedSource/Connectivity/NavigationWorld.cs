@@ -785,7 +785,12 @@ internal sealed partial class NavigationWorld
         if (gap.ConnectedDoor is Door door)
         {
             if (door.Impassable) { return false; }
-            if (door.CanBeTraversed || ignoreDoorAccess || shape.Actor == null) { return true; }
+            if (ignoreDoorAccess || shape.Actor == null) { return true; }
+            if (door.CanBeTraversed)
+            {
+                Instance.ClearDoorFailure(shape.Actor,door);
+                return true;
+            }
             return Instance.DoorAllowed(door,shape.Actor) ||
                 shape.PlanStackCuts && gap.IsHorizontal && gap.IsRoomToRoom && CanCutSection(door,shape.Actor);
         }
@@ -804,12 +809,56 @@ internal sealed partial class NavigationWorld
     private sealed class DoorPermissions
     {
         internal readonly Dictionary<Door,(double Tick,bool Allowed)> Doors = new();
+        internal readonly Dictionary<Door,double> RetryAfter = new();
+        internal Door? WaitingFor;
+        internal double WaitUntil, LastNear;
         internal double Checked = -1;
         internal long Revision;
     }
     private readonly Dictionary<Character,DoorPermissions> doorAccess = new();
+    // A closed door may be driven by arbitrary wiring. Only a failed attempt
+    // at the actual opening can rule it out for this crew member.
+    internal const double DoorResponseTime = 5;
+    private const double DoorRetryDelay = 15;
+
+    internal bool WaitForDoor(Character actor, Door door)
+    {
+        if (!doorAccess.TryGetValue(actor,out var access)) { doorAccess[actor] = access = new(); }
+        double now = Timing.TotalTimeUnpaused;
+        if (access.WaitingFor != door || now - access.LastNear > 0.5)
+        {
+            access.WaitingFor = door;
+            access.WaitUntil = now + DoorResponseTime;
+        }
+        access.LastNear = now;
+        if (now < access.WaitUntil) { return true; }
+        access.WaitingFor = null;
+        access.RetryAfter[door] = now + DoorRetryDelay;
+        access.Revision++;
+        return false;
+    }
+
+    internal void StopWaiting(Character actor)
+    {
+        if (doorAccess.TryGetValue(actor,out var access)) { access.WaitingFor = null; }
+    }
+
+    private void ClearDoorFailure(Character actor, Door door)
+    {
+        if (doorAccess.TryGetValue(actor,out var access) && access.RetryAfter.Remove(door))
+        { access.Revision++; }
+    }
+
     internal bool DoorAllowed(Door door, Character actor)
     {
+        if (actor.AIController is HumanAIController)
+        {
+            if (!doorAccess.TryGetValue(actor,out var state) ||
+                !state.RetryAfter.TryGetValue(door,out double retry)) { return true; }
+            if (!door.CanBeTraversed && Timing.TotalTimeUnpaused < retry) { return false; }
+            ClearDoorFailure(actor,door);
+            return true;
+        }
         if (!doorAccess.TryGetValue(actor,out var access)) { doorAccess[actor] = access = new(); }
         bool cached = access.Doors.TryGetValue(door,out var entry);
         if (cached && entry.Tick == Timing.TotalTime) { return entry.Allowed; }
@@ -868,6 +917,13 @@ internal sealed partial class NavigationWorld
         if (actor == null || !doorAccess.TryGetValue(actor,out var access)) { return 0; }
         if (access.Checked == Timing.TotalTime) { return access.Revision; }
         access.Checked = Timing.TotalTime;
+        foreach (var door in access.RetryAfter.Keys)
+        {
+            if (door.Item.Removed || door.CanBeTraversed || Timing.TotalTimeUnpaused >= access.RetryAfter[door])
+            {
+                ClearDoorFailure(actor,door);
+            }
+        }
         foreach (var door in access.Doors.Keys)
         {
             if (door.Item.Removed) { access.Doors.Remove(door); access.Revision++; }

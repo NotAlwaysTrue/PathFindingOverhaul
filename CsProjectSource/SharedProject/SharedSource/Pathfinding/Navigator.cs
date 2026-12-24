@@ -155,10 +155,13 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     {
         var size = door.Item.Rect.Size;
         Vector2 diff = door.Item.WorldPosition - actor.WorldPosition;
+        // A descending climber can rest on the lid with the feet below the
+        // collider. Measure the lower extent from the controller's floor height.
         return door.LinkedGap.IsHorizontal
             ? Math.Abs(diff.X) <= (size.X + shape.Right - shape.Left) / 2f + 16 &&
                 Math.Abs(waypoint.Y - actor.WorldPosition.Y) <= (shape.Top - shape.Bottom) / 2f + 16
-            : Math.Abs(diff.Y) <= (size.Y + shape.Top - shape.Bottom) / 2f + 16 &&
+            : Math.Abs(diff.Y) <= size.Y / 2f + 16 +
+                Math.Max((shape.Top - shape.Bottom) / 2f, diff.Y < 0 ? shape.StandingOffset : 0) &&
                 Math.Abs(waypoint.X - actor.WorldPosition.X) <= (shape.Right - shape.Left) / 2f + 16;
     }
     internal RouteStep[] Steps { get; private set; } = [];
@@ -174,7 +177,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         {
             if (gap.Removed || gap.IsDisabled || gap.ConnectedDoor is not { Impassable: false } door) { return false; }
             if (door.IsBroken || door.IsFullyOpen) { continue; }
-            if (door.IsStuck || door.IsJammed || door.OpeningSpeed <= 0) { return false; }
+            if (!door.CanBeTraversed && shape.Actor is { } actor &&
+                !NavigationWorld.Instance.DoorAllowed(door,actor)) { return false; }
             if (door.IsOpen) { pending = gap; }
             else
             {
