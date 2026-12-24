@@ -144,7 +144,7 @@ Check `RouteValidation.SegmentConstraintsValid` on the current snapshot as well 
 
 ## Destructive paths
 
-Use matching 2.1.1 assemblies for destructive requests.
+Use matching 2.1.2 assemblies for destructive requests.
 
 Destruction defaults to `NavDestruction.None`. Only humanoid `FindPath` requests can opt in. Other kinds or profile types with nonzero flags return `InvalidInput`. The profile needs `CanInteract` for a destructive approach. Set only the flags that the actor's tools and your policy permit.
 
