@@ -43,15 +43,26 @@ internal sealed partial class NavigationWorld
     internal static bool LiveOpening(bool removed,bool disabled,float open) =>
         !removed && !disabled && open > 0.05f;
 
+    private (Hull Hull, Gap Gap, Gap? Middle)? DockConnection(DockingPort port)
+    {
+        if (port.DockingTarget is not { } other || !dockingAnchors.TryGetValue(other, out var peer)) { return null; }
+        return (peer.Hull, peer.Gap, DockingRoute.MiddleOpening(port, other));
+    }
+
+    private (Hull Hull, Gap Gap)? DockPeer(DockingPort port, AgentShape shape, float width)
+    {
+        if (DockConnection(port) is not { Middle: { } middle } peer || !Usable(middle, width, shape) ||
+            !Usable(dockingAnchors[port].Gap, width, shape) || !Usable(peer.Gap, width, shape)) { return null; }
+        return (peer.Hull, peer.Gap);
+    }
+
     internal bool ConnectedHatches(Gap a, Gap b, AgentShape shape, float width)
     {
-        foreach (var (port,anchor) in dockingAnchors)
+        foreach (var (port, anchor) in dockingAnchors)
         {
-            if (anchor.Gap != a || port.DockingTarget is not { } peer ||
-                !dockingAnchors.TryGetValue(peer,out var other) || other.Gap != b) { continue; }
-            return DockingRoute.MiddleOpening(port,peer) is { } middle &&
-                LiveOpening(middle.Removed,middle.IsDisabled,middle.Open) &&
-                Usable(middle,width,shape);
+            if (anchor.Gap != a || DockConnection(port) is not { } peer || peer.Gap != b) { continue; }
+            return peer.Middle is { } middle && LiveOpening(middle.Removed, middle.IsDisabled, middle.Open) &&
+                Usable(middle, width, shape);
         }
         return false;
     }

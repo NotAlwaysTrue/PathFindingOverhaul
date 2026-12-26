@@ -95,12 +95,9 @@ internal sealed class Face
     }
 }
 
-internal sealed class FaceIsland
+internal sealed partial class FaceIsland
 {
     internal readonly List<Face> Faces = new();
-#if DEBUG
-    internal bool Reachable;
-#endif
 }
 
 internal static class MeshMath

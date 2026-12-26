@@ -226,6 +226,20 @@ internal static class ReactorOrderTargets
     }
 }
 
+// AIObjectiveLoop rounds a positive score below one down to zero. A small
+// internal leak can therefore leave an explicit Fix Leaks order idle.
+// Keep the target filters, per-leak ranking and autonomous priorities intact.
+[HarmonyPatch(typeof(AIObjectiveFixLeaks), "GetTargetPriority")]
+internal static class OrderedLeakPriority
+{
+    static void Postfix(AIObjectiveFixLeaks __instance, ref float __result)
+    {
+        if (NavigationSettings.Crew && __result is > 0 and < 1 &&
+            __instance.objectiveManager.IsOrder(__instance))
+        { __result = 1; }
+    }
+}
+
 // Keep vanilla's eligibility checks. A usable hatch on the destination
 // alone does not mean the repairer can cross the intervening vessels.
 [HarmonyPatch(typeof(AIObjectiveFixLeaks), "IsValidTarget", typeof(Gap))]

@@ -49,13 +49,10 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai, bool observe = 
         return new(wet * EnvironmentProfile.FloodWeight, combat, fire, pressure * EnvironmentProfile.PressureWeight);
     }
 
-    // Split at exposure boundaries before integrating. Small fires must not disappear on long edges.
-    internal static bool Unsafe(bool known, float oxygen, float air, bool item) =>
-        known && (oxygen < 30 && air > 0 || item);
-
     internal bool Unsafe(Hull h) => ai.UnsafeHulls.Contains(h) &&
-        Unsafe(true,h.OxygenPercentage,Profile.Air,HasDangerousItem(h));
+        (h.OxygenPercentage < 30 && Profile.Air > 0 || HasDangerousItem(h));
 
+    // Split at exposure boundaries before integrating. Small fires must not disappear on long edges.
     internal void Integrate(Hull h, Vector2 from, Vector2 to, float distance, float drySpeed, float swimSpeed, ref RouteCost cost)
     {
         var s = Room(h);
@@ -71,7 +68,7 @@ internal sealed class EnvironmentEvaluator(HumanAIController ai, bool observe = 
         using var timer = new NavigationMetrics.Sample(NavigationMetrics.Evaluation);
         Vector2 a = from - h.WorldPosition, b = to - h.WorldPosition, d = b - a;
         float wet = s.Water > 0 ? FloodingCost.Fraction(a.Y, b.Y, s.Surface) : 0;
-        cost.Travel += distance * ((1 - wet) / drySpeed + wet / swimSpeed);
+        cost.Travel += FloodingCost.TravelTime(distance, wet, drySpeed, swimSpeed);
         // Outside the wading band, flood risk is constant. With no other
         // exposure boundaries the whole segment is one integration interval.
         if (s.Fires.Count == 0 && !hasContacts && (d.Y == 0 ||

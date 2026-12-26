@@ -31,10 +31,6 @@ internal sealed partial class MeshPreview(bool ocean)
     private double refreshAt;
     private double nextWindowChange;
     internal static AgentShape Profile => primary.agent;
-#if DEBUG
-    internal static string Coverage => $"{primary.snapshots.Count + sea.snapshots.Count}/{primary.requested + sea.requested} regions, {primary.TriangleCount + sea.TriangleCount} triangles";
-    private int TriangleCount => snapshots.Values.Sum(s => s.Vertices.Length / 3);
-#endif
 
     internal static void Clear()
     {

@@ -52,22 +52,26 @@ internal sealed partial class Region
 
 internal static partial class Navigator
 {
-    // Only apply objective distances when this query actually targets the
-    // objective. Preflight queries can use the same finder for another point.
+    // Preflight queries can use the same finder for an unrelated point.
+    private static (AIObjectiveGoTo Move, ISpatialEntity Target)? ActiveMoveTarget(AgentShape shape, Vector2 end) =>
+        shape.Actor?.AIController is HumanAIController ai &&
+        ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: { } target } move &&
+        target is not (Gap or Entity { Removed: true }) && Vector2.DistanceSquared(target.WorldPosition,end) <= 16
+            ? (move,target) : null;
+
     private readonly record struct CrewDestination(ISpatialEntity Target, Vector2 Origin, float Reach, bool Square)
     {
         internal bool Interact => Target is Item or Character;
 
         internal static CrewDestination? For(AgentShape shape, Vector2 end)
         {
-            if (shape.Actor?.AIController is not HumanAIController ai ||
-                ai.ObjectiveManager.GetActiveObjective() is not AIObjectiveGoTo { Target: { } target } move ||
-                target is Gap or Entity { Removed: true } ||
-                Vector2.DistanceSquared(target.WorldPosition,end) > 16) { return null; }
+            if (ActiveMoveTarget(shape,end) is not { } goal) { return null; }
+            var (move,target) = goal;
+            var actor = shape.Actor!;
             var origin = target.WorldPosition;
-            bool square = !move.AlwaysUseEuclideanDistance && !shape.Actor.AnimController.InWater;
+            bool square = !move.AlwaysUseEuclideanDistance && !actor.AnimController.InWater;
             if (!square && move.UseDistanceRelativeToAimSourcePos)
-            { origin -= shape.Actor.AnimController.AimSourceWorldPos - shape.Actor.WorldPosition; }
+            { origin -= actor.AnimController.AimSourceWorldPos - actor.WorldPosition; }
             return new(target,origin,move.CloseEnough,square);
         }
 
@@ -77,13 +81,15 @@ internal static partial class Navigator
             return Square ? Math.Abs(d.X) <= Reach && Math.Abs(d.Y) <= Reach : d.LengthSquared() < Reach * Reach;
         }
 
-        internal bool Allows(Face face, Vector2 point, AgentShape shape)
+        internal bool Allows(Face face, Vector2 point, AgentShape shape) =>
+            !Interact || InRange(point) && AllowsInteraction(face,point,shape);
+
+        internal bool AllowsInteraction(Face face, Vector2 point, AgentShape shape)
         {
-            if (!Interact) { return true; }
             // A climb-only point may be within reach on the mesh while the
             // climber hangs on the opposite side of the ladder. Require a
             // supported landing or actual swimming depth for interaction.
-            return InRange(point) && (face.Region.CanSwimAt(face,point,shape) ||
+            return (face.Region.CanSwimAt(face,point,shape) ||
                 face.Has(NavTag.Walk) && face.Supported(shape.Actor) &&
                 (face.Has(NavTag.Stairs) || !face.Region.Buried(point))) &&
                 Visible(Target.WorldPosition,point,face.Region);
@@ -100,8 +106,7 @@ internal static partial class Navigator
         if (room.Key.Hull == null || !shape.Walk || shape.Actor?.AIController is not HumanAIController)
         { return true; }
         return room.DestinationMode(face,point,shape,policy) is { } mode &&
-            !room.Blocked(point,point,shape,mode) && !ExteriorObstacles.SegmentBlocked(room.Key,point,point,shape) &&
-            NavigationWorld.Instance.DockingAccess(shape).Allows(face) &&
+            !room.Blocked(point,point,shape,mode) &&
             (!visibility || Visible(end,point,room)) && CrewDestination.For(shape,end)?.Allows(face,point,shape) != false;
     }
 
@@ -115,12 +120,11 @@ internal static partial class Navigator
         best = -1;
         destination = default;
         cost = SearchCost.Infinity;
-        var access = NavigationWorld.Instance.DockingAccess(shape);
         var local = room.ToLocal(goal.Origin);
         for (int i = 0; i < visits.Count; i++)
         {
             var v = visits[i];
-            if (v.Face.Region != room || v.G.Doors != 0 || v.G >= cost || !access.Allows(v.Face)) { continue; }
+            if (v.Face.Region != room || v.G.Doors != 0 || v.G >= cost) { continue; }
             var closest = room.ToWorld(v.Face.Closest(local));
             // A partial obstruction can leave the arrival usable even when
             // the closest point on this triangle has no clear approach.
@@ -131,8 +135,8 @@ internal static partial class Navigator
                     room.DestinationMode(v.Face,p,shape,policy) is not { } mode ||
                     !goal.Interact && mode == NavAction.Walk && !v.Face.Has(NavTag.Stairs) && room.Buried(p) ||
                     room.Blocked(v.Node.World,p,shape,mode) ||
-                    ExteriorObstacles.SegmentBlocked(room.Key,v.Node.World,p,shape) ||
-                    !policy.Endpoint(v.Face,p,false) || !goal.Allows(v.Face,p,shape) || visibility && !Visible(end,p,room))
+                    !policy.Endpoint(v.Face,p,false) || goal.Interact && !goal.AllowsInteraction(v.Face,p,shape) ||
+                    visibility && !Visible(end,p,room))
                 { continue; }
                 var candidate = new RoutePoint(room,p);
                 var score = v.G + policy.Step(v.Node,candidate);

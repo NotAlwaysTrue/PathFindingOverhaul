@@ -39,14 +39,6 @@ internal sealed partial class NavigationWorld
             h.Submarine == port.Item.Submarine && h.ShouldBeSaved && !h.Removed) is Hull room
             ? (room,gap) : null;
 
-    private (Hull Hull,Gap Gap)? DockPeer(DockingPort port,AgentShape shape,float width)
-    {
-        if (port.DockingTarget is not { } other || DockingRoute.MiddleOpening(port,other) is not Gap middle ||
-            !Usable(middle,width,shape) ||
-            !dockingAnchors.TryGetValue(other,out var peer) || !Usable(dockingAnchors[port].Gap,width,shape) ||
-            !Usable(peer.Gap,width,shape)) { return null; }
-        return peer;
-    }
     private bool frozen;
     private bool preparing;
     internal bool Frozen => frozen;
@@ -80,11 +72,10 @@ internal sealed partial class NavigationWorld
         internal bool Contains(int x, int y) => x >= Left && x <= Right && y >= Bottom && y <= Top;
     }
     internal TileBounds? SeaBounds { get; private set; }
+    static partial void RecordProbeReachability(List<Region> regions, ReachMap map);
+
     private AgentShape? crewShape;
     internal AgentShape CrewShape => crewShape ??= LoadCrewShape();
-#if DEBUG
-    internal AgentShape? CrewCrouchShape => CrewShape.Crouching();
-#endif
 
     private static HumanRagdollParams? LoadCrewRagdoll()
     {
@@ -312,16 +303,7 @@ internal sealed partial class NavigationWorld
             }
         }
         foreach (var island in dockingIslands) { map.Known.TryAdd(island,true); }
-#if DEBUG
-        foreach (var region in regions)
-        {
-            foreach (var island in region.Islands)
-            {
-                island.Reachable |= map.Known.GetValueOrDefault(island);
-            }
-            region.ReachabilityVersion = map.Revision;
-        }
-#endif
+        RecordProbeReachability(regions, map);
         map.Complete = true;
         bakedReach[shape] = map;
     }

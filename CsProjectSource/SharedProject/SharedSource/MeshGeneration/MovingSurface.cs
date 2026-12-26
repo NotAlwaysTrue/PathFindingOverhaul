@@ -93,7 +93,7 @@ internal sealed partial class NavigationWorld
 {
     private readonly Dictionary<Body,MovingSurface> movingSurfaces = new();
     private readonly List<MovingSurface> mobileTerrain = new();
-    private readonly Dictionary<(int X,int Y),List<MovingSurface>> fixedIce = new();
+    private readonly FixedIceIndex fixedIce = new();
     private readonly Dictionary<object,List<(RegionKey Key,AgentShape Shape)>> ownedMeshes = new();
     private World? observedWorld;
     internal IEnumerable<MovingSurface> MovingSurfaces => mobileTerrain;
@@ -102,14 +102,49 @@ internal sealed partial class NavigationWorld
     {
         foreach (var surface in mobileTerrain)
         { if (surface.Overlaps(lo,hi)) { return true; } }
-        if (fixedIce.Count == 0) { return false; }
-        var min = RegionKey.Ocean(lo); var max = RegionKey.Ocean(hi);
-        for (int x=min.X; x<=max.X; x++)
-            for (int y=min.Y; y<=max.Y; y++)
-                if (fixedIce.TryGetValue((x,y),out var candidates))
-                    foreach (var surface in candidates)
-                    { if (surface.Overlaps(lo,hi)) { return true; } }
-        return false;
+        return fixedIce.Overlaps(lo, hi);
+    }
+
+    private sealed class FixedIceIndex
+    {
+        private readonly Dictionary<(int X, int Y), List<MovingSurface>> tiles = new();
+
+        internal void Clear() => tiles.Clear();
+        internal void Add(MovingSurface surface) => Update(surface, add: true);
+        internal void Remove(MovingSurface surface) => Update(surface, add: false);
+
+        private void Update(MovingSurface surface, bool add)
+        {
+            var (min, max) = surface.TileRange;
+            for (int x = min.X; x <= max.X; x++)
+            for (int y = min.Y; y <= max.Y; y++)
+            {
+                if (!tiles.TryGetValue((x, y), out var list))
+                {
+                    if (!add) { continue; }
+                    tiles[(x, y)] = list = [];
+                }
+                if (add) { list.Add(surface); }
+                else if (list.Remove(surface) && list.Count == 0) { tiles.Remove((x, y)); }
+            }
+        }
+
+        internal bool Overlaps(Vector2 lo, Vector2 hi)
+        {
+            if (tiles.Count == 0) { return false; }
+            var min = RegionKey.Ocean(lo);
+            var max = RegionKey.Ocean(hi);
+            for (int x = min.X; x <= max.X; x++)
+            for (int y = min.Y; y <= max.Y; y++)
+            {
+                if (!tiles.TryGetValue((x, y), out var candidates)) { continue; }
+                foreach (var surface in candidates)
+                {
+                    if (surface.Overlaps(lo, hi)) { return true; }
+                }
+            }
+            return false;
+        }
     }
 
     private void PrepareMovingSurfaces(Level loaded)
@@ -132,27 +167,14 @@ internal sealed partial class NavigationWorld
             var surface = new MovingSurface(body);
             movingSurfaces.Add(body,surface);
             if (body.BodyType != BodyType.Static) { mobileTerrain.Add(surface); continue; }
-            var (min, max) = surface.TileRange;
-            for (int x=min.X; x<=max.X; x++)
-                for (int y=min.Y; y<=max.Y; y++)
-                {
-                    if (!fixedIce.TryGetValue((x,y),out var list)) { fixedIce[(x,y)] = list = []; }
-                    list.Add(surface);
-                }
+            fixedIce.Add(surface);
         }
     }
 
     private void OnBodyRemoved(World sender,Body body)
     {
         if (!movingSurfaces.Remove(body,out var surface)) { return; }
-        if (!mobileTerrain.Remove(surface))
-        {
-            var (min, max) = surface.TileRange;
-            for (int x=min.X; x<=max.X; x++)
-                for (int y=min.Y; y<=max.Y; y++)
-                    if (fixedIce.TryGetValue((x,y),out var list))
-                    { list.Remove(surface); if (list.Count == 0) { fixedIce.Remove((x,y)); } }
-        }
+        if (!mobileTerrain.Remove(surface)) { fixedIce.Remove(surface); }
         RemoveOwnedMeshes(surface);
     }
 

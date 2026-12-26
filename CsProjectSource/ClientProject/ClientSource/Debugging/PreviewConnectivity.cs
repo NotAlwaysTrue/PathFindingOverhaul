@@ -5,7 +5,7 @@ namespace PathFindingOverhaul;
 
 // Temporary connectivity for DebugAI. A wall can split a single baked triangle
 // into separate pieces. Flood those pieces through every open part of each portal.
-internal sealed class PreviewConnectivity(AgentShape shape)
+internal sealed partial class PreviewConnectivity(AgentShape shape)
 {
     internal const int ClipScale = 256;
     private sealed class Piece(Face face,PolyPath64? polygon)
@@ -192,10 +192,6 @@ internal sealed class PreviewConnectivity(AgentShape shape)
             yield return true;
         }
     }
-
-#if DEBUG
-    internal bool Accessible(Face face,Vector2 local) => parts.TryGetValue(face,out var list) && list.Any(p => p.Reached && p.Contains(local));
-#endif
 
     internal IEnumerable<(Vector2 A, Vector2 B, Vector2 C)> ReachableTriangles(Face face)
     {

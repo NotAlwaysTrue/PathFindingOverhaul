@@ -6,7 +6,9 @@ namespace PathFindingOverhaul;
 
 internal sealed partial class NavigationWorld
 {
-    internal sealed class ReachMap(AgentShape profile)
+    partial void AssignProbeRevision(ReachMap map);
+
+    internal sealed partial class ReachMap(AgentShape profile)
     {
         internal readonly AgentShape Profile = profile;
         internal readonly Dictionary<FaceIsland, bool> Known = new();
@@ -14,18 +16,12 @@ internal sealed partial class NavigationWorld
         internal readonly List<(Face Face,Vector2 Local)> Seeds = new();
 #endif
         internal Vector2 Origin;
-#if DEBUG
-        internal long Revision;
-#endif
         internal long DoorRevision;
         internal bool Complete;
     }
 
     private readonly Dictionary<AgentShape, ReachMap> reachMaps = new();
     private readonly Dictionary<AgentShape,(double Checked,int Stamp,ReachMap Map)> vesselReach = new();
-#if DEBUG
-    private long nextReachRevision;
-#endif
     private readonly Dictionary<AgentShape, Dictionary<RegionKey,List<(Gap Gap, Hull Hull)>>> outsideGaps = new();
     private readonly HashSet<SelectiveColliderComponent> observedSwitches = new();
 #if CLIENT
@@ -164,9 +160,7 @@ internal sealed partial class NavigationWorld
     private ReachMap BuildOriginsForProfile(AgentShape shape, Func<FaceIsland,bool>? vesselReachable)
     {
         var map = new ReachMap(shape);
-#if DEBUG
-        map.Revision = ++nextReachRevision;
-#endif
+        AssignProbeRevision(map);
         var station = editorTestSub ?? level?.StartOutpost;
         var origin = level?.StartPosition ?? station!.WorldPosition;
         void Seed(Face face, Vector2 world, bool project)

@@ -75,13 +75,12 @@ public sealed partial class PathFindingOverhaul : IBarotraumaPlugin
         VesselNavigation.Reset();
         NavMeshQuery.Reset();
         NavigationMetrics.Clear();
-#if DEBUG
-        LegacySearch.Calls = 0;
-#endif
+        ResetDebugProbes();
         SimulationTime.Clear();
         ResetPlatform();
     }
 
+    static partial void ResetDebugProbes();
     static partial void InitPlatform();
     static partial void PrepareSubEditorTest();
     static partial void DisposePlatform();

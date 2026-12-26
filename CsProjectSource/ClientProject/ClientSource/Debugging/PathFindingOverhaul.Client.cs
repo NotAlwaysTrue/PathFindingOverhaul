@@ -8,23 +8,27 @@ namespace PathFindingOverhaul;
 
 public sealed partial class PathFindingOverhaul
 {
+    private const double PacketLifetime = 1.6;
     private static Selection selection;
     private static RoutePacket? remoteRoute;
     private static double localUntil, routeUntil;
     private static readonly HashSet<Steering> helms = new();
     private static bool showingHelms;
 
+    private static bool MatchesSelection(ushort target, uint generation) =>
+        HumanAIController.DebugAI && selection.Target != 0 && target == selection.Target && generation == selection.Generation;
 
     static partial void InitPlatform()
     {
         Network.RegisterHandler<DebugHeader, LocalPacket>(DebugHeader.Local, data =>
         {
-            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation)
-            { NavigationDisplay.Local = data; localUntil = Timing.TotalTime + 1.6; }
+            if (MatchesSelection(data.Target,data.Generation))
+            { NavigationDisplay.Local = data; localUntil = Timing.TotalTime + PacketLifetime; }
         });
         Network.RegisterHandler<DebugHeader, RoutePacket>(DebugHeader.Route, data =>
         {
-            if (HumanAIController.DebugAI && selection.Target != 0 && data.Target == selection.Target && data.Generation == selection.Generation) { remoteRoute = data; routeUntil = Timing.TotalTime + 1.6; }
+            if (MatchesSelection(data.Target,data.Generation))
+            { remoteRoute = data; routeUntil = Timing.TotalTime + PacketLifetime; }
         });
         if (GameMain.SubEditorScreen != null) { InstallEditorMeshButton(GameMain.SubEditorScreen); }
     }
@@ -104,7 +108,7 @@ public sealed partial class PathFindingOverhaul
     private static void Select(ushort id)
     {
         selection = new(id, selection.Generation + 1);
-        localUntil = routeUntil = Timing.TotalTime + 1.6;
+        localUntil = routeUntil = Timing.TotalTime + PacketLifetime;
         NavigationDisplay.Local = null;
         remoteRoute = null;
         if (GameMain.Client != null) { Network.Send(DebugHeader.Subscribe, selection); }

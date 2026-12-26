@@ -11,7 +11,7 @@ namespace PathFindingOverhaul;
 
 // Store collision outlines in the vessel's physics frame. Surfacing or towing a sub
 // only changes the transform used to look up intersecting buckets.
-internal sealed class ExteriorObstacles
+internal sealed partial class ExteriorObstacles
 {
     private static readonly Dictionary<Submarine, ExteriorObstacles> cache = new();
     private static ExteriorObstacles[] mobile = [];
@@ -114,10 +114,7 @@ internal sealed class ExteriorObstacles
         return Clipper.Difference(domain,solid,FillRule.NonZero);
     }
 
-#if DEBUG
-    internal static bool Blocked(Vector2 a,Vector2 b,AgentShape shape,Submarine? ignore = null)
-        => OceanBlocked(a,b,shape,ignore,null);
-#else
+#if !DEBUG
     internal static bool Blocked(Vector2 a,Vector2 b,AgentShape shape) => OceanBlocked(a,b,shape,null,null);
 #endif
 
@@ -146,15 +143,18 @@ internal sealed class ExteriorObstacles
         !OceanBlocked(from, to, shape, vessel, null) &&
         !NavigationWorld.Instance.OceanClearanceBlocked(from, to, shape, null);
 
-#if DEBUG
-    // The diagnostic probe requests every collision interval along the segment.
-    internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
-        Submarine? ignore = null, List<(float Start, float End)>? spans = null)
-        => TestSegment(key, a, b, shape, ignore, spans);
-#else
+#if !DEBUG
     internal static bool SegmentBlocked(RegionKey key, Vector2 a, Vector2 b, AgentShape shape, Submarine? ignore = null)
         => TestSegment(key, a, b, shape, ignore, null);
 #endif
+
+    private static bool OverlapsBounds(Submarine vessel, Vector2 lo, Vector2 hi)
+    {
+        var r = vessel.Borders;
+        var p = vessel.WorldPosition;
+        return !(hi.X < p.X + r.Left || lo.X > p.X + r.Right ||
+                 hi.Y < p.Y + r.Y - r.Height || lo.Y > p.Y + r.Y);
+    }
 
     private static bool TestSegment(RegionKey key, Vector2 a, Vector2 b, AgentShape shape,
         Submarine? ignore, List<(float Start, float End)>? spans)
@@ -178,11 +178,7 @@ internal sealed class ExteriorObstacles
             {
                 if (!outline.Overlaps(lo,hi)) { continue; }
             }
-            else
-            {
-                var r = sub.Borders; var p = sub.WorldPosition;
-                if (hi.X<p.X+r.Left || lo.X>p.X+r.Right || hi.Y<p.Y+r.Y-r.Height || lo.Y>p.Y+r.Y) { continue; }
-            }
+            else if (!OverlapsBounds(sub, lo, hi)) { continue; }
             // Structure bodies live in the other submarine's physics frame,
             // including when the two boats are docked at a common port.
             if (!QueryWalls(a-offset,b-offset,shape,spans,WallKind.Structure,sub)) { continue; }
@@ -368,8 +364,7 @@ internal sealed class ExteriorObstacles
         {
             var vessel = outline.sub;
             if (vessel.Removed || vessel == ignore || shape.Vessel?.IsConnectedTo(vessel) == true) { continue; }
-            var r = vessel.Borders; var p = vessel.WorldPosition;
-            if (hi.X < p.X+r.Left || lo.X > p.X+r.Right || hi.Y < p.Y+r.Y-r.Height || lo.Y > p.Y+r.Y) { continue; }
+            if (!OverlapsBounds(vessel, lo, hi)) { continue; }
             var offset = vessel.Position;
             int right = Bucket(hi.X-offset.X), top = Bucket(hi.Y-offset.Y);
             for (int x=Bucket(lo.X-offset.X);x<=right;x++)

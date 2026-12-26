@@ -1,4 +1,5 @@
 ﻿using Barotrauma;
+using Barotrauma.Items.Components;
 using FarseerPhysics;
 using FarseerPhysics.Collision.Shapes;
 using FarseerPhysics.Dynamics;
@@ -75,7 +76,16 @@ internal sealed class BoundaryConstraints
                 clearingExit = (uint)index < (uint)path.Nodes.Count &&
                     path.Nodes[index] is { CurrentHull: not null, ConnectedGap.IsRoomToRoom: false };
             }
-            if (!clearingExit) { index = AdjacentGapIndex(path,node,approaching ? 1 : -1); }
+            // Native swim steering can advance several landing nodes while
+            // the current pushes the swimmer back through the doorway. Trace
+            // only this room's landing, never past another gap or boundary.
+            if (!approaching && origin != null && node.CurrentHull != null)
+            {
+                index--;
+                while (index >= 0 && path.Nodes[index] is { ConnectedGap: null } landing &&
+                    landing.CurrentHull == node.CurrentHull) { index--; }
+            }
+            else if (!clearingExit) { index = AdjacentGapIndex(path,node,approaching ? 1 : -1); }
         }
         Gap? opening = (uint)index < (uint)path.Nodes.Count ? path.Nodes[index].ConnectedGap : null;
         if (opening == null && origin == null && approaching && actor.Submarine is { Removed: false } sub)
@@ -261,5 +271,31 @@ internal sealed class BoundaryConstraints
         }
         point = f.Body.GetWorldPoint(point);
         return true;
+    }
+}
+
+internal static class CollisionFilter
+{
+    internal static bool Pair(Fixture a, Fixture b)
+    {
+        if (a.IsSensor || b.IsSensor || !a.Body.Enabled || !b.Body.Enabled || a.Body == b.Body) { return false; }
+        if (a.CollisionGroup != 0 && a.CollisionGroup == b.CollisionGroup) { return a.CollisionGroup > 0; }
+        return (a.CollidesWith & b.CollisionCategories) != 0 && (b.CollidesWith & a.CollisionCategories) != 0;
+    }
+
+    internal static bool Blocks(AvoidanceAgent self, Fixture fixture, float top, float vertical)
+    {
+        if (fixture.IsSensor || !fixture.Body.Enabled || fixture.Body == self.Body) { return false; }
+        if ((fixture.CollisionCategories & Physics.CollisionPlatform) != 0 &&
+            (self.Actor.AnimController.IgnorePlatforms || vertical >= 0 || self.Position.Y < top)) { return false; }
+        if (fixture.Body.UserData is Item item)
+        {
+            if (item.Removed || item.ParentInventory != null) { return false; }
+            if (item.GetComponent<SelectiveColliderComponent>() is { } selective &&
+                selective.collider?.FarseerBody == fixture.Body &&
+                (!selective.ColliderEnabled || !selective.ShouldBlockCharacter(self.Actor))) { return false; }
+        }
+        foreach (var f in self.Body.FixtureList) { if (Pair(f, fixture)) { return true; } }
+        return false;
     }
 }

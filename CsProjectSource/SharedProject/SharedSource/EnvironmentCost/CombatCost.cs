@@ -69,7 +69,6 @@ internal sealed class CombatCost
     internal static CombatCost Peek(Character actor) =>
         observers.TryGetValue(actor,out var result) ? result : new();
     internal static CombatCost Observer(Character actor) => observers.GetOrCreateValue(actor);
-    internal double NextObservation => next;
 
     internal static CombatCost For(HumanAIController ai)
     {

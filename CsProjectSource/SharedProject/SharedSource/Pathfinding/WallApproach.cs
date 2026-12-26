@@ -37,17 +37,19 @@ internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vec
 
     private static bool ClearsPassage(Item item, Body body, Character actor)
     {
-        if (!CanBreak(item) || !item.IsInteractable(actor) || !ClearsOnBreak(item,body)) { return false; }
-        if (item.GetComponent<SelectiveColliderComponent>() is { } gate && gate.collider?.FarseerBody == body)
-        { return gate.ColliderEnabled && gate.ShouldBlockCharacter(actor); }
-        return true;
+        if (!CanBreak(item) || !item.IsInteractable(actor)) { return false; }
+        var gate = item.GetComponent<SelectiveColliderComponent>();
+        if (gate?.collider?.FarseerBody != body) { gate = null; }
+        return ClearsOnBreak(item,body,gate) &&
+            (gate == null || gate.ColliderEnabled && gate.ShouldBlockCharacter(actor));
     }
 
-    internal static bool ClearsOnBreak(Item item, Body body)
+    // Only pass the selective collider that owns this body. The same item may
+    // also have a separate static body that survives the collider breaking.
+    internal static bool ClearsOnBreak(Item item, Body body, SelectiveColliderComponent? gate)
     {
         if (item.GetComponent<Door>() != null) { return false; }
-        if (item.GetComponent<SelectiveColliderComponent>() is { } gate && gate.collider?.FarseerBody == body)
-        { return gate.DisableColliderIfBroken; }
+        if (gate != null) { return gate.DisableColliderIfBroken; }
         if (body.BodyType != BodyType.Static || item.body?.FarseerBody != body) { return false; }
         // A generic item's zero condition does not normally remove its body.
         foreach (var component in item.GetComponents<ItemComponent>())
@@ -86,27 +88,20 @@ internal static partial class Navigator
         NavigationSettings.ClearObstacles && policy.CanApproachBlockedDoors &&
         shape.Actor is { IsBot: true } && GameMain.NetworkMember is not { IsClient: true };
 
-    private static ISpatialEntity? ObstacleGoal(AgentShape shape, QueryPolicy policy, Vector2 end) =>
-        CanClearObstacle(shape,policy) && shape.Actor?.AIController is HumanAIController ai &&
-        ai.ObjectiveManager.GetActiveObjective() is AIObjectiveGoTo { Target: { } goal } &&
-        goal is not (Gap or Entity { Removed: true }) && Vector2.DistanceSquared(goal.WorldPosition,end) <= 16
-            ? goal : null;
-
     // Only the actor-side approach is required. The next obstacle is unknown
     // until this one opens and a new search starts in the updated geometry.
     private static SteeringPath? ApproachWall(Vector2 start, Vector2 end, AgentShape shape,
-        QueryPolicy policy, bool visibility, string reason, SteeringRequest request,
+        QueryPolicy policy, bool visibility, string reason, SteeringRequest request, ISpatialEntity goal,
         (Face? Face, Vector2 Point)? projectedStart = null, (Face? Face, Vector2 Point)? projectedEnd = null)
     {
         var actor = shape.Actor!;
         var destination = Hull.FindHull(end)?.Submarine;
         if ((actor.CurrentHull?.Submarine ?? destination) is not { } sub ||
-            destination != null && destination != sub ||
-            ObstacleGoal(shape,policy,end) is not { } goal)
+            destination != null && destination != sub)
         { return null; }
 
         var source = projectedStart ?? Endpoint(start,shape,actor.CurrentHull,policy,true,visibility,preferred:sub);
-        var target = projectedEnd ?? Endpoint(end,shape,null,policy,false,visibility,preferred:sub,requireReachability:false);
+        var target = projectedEnd ?? Endpoint(end,shape,null,policy,false,visibility,preferred:sub);
         if (source.Face == null || target.Face == null) { return null; }
         var from = source.Point-sub.Position;
         var to = target.Point-sub.Position;

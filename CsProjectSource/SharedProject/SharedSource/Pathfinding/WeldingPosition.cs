@@ -22,12 +22,10 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
     {
         var world = NavigationWorld.Instance;
         var region = world.Geometry(RegionKey.Room(room), shape);
-        var access = world.DockingAccess(shape);
         var (face, point) = region.ProjectFor(shape, leak.WorldPosition, room.Rect.Height, (f,p) =>
             f.Mode == NavAction.Walk && p.Y < leak.WorldPosition.Y &&
             Submarine.RectContains(room.WorldRect,p) && region.LadderAt(region.ToLocal(p)) == null &&
-            access.Allows(f) && world.Reachable(f,shape) &&
-            !ExteriorObstacles.SegmentBlocked(region.Key,p,p,shape) &&
+            world.Reachable(f,shape) &&
             (policy == null || policy.Endpoint(f,p,false)));
         return face == null ? null : new(face,point,0);
     }
@@ -61,7 +59,6 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
         if (reach <= 1 || shape.Actor == null || room.Submarine == null || room.Submarine != leak.Submarine) { return null; }
         var world = NavigationWorld.Instance;
         var region = world.Geometry(RegionKey.Room(room), shape);
-        var access = world.DockingAccess(shape);
         var offset = room.Submarine.Position;
         var origin = leak.WorldPosition - aimOffset;
         var normal = leak.IsHorizontal ? Vector2.UnitX : Vector2.UnitY;
@@ -104,14 +101,12 @@ internal readonly record struct WeldingPosition(Face Face, Vector2 Point, float 
 
         bool Allowed(Face face, Vector2 p)
         {
-            if (Vector2.DistanceSquared(p, origin) >= scale ||
-                !access.Allows(face) || !Submarine.RectContains(room.WorldRect, p)) { return false; }
+            if (Vector2.DistanceSquared(p, origin) >= scale || !Submarine.RectContains(room.WorldRect, p)) { return false; }
             // A recovery must move beyond GoTo's minimum arrival radius.
             if (policy == null && (face.Mode != NavAction.Walk ||
                 Vector2.DistanceSquared(shape.Actor.WorldPosition, p) <= 50 * 50 ||
                 failed is Vector2 last && Vector2.DistanceSquared(last, p - offset) <= 50 * 50)) { return false; }
-            return !ExteriorObstacles.SegmentBlocked(region.Key, p, p, shape) &&
-                (policy == null || policy.Endpoint(face, p, false)) &&
+            return (policy == null || policy.Endpoint(face, p, false)) &&
                 (!visibility || Navigator.Visible(origin, p, region)) && world.Reachable(face, shape);
         }
 
