@@ -38,6 +38,10 @@ internal sealed partial class Region
             return shape with { Left = -radius, Bottom = -radius, Right = radius, Top = radius };
         }
         if (Key.Hull == null) { return shape; }
+        // Only the vertical part of a pet's route uses its upright capsule.
+        // Both walking landings still have to fit the full grounded length.
+        if (mode == NavAction.Climb && shape.PetInterior && shape.GroundedHalfSize.X > shape.Right)
+        { return shape; }
         if (mode == NavAction.Swim ||
             (QueryPolicy.BelowWater(this,a) || QueryPolicy.BelowWater(this,b)) &&
             !(mode == NavAction.Walk && shape.SwimsAlongDeck))

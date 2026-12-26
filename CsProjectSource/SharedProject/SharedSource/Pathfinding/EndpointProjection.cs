@@ -129,6 +129,7 @@ internal static partial class Navigator
                 shape.Actor?.AIController is HumanAIController ? policy : null;
             var goal = crew == null ? null : CrewDestination.For(shape,p);
             bool Allowed(Face face,Vector2 point) =>
+                (first || !shape.PetDrop || face.Mode != NavAction.Climb) &&
                 access.Allows(face) &&
                 !ExteriorObstacles.SegmentBlocked(key,point,point,shape) &&
                 policy.Endpoint(face,point,first) && goal?.Allows(face,point,shape) != false &&

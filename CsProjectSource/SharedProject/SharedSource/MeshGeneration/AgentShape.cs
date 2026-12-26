@@ -17,6 +17,9 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
 {
     // Only the live crew search may price a passage after cutting a door.
     internal bool PlanStackCuts { get; init; }
+    internal bool PetInterior { get; init; }
+    // A one-way fall through an open hatch never grants climbing ability.
+    internal bool PetDrop { get; init; }
     internal int WalkOffset => Crouches ? Crouch.HeightFromFloor : StandingOffset;
 
     // Use the controller's resting angle, never the live rotation while falling or swimming.

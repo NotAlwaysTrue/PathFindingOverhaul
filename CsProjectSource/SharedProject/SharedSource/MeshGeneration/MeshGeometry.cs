@@ -48,7 +48,7 @@ internal sealed class Face
     internal bool Allows(in AgentShape shape) => Allows(
         Supported(shape.Actor) ? Tags : Tags & ~NavTag.Walk,shape);
     internal static bool Allows(NavTag tags, in AgentShape shape) => (tags & NavTag.Swim) != 0 ||
-        shape.Walk && (tags & NavTag.Walk) != 0 || shape.Climb && (tags & NavTag.Climb) != 0;
+        shape.Walk && (tags & NavTag.Walk) != 0 || (shape.Climb || shape.PetDrop) && (tags & NavTag.Climb) != 0;
     internal FaceIsland Island = null!;
     internal readonly Region Region;
     internal readonly Vector2[] Vertices;

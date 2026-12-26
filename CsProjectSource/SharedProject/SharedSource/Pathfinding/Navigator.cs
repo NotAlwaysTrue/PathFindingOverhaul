@@ -48,7 +48,16 @@ internal static partial class Navigator
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
         previous.Goal = b; previous.Invalidation = null;
         string description = $"{cause} ({reason})";
-        SteeringRequest? request = allowSegments && shape.Actor != null && !localSwimProbe
+        // A pet following a target inside its own boat needs a complete indoor
+        // route. Never steer it along an unfinished search through open water.
+        bool petInside = PetNavigation.Applies(shape.Actor,host) && overrideShape == null &&
+            startFilter == null && endFilter == null && nodeFilter == null;
+        if (petInside)
+        {
+            shape = shape with { PetInterior = true, PetDrop = !shape.Climb && b.Y < a.Y &&
+                Hull.FindHull(b) is { } goalHull && goalHull.Submarine == host && goalHull != shape.Actor!.CurrentHull };
+        }
+        SteeringRequest? request = allowSegments && !petInside && shape.Actor != null && !localSwimProbe
             ? new(finder, shape, host, end, gapWidth, outsidePenalty, visibility, startFilter, endFilter,
                 nodeFilter, finder.GetNodePenalty, finder.GetSingleNodePenalty, finder.ApplyPenaltyToOutsideNodes,
                 CrewDestination.For(shape,b)?.Target)
@@ -225,6 +234,7 @@ internal static partial class Navigator
             if (record.BrokenFooting(path)) { path = NoPath("Broken uphill footing without clearance to drop"); }
             else
             {
+                if (petInside) { PetNavigation.PrepareLadders(path); }
                 record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager, policy);
                 EnvironmentReview.Register(path,policy.Environment);
             }

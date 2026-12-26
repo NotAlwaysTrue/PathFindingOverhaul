@@ -225,6 +225,7 @@ internal static partial class Navigator
                 clear.Max.Y - clear.Min.Y == 2 * Region.WalkBandHalfHeight && src.World.Y == dst.World.Y;
             foreach (ref readonly var crossing in CollectionsMarshal.AsSpan(buffers.Clipped))
             {
+                if (shape.PetInterior && crossing.To.Region.Key.Hull?.Submarine != home) { continue; }
                 // Give open portals a crossing on the direct course as well as their midpoint.
                 bool plain = !crossing.Action && crossing.Gap == null && crossing.ArrivalGap == null &&
                     crossing.Via == crossing.Landing;
@@ -395,6 +396,8 @@ internal static partial class Navigator
                     if (knownCost <= v.G) { continue; }
                     ref readonly var c = ref exitSpan[index];
                     var crossingPoint = c.Via;
+                    if (shape.PetDrop && !PetNavigation.AllowsDescent(v.Face,v.Node.World,c))
+                    { continue; }
                     var lowerBound = v.G + policy.ApproachBound(v.Node,crossingPoint) + bounds.Crossing;
                     if (lowerBound + bounds.Remaining >= bestFinish || knownCost <= lowerBound) { continue; }
                     if (!c.To.Allows(shape) || !access.Allows(c.To) && c.To.Island != source.Face.Island) { continue; }
