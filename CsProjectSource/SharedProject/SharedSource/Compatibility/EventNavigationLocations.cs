@@ -23,10 +23,9 @@ internal static class EventNavigationLocations
         }
     }
 
-    // Keep real entities and links intact for campaign saves, docking and mission IDs.
-    // Only these event queries substitute mesh locations for ordinary path points.
-    private static List<WayPoint> EventMarkers() => WayPoint.WayPointList.FindAll(w =>
-        (w.SpawnType & ~SpawnType.Disabled) != SpawnType.Path || w.Tags.Any());
+    // Keep the saved graph intact. Tags alone do not turn a path node into a spawn point.
+    private static List<WayPoint> EventMarkers() => WayPoint.WayPointList.FindAll(static w =>
+        w.SpawnType != SpawnType.Path && !w.SpawnType.HasFlag(SpawnType.Disabled));
 
     internal static bool ContainsBranch<T>(T main,IEnumerable<T> caves,Func<T,bool> contains) =>
         contains(main) || caves.Any(contains);
@@ -70,27 +69,24 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Candidates(SpawnAction.SpawnLocationType location, SpawnType? type)
         {
-            if (!NavigationSettings.Core || Level.Loaded is not { Generating: false } level) { return WayPoint.WayPointList; }
+            if (!NavigationSettings.Core) { return WayPoint.WayPointList; }
             var result = EventMarkers();
+            if (Level.Loaded is not { Generating: false } level) { return result; }
+            if (location == SpawnAction.SpawnLocationType.OutsideOutpost)
+            {
+                // Interior spawn markers also belong to the station. They cannot satisfy
+                // OutsideOutpost, even when the script leaves the spawn type unspecified.
+                foreach (var station in Submarine.Loaded)
+                {
+                    if (station.Info.IsOutpost) { AddExteriorLocations(level, station, result); }
+                }
+                return result;
+            }
             if (type != SpawnType.Path && result.Any(w => SpawnAction.IsValidSubmarineType(location, w.Submarine) &&
                 (!type.HasValue || w.SpawnType == type))) { return result; }
             foreach (var hull in Hull.HullList)
             {
                 if (!SpawnAction.IsValidSubmarineType(location, hull.Submarine)) { continue; }
-                if (location == SpawnAction.SpawnLocationType.OutsideOutpost)
-                {
-                    foreach (var gap in hull.ConnectedGaps)
-                    {
-                        if (gap.IsRoomToRoom || !NavigationWorld.Usable(gap, 0)) { continue; }
-                        var p = Terrain(NavigationWorld.OutsidePoint(gap, hull, PointShape));
-                        if (p == null) { continue; }
-                        var world = p.WorldPosition;
-                        p.Submarine = hull.Submarine;
-                        p.rect.Location += (world - p.WorldPosition).ToPoint();
-                        result.Add(p);
-                    }
-                    continue;
-                }
                 var shape = NavigationWorld.Instance.CrewShape;
                 var mesh = NavigationWorld.Instance.Get(RegionKey.Room(hull), shape);
                 foreach (var island in mesh.Islands)
@@ -114,6 +110,37 @@ internal static class EventNavigationLocations
             }
             return result;
         }
+
+        // Start reachability in the sea, independent of the crew's access to the airlock.
+        private static readonly AgentShape ExteriorShape = PointShape with { Walk = false, Climb = false };
+
+        private static void AddExteriorLocations(Level level, Submarine station, List<WayPoint> result)
+        {
+            // Match the game's outpost clearance, including the docked boat. Sample at
+            // most one face per tile so detailed geometry does not bias random spawns.
+            var bounds = station.GetDockedBorders();
+            var low = station.WorldPosition + new Vector2(bounds.Left - 3500, bounds.Y - bounds.Height - 2000);
+            var high = station.WorldPosition + new Vector2(bounds.Right + 3500, bounds.Y + 2000);
+            var first = RegionKey.Ocean(Vector2.Max(low, Vector2.Zero));
+            var last = RegionKey.Ocean(Vector2.Min(high, level.Size.ToVector2()));
+            var world = NavigationWorld.Instance;
+            for (int x = first.X; x <= last.X; x++)
+            for (int y = first.Y; y <= last.Y; y++)
+            {
+                var region = world.Geometry(new(null, x, y), ExteriorShape);
+                foreach (var face in world.AvailableFaces(region, ExteriorShape))
+                {
+                    // SpawnAction requires an outpost owner even for a point in open water.
+                    var point = PathViews.Location(region.ToWorld(face.Center), station, null);
+                    var p = point.WorldPosition;
+                    if (p.X < low.X || p.X > high.X || p.Y < low.Y || p.Y > high.Y ||
+                        !level.IsPositionWithinBounds(p) || level.IsPositionInsideWall(p) ||
+                        Hull.FindHull(p, useWorldCoordinates: true) != null) { continue; }
+                    result.Add(point);
+                    break;
+                }
+            }
+        }
     }
 
     [HarmonyPatch(typeof(MonsterEvent), "FindSpawnPosition")]
@@ -125,8 +152,9 @@ internal static class EventNavigationLocations
 
         private static List<WayPoint> Candidates(MonsterEvent ev)
         {
-            if (!NavigationSettings.Creatures || ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return WayPoint.WayPointList; }
+            if (!NavigationSettings.Core) { return WayPoint.WayPointList; }
             var result = EventMarkers();
+            if (ev.SpawnPos is not Vector2 origin || Level.Loaded is not { Generating: false }) { return result; }
             foreach (var tunnel in Level.Loaded.Tunnels)
             {
                 var nodes = tunnel.Nodes.Where(n => n.X > origin.X)
@@ -138,21 +166,36 @@ internal static class EventNavigationLocations
     }
 
     [HarmonyPatch(typeof(DebugConsole), "TryFindTeleportPosition")]
-    private static class CaveTeleport
+    private static class TeleportLocations
     {
         static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
         {
             var getter = AccessTools.PropertyGetter(typeof(Level.Tunnel), nameof(Level.Tunnel.WayPoints));
+            var getWaypoints = AccessTools.Method(typeof(Submarine), nameof(Submarine.GetWaypoints), [typeof(bool)]);
             foreach (var op in instructions)
             {
-                if (op.Calls(getter)) { op.opcode = OpCodes.Call; op.operand = AccessTools.Method(typeof(CaveTeleport), nameof(Locations)); }
+                if (op.Calls(getter)) { op.opcode = OpCodes.Call; op.operand = AccessTools.Method(typeof(TeleportLocations), nameof(Cave)); }
+                else if (op.Calls(getWaypoints)) { op.opcode = OpCodes.Call; op.operand = AccessTools.Method(typeof(TeleportLocations), nameof(Vessel)); }
                 yield return op;
             }
         }
 
-        private static List<WayPoint> Locations(Level.Tunnel tunnel)
+        private static List<WayPoint> Vessel(Submarine sub, bool connected)
         {
-            if (!NavigationSettings.Core || tunnel.WayPoints.Count > 0 || tunnel.Nodes.Count == 0) { return tunnel.WayPoints; }
+            if (!NavigationSettings.Core) { return sub.GetWaypoints(connected); }
+            var result = sub.GetEntities(connected, EventMarkers());
+            if (!result.Exists(static w => w.SpawnType == SpawnType.Human) &&
+                RandomPathLocation.Pick(sub, false, Rand.RandSync.Unsynced) is WayPoint point)
+            {
+                result.Add(point);
+            }
+            return result;
+        }
+
+        private static List<WayPoint> Cave(Level.Tunnel tunnel)
+        {
+            if (!NavigationSettings.Core) { return tunnel.WayPoints; }
+            if (tunnel.Nodes.Count == 0) { return []; }
             int start = Rand.Range(0, tunnel.Nodes.Count, Rand.RandSync.Unsynced);
             var nodes = tunnel.Nodes.Skip(start).Concat(tunnel.Nodes.Take(start));
             return FromTunnel(tunnel, nodes) is WayPoint point ? [point] : [];

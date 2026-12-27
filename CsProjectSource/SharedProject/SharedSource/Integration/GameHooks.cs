@@ -170,7 +170,7 @@ internal static class ExploreCandidates
 
     private static List<WayPoint> Candidates(AIObjectiveExploreOutside objective)
     {
-        if (!NavigationSettings.Crew) { return WayPoint.WayPointList; }
+        if (!NavigationSettings.Core) { return WayPoint.WayPointList; }
         var c = objective.character;
         var result = new List<WayPoint>();
         var shape = AgentShape.ForCharacter(c.AIController);
@@ -192,9 +192,17 @@ internal static class RandomPathLocation
 {
     static bool Prefix(SpawnType spawnType, JobPrefab assignedJob, Submarine sub, bool useSyncedRand, string spawnPointTag, bool ignoreSubmarine, ref WayPoint? __result)
     {
-        if (!NavigationSettings.Core || spawnType != SpawnType.Path || assignedJob != null || !string.IsNullOrEmpty(spawnPointTag)) { return true; }
-        var faces = new List<Face>();
+        if (!NavigationSettings.Core || spawnType != SpawnType.Path) { return true; }
+        // A mesh location cannot satisfy an author-specified job or tag.
+        if (assignedJob != null || !string.IsNullOrEmpty(spawnPointTag)) { __result = null; return false; }
         var rng = useSyncedRand ? Rand.RandSync.ServerAndClient : Rand.RandSync.Unsynced;
+        __result = Pick(sub, ignoreSubmarine, rng);
+        return false;
+    }
+
+    internal static WayPoint? Pick(Submarine? sub, bool ignoreSubmarine, Rand.RandSync rng)
+    {
+        var faces = new List<Face>();
         if (sub == null && Level.Loaded is Level l && l.Tunnels.Count > 0)
         {
             var tunnel = l.Tunnels[Rand.Range(0, l.Tunnels.Count, rng)];
@@ -211,9 +219,8 @@ internal static class RandomPathLocation
             var shape = NavigationWorld.Instance.CrewShape;
             faces.AddRange(NavigationWorld.Instance.AvailableFaces(NavigationWorld.Instance.Geometry(RegionKey.Room(h),shape),shape));
         }
-        if (faces.Count == 0) { __result = null; return false; }
+        if (faces.Count == 0) { return null; }
         var face = faces[Rand.Range(0, faces.Count, rng)];
-        __result = PathViews.Create(face.Region, face.Center + face.Region.Offset);
-        return false;
+        return PathViews.Create(face.Region, face.Region.ToWorld(face.Center));
     }
 }
