@@ -7,6 +7,7 @@ public readonly record struct Passage(int Node,ushort Id,Vector2 Entrance,Vector
 public sealed record RouteValidation(bool Valid,int FirstInvalid,int SafeThrough,int SuffixStart,string? Reason,
     ushort? EntityId,long SnapshotFrame)
 {
+    public NavQueryStatus Status { get; init; } = NavQueryStatus.Success;
     public bool SegmentConstraintsValid { get; init; }
 }
 public enum RepairKind { Reused, Reconnected, FullSearch, Failed }
@@ -118,7 +119,8 @@ public sealed partial class QuerySnapshot
         var data = route.Read();
         RouteValidation Reject(string reason) => new(false,cursor,cursor-1,data?.Nodes.Length ?? 0,reason,null,Version);
         if (data == null || cursor < 0 || cursor >= data.Nodes.Length) return Reject("Invalid handle or cursor");
-        if (current.Profile != data.Request.Profile || current.AllowedDestruction != data.Request.AllowedDestruction)
+        if (current.Profile != data.Request.Profile || current.AllowedDestruction != data.Request.AllowedDestruction ||
+            current.AllowDoorWait != data.Request.AllowDoorWait)
             return Reject("Capabilities changed");
         var check = new QueryKernel();
         if (!check.Prepare(this,current)) return Reject("Invalid profile");
@@ -151,6 +153,11 @@ public sealed partial class QuerySnapshot
             var a = data.Anchors[i];
             if (!TryFace(n.FaceId,out var face) || face.Part != a.Part || face.Hull != n.HullId || face.Sub != n.SubmarineId)
             { Invalid(i,"Face removed",n.HullId); continue; }
+            if (n.DropPlatformId is ushort platform &&
+                (i == 0 || RemovedItems.Contains(platform) || !TryFace(data.Nodes[i-1].FaceId,out var departure) ||
+                 !departure.Links.Any(link => link.PlatformId == platform && link.Action == NavAction.Drop &&
+                     Face(link.To).Id == n.FaceId)))
+                Invalid(i,"Drop platform changed",platform);
             if (!route.SegmentConstraints.IsDefaultOrEmpty && route.SegmentConstraints[i] is { LadderId: ushort ladder } segment)
             {
                 if (face.Ladder != ladder || !Ladders.TryGetValue(ladder,out var target) || !target.Allows(current.Profile.Species))
@@ -186,7 +193,8 @@ public sealed partial class QuerySnapshot
             if (!check.Segment(face,n,previous,point,source,crossing)) Invalid(i,"Posture, operation or obstruction changed",n.Interaction?.ObjectId);
             previous = point;
         }
-        if (data.Obstacle == null && Vector2.DistanceSquared(previous,current.End) >
+        if (data.Obstacle == null && data.Nodes[^1].Interaction?.Method != NavOperation.WaitForDoor &&
+            Vector2.DistanceSquared(previous,current.End) >
             MathF.Pow(Vector2.Distance(data.Nodes[^1].Position,data.Request.End)+.1f,2))
             Invalid(data.Nodes.Length-1,"Goal moved",null);
         int safe = first < 0 ? data.Nodes.Length-1 : first-1;
@@ -204,7 +212,10 @@ public sealed partial class QuerySnapshot
         var validation = ValidateRoute(route,cursor,input);
         var data = route.Read();
         input = input with { Kind = NavQueryKind.FindPath, KeepRoute = true };
-        if (data != null && data.Obstacle == null && validation.SuffixStart < data.Nodes.Length &&
+        // A new ladder or a safer landing may now be available. Never splice a stale drop or wait.
+        if (data != null && data.Obstacle == null && data.Request.Profile == input.Profile &&
+            data.Nodes[^1].Interaction?.Method != NavOperation.WaitForDoor &&
+            !data.Nodes.Any(n => n.Action == NavAction.Drop) && validation.SuffixStart < data.Nodes.Length &&
             data.Anchors.All(a => a.Part < Poses.Length && a.Pose == Poses[a.Part]))
         {
             var nodes = data.Nodes;
@@ -214,8 +225,8 @@ public sealed partial class QuerySnapshot
                 data.Gates.Any(d => d.Node == join))) join++;
             if (join < nodes.Length-1)
             {
-                var prefix = Query(input with { End = nodes[join].Position, Radius = 0, AllowedDestruction = 0 },options,token);
-                if (prefix.Success && prefix.Route?.Read() is { } head && head.Nodes[^1].FaceId == nodes[join].FaceId &&
+                var prefix = Query(input with { End = nodes[join].Position, Radius = 0, AllowedDestruction = 0, AllowDoorWait = false },options,token);
+                if (prefix.Success && !prefix.Path.Any(n => n.Action == NavAction.Drop) && prefix.Route?.Read() is { } head && head.Nodes[^1].FaceId == nodes[join].FaceId &&
                     head.Nodes[^1].Action == nodes[join].Action)
                 {
                     int offset = head.Nodes.Length-1-join;
@@ -260,6 +271,8 @@ public sealed partial class QuerySnapshot
                 risk = new(Math.Max(risk.Fire,r.Fire),Math.Max(risk.Pressure,r.Pressure),
                     Math.Max(risk.Flooding,r.Flooding),Math.Max(risk.OxygenDeficit,r.OxygenDeficit));
         }
+        if (result.RequiresDoorWait)
+            return new(Reachability.Unknown,result.Cost,float.PositiveInfinity,operations,risk,null,true,0,result.Status);
         return new(result.IsPartial ? Reachability.WorkPoint : result.Success ? Reachability.Complete :
             result.Status == NavQueryStatus.Unreachable ? Reachability.Unreachable : Reachability.Unknown,
             result.Cost,result.Success ? seconds+operations*.5f : float.PositiveInfinity,operations,risk,
@@ -324,6 +337,12 @@ internal sealed partial class QueryKernel
             {
                 if (face.Ladder != op.ObjectId || !world.Ladders.TryGetValue(op.ObjectId,out var ladder) ||
                     !CanOperate(ladder,point,face)) return false;
+            }
+            else if (op.Method == NavOperation.WaitForDoor)
+            {
+                if (!request.AllowDoorWait || Excluded(op.PassageId) ||
+                    !world.Gates.Values.Any(g => g.PassageId == op.PassageId && g.Enabled && !g.Open &&
+                        g.Controls.Length == 0 && g.Door.Allows(profile.Species))) return false;
             }
             else if (!world.Gates.Values.Any(g => g.PassageId == op.PassageId && g.Enabled && !g.Open &&
                 !Excluded(g.PassageId) && g.Controls.Any(t => t.Id == op.ObjectId && t.Method == op.Method &&

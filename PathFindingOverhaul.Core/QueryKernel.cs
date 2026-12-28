@@ -126,6 +126,11 @@ internal sealed partial class QueryKernel
                     if (!Project(input.Start,range,out from) || !Project(input.End,range,out to) || !await Route(from,to,straight).ConfigureAwait(false))
                     { return Result(NavQueryStatus.Unreachable); }
                 }
+                else if (waitVisit >= 0)
+                {
+                    AppendVisits(waitVisit);
+                    Smooth();
+                }
                 else if (input.AllowedDestruction == NavDestruction.None || (obstacle = await DestructiveApproach(from,to).ConfigureAwait(false)) == null)
                 { return Result(NavQueryStatus.Unreachable); }
             }
@@ -160,7 +165,11 @@ internal sealed partial class QueryKernel
     private bool Valid()
     {
         static bool Size(Vector2 v) => v.X > 0 && v.Y > 0 && v.LengthSquared() < 1e12f;
-        if (!Enum.IsDefined(request.Kind) || !Enum.IsDefined(profile.Type) ||
+        static bool Limit(float? height) => height == null || (height >= 0 && float.IsFinite(height.Value));
+        if (!Limit(profile.MaxSafeDrop) || !Limit(profile.MaxSafePlatformDrop) ||
+            profile.CanDescendShaft && (profile.Type != NavQueryType.Creature || !profile.CanWalk) ||
+            request.AllowDoorWait && (request.Kind != NavQueryKind.FindPath || profile.Type != NavQueryType.Humanoid) ||
+            !Enum.IsDefined(request.Kind) || !Enum.IsDefined(profile.Type) ||
             !Enum.IsDefined(options.Mode) || options.MaxExpansions < 0 || options.Timeout < TimeSpan.Zero ||
             request.AllowedDestruction != NavDestruction.None && (request.Kind != NavQueryKind.FindPath ||
                 profile.Type != NavQueryType.Humanoid || (request.AllowedDestruction & ~NavDestruction.All) != 0) ||
@@ -238,6 +247,8 @@ internal sealed partial class QueryKernel
         if (tags.HasFlag(NavTag.Climb) && profile.CanInteract && profile.CanClimb &&
             f.Ladder is ushort id && world.Ladders.TryGetValue(id,out var target) && target.Allows(profile.Species))
         { return NavAction.Climb; }
+        if (profile.CanDescendShaft && tags.HasFlag(NavTag.Climb) && f.Ladder != null)
+            return NavAction.Drop;
         return null;
     }
 
@@ -281,7 +292,7 @@ internal sealed partial class QueryKernel
             var at = Closest(f,point,NavAction.Swim);
             for (int k = 0; k < (profile.CanCrouch && !Vessel ? 2 : 1); k++)
             {
-                if (Mode(f,at,k == 1) is not { } mode) { continue; }
+                if (Mode(f,at,k == 1) is not { } mode || mode == NavAction.Drop) { continue; }
                 var p = mode == NavAction.Swim ? at : Closest(f,point,mode);
                 float d = Vector2.DistanceSquared(point,p);
                 if (d > best) { continue; }

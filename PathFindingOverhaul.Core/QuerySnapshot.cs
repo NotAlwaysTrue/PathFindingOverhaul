@@ -17,7 +17,7 @@ internal readonly record struct QPose(Vector2 Origin, float Cos, float Sin)
 }
 
 internal readonly record struct QLink(int To, QPortal Span, Vector2 Landing, ushort? Gate = null,
-    NavAction? Action = null, ushort? ArrivalGate = null, bool World = false, ushort? MiddleGate = null);
+    NavAction? Action = null, ushort? ArrivalGate = null, bool World = false, ushort? MiddleGate = null, ushort? PlatformId = null);
 
 internal sealed class QFace(long id, int part, ushort? sub, ushort? hull, NavTag tags,
     Vector2 a, Vector2 b, Vector2 c, int layer = 0, float elevation = 0, ushort? ladder = null)

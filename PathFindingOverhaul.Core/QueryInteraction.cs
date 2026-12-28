@@ -47,7 +47,7 @@ internal sealed partial class QueryKernel
             int begin = steps.Count;
             if (!await Operate(at,gate,via,start,straight).ConfigureAwait(false))
             {
-                if (!BreakDoor(at,gate,via)) { return false; }
+                if (!DoorApproach(at,gate,via)) { return false; }
                 cut ??= steps[^1];
                 steps.RemoveRange(previous,steps.Count-previous);
                 return true;

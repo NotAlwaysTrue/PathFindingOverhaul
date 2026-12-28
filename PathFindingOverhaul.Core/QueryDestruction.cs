@@ -26,9 +26,12 @@ internal sealed partial class QueryKernel
         return Allows(NavDestruction.Wall | NavDestruction.Item) ? await IndoorTarget(from,to).ConfigureAwait(false) : null;
     }
 
-    private bool BreakDoor(Location at,QGate gate,Vector2 via)
+    // A waiting point is a terminal approach, never an edge through an unverified door.
+    private bool DoorApproach(Location at,QGate gate,Vector2 via)
     {
-        if (!breakingDoors || !gate.Breakable || at.Mode == NavAction.Climb ||
+        bool wait = request.AllowDoorWait && gate.Door.Id != 0 && gate.Controls.Length == 0 &&
+            gate.Door.Allows(profile.Species);
+        if (!wait && (!breakingDoors || !gate.Breakable || at.Mode == NavAction.Climb) ||
             gate.Door.Species is { } species && !QTarget.Matches(species,profile.Species)) { return false; }
         var face = world.Face(at.Face);
         var box = Box(at.Mode);
@@ -46,8 +49,11 @@ internal sealed partial class QueryKernel
             Vector2.DistanceSquared(point,gate.Door.Position) > 130*130 ||
             !Clear(face,at.Point,point,box) || !Clear(face,point,via,box) ||
             !Clear(face,point,gate.Door.Position,default)) { return false; }
-        steps.Add(new(at with { Point = point },NavAction.BreakDoor,
-            new NavInteraction(NavOperation.None,point,gate.Door.Id,gate.Id)));
+        steps.Add(wait
+            ? new(at with { Point = point },NavAction.Door,
+                new NavInteraction(NavOperation.WaitForDoor,point,gate.Door.Id,gate.Door.Id))
+            : new(at with { Point = point },NavAction.BreakDoor,
+                new NavInteraction(NavOperation.None,point,gate.Door.Id,gate.Id)));
         return true;
     }
 

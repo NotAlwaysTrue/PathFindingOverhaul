@@ -34,6 +34,7 @@ Cache the route between steering updates. A route request consumes the same fram
 ## Contracts
 
 - `FindRoute(vessel, destinationWorld)` returns a read-only snapshot of world positions, status and cost. A failed request returns an empty list and infinite cost.
+- `CheckTraversal(vessel, fromWorld, toWorld)` returns a `VesselQueryStatus`. Only `Unreachable` describes a blocked segment. Retry `BudgetExceeded` on another tick.
 - `CanTraverse(vessel, fromWorld, toWorld)` checks a straight segment using the current docked envelope and navigation geometry. False can also mean that the query was unavailable. It does not predict future movement.
 - `QueryAvoidance(vessel, preferredVelocity, options)` predicts motion over six substeps with bounded acceleration. It checks the desired velocity first, then braking, coasting and sampled headings. The result is a suggested physical velocity. `TimeToCollision` and `Blocker` describe the initial request. Infinity means no predicted collision within the horizon. A level fixture may have no entity to return.
 

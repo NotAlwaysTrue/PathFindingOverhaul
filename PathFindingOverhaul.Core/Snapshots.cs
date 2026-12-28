@@ -141,9 +141,15 @@ public sealed class SnapshotBuilder
         faces[from].Links.Add(new(to,new(a,b),(a+b)/2,gate));
         if (both) Link(to,from,b,a,gate,false);
     }
+    public void PlatformDrop(int from,int to,Vector2 departure,Vector2 landing,ushort platformId,ushort? gate = null)
+    {
+        if (platformId == 0 || !(departure.Y > landing.Y) || !float.IsFinite((departure-landing).LengthSquared()))
+            throw new ArgumentException("A platform drop needs a surface and a lower landing");
+        faces[from].Links.Add(new(to,new(departure,departure),landing,gate,NavAction.Drop,PlatformId:platformId));
+    }
     public void Door(ushort id, Vector2 center, float size, bool open, bool manual = false, bool horizontal = true)
     {
-        QTarget target = new(id,NavOperation.Manual,center,120,manual);
+        QTarget target = new(id,NavOperation.Manual,center,120,true);
         gates.Add(id,new(id,center,horizontal,size,true,open,target,manual ? [target] : [],Breakable:true));
     }
     public void Obstacle(IEnumerable<Vector2> polygon, bool outside, ushort? item = null) =>
@@ -207,6 +213,7 @@ internal sealed record SnapshotData(long Version,StoredPart[] Parts,StoredPart[]
         {
             foreach (var e in edges)
                 if ((uint)e.To >= count || Missing(e.Gate) || Missing(e.ArrivalGate) || Missing(e.MiddleGate) ||
+                    e.PlatformId is ushort platform && (platform == 0 || e.Action != NavAction.Drop) ||
                     e.Action is { } a && !Enum.IsDefined(a)) throw new InvalidDataException("Invalid edge");
         }
         if (Version < 0 || Parts.Length == 0 || Poses.Length != Parts.Length || Interior.Length != Parts.Length ||

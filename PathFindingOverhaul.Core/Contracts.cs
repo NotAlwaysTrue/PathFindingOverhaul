@@ -22,7 +22,7 @@ public enum NavQueryStatus : byte
     Success, NotReady, InvalidInput, NoProjection, Unreachable, QueueFull, BudgetExceeded,
     Cancelled, RoundEnded, InternalError, InProgress, QueueTimeout, Expired, Busy, ResourceLimit
 }
-public enum NavOperation : byte { None, Manual, Button, Controller, Ladder }
+public enum NavOperation : byte { None, Manual, Button, Controller, Ladder, WaitForDoor }
 [Flags]
 public enum NavDestruction : byte
 {
@@ -64,6 +64,12 @@ public readonly record struct NavQueryProfile(NavQueryType Type)
     public NavBounds? DockedBounds { get; init; }
     public ushort? VesselId { get; init; }
     public float SafetyMargin { get; init; }
+    /// <summary>Display units. Null leaves the corresponding landing unrestricted.</summary>
+    public float? MaxSafeDrop { get; init; }
+    public float? MaxSafePlatformDrop { get; init; }
+    public bool AllowForcedDrops { get; init; }
+    /// <summary>Walking creatures only. Open shafts may be used downhill without selecting a ladder.</summary>
+    public bool CanDescendShaft { get; init; }
 }
 
 public readonly record struct NavQueryRequest(NavQueryKind Kind, NavQueryProfile Profile,
@@ -76,8 +82,9 @@ public readonly record struct NavQueryRequest(NavQueryKind Kind, NavQueryProfile
     /// humanoid settled on a dry, level deck, outside ladders, stairs and docking passages.</summary>
     public ushort? GroundedHullId { get; init; }
 
-    /// <summary>For humanoid FindPath only. Allow an approach to the first obstacle if ordinary routing fails.</summary>
     public bool KeepRoute { get; init; }
+    /// <summary>FindPath may end at a closed door for a live trigger attempt.</summary>
+    public bool AllowDoorWait { get; init; }
     public long RequestId { get; init; }
     public NavDestruction AllowedDestruction { get; init; }
 }
@@ -92,7 +99,11 @@ public readonly record struct NavInteraction(NavOperation Method, Vector2 Positi
 /// <summary>One proposed target. Terrain has no entity ID. Only structural walls have a section index.</summary>
 public sealed record NavDestructionTarget(NavDestruction Kind, ushort? EntityId, int? Section, Vector2 AimPoint);
 public readonly record struct NavPathNode(Vector2 Position, long FaceId, NavTag Tags, NavAction Action,
-    ushort? SubmarineId, ushort? HullId, NavInteraction? Interaction, float Cost);
+    ushort? SubmarineId, ushort? HullId, NavInteraction? Interaction, float Cost)
+{
+    public ushort? DropPlatformId { get; init; }
+    public bool ForcedDrop { get; init; }
+}
 public readonly record struct NavMeshEdge(long ToFaceId, Vector2 A, Vector2 B, bool Traversable,
     NavAction Action, NavInteraction? Interaction, ushort? PassageId)
 {
@@ -110,7 +121,8 @@ public sealed record NavQueryResult(NavQueryStatus Status, long RoundId, long Su
     public bool Success => Status == NavQueryStatus.Success;
     /// <summary>When present, Point, Cost and Path end at the working position. Requery after clearing.</summary>
     public NavDestructionTarget? DestructionTarget { get; init; }
-    public bool IsPartial => DestructionTarget != null;
+    public bool RequiresDoorWait => Path.Count > 0 && Path[^1].Interaction?.Method == NavOperation.WaitForDoor;
+    public bool IsPartial => DestructionTarget != null || RequiresDoorWait;
     public Vector2? Point { get; init; }
     public float Cost { get; init; } = float.PositiveInfinity;
     public IReadOnlyList<NavPathNode> Path { get; init; } = Array.Empty<NavPathNode>();

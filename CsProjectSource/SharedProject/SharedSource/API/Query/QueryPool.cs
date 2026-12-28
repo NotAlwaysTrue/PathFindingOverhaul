@@ -126,8 +126,7 @@ internal sealed partial class QueryPool
         {
             frame.Milliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             frame.Bytes = snapshot?.Bytes ?? 0;
-            if (snapshot != null) Ready = true;
-            if (latest == frame) { collecting = false; }
+            if (latest == frame) { published = snapshot != null; collecting = false; }
             frame.Ready.TrySetResult(snapshot);
         }
     }

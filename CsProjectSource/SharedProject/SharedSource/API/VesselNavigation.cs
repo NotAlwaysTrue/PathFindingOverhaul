@@ -53,8 +53,17 @@ public static class VesselNavigation
     }
 
     public static bool CanTraverse(Submarine vessel, Vector2 fromWorld, Vector2 toWorld) =>
-        Check(vessel, toWorld) == VesselQueryStatus.Success && Valid(fromWorld) &&
-        NavigationWorld.Instance.SegmentFits(fromWorld, toWorld, AgentShape.ForVessel(vessel));
+        CheckTraversal(vessel, fromWorld, toWorld) == VesselQueryStatus.Success;
+
+    public static VesselQueryStatus CheckTraversal(Submarine vessel, Vector2 fromWorld, Vector2 toWorld)
+    {
+        var status = Check(vessel, toWorld);
+        if (!Valid(fromWorld)) return VesselQueryStatus.InvalidInput;
+        if (status != VesselQueryStatus.Success) return status;
+        using var timing = new SimulationTime.Section();
+        return NavigationWorld.Instance.SegmentFits(fromWorld, toWorld, AgentShape.ForVessel(vessel))
+            ? VesselQueryStatus.Success : VesselQueryStatus.Unreachable;
+    }
 
     public static VesselAvoidanceResult QueryAvoidance(Submarine vessel, Vector2 preferredVelocity, VesselAvoidanceOptions options)
     {

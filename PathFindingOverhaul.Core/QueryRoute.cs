@@ -4,7 +4,8 @@ namespace PathFindingOverhaul;
 
 internal sealed partial class QueryKernel
 {
-    private readonly record struct Step(Location At, NavAction Action, NavInteraction? Operation = null);
+    private readonly record struct Step(Location At, NavAction Action, NavInteraction? Operation = null,
+        ushort? PlatformId = null, bool Forced = false);
     private readonly record struct Visit(Location At, int Previous, float Cost, int First, int Count, long Entry);
     // Store accepted transitions contiguously. The worker reuses this buffer across searches.
     private readonly Dictionary<int,QLink> crossed = [];
@@ -21,7 +22,7 @@ internal sealed partial class QueryKernel
     {
         crossed.Clear();
         crossings.Clear();
-        doorVisit = -1;
+        waitVisit = doorVisit = -1;
         breakingDoors = false;
         best.Clear();
         frontier.Clear();
@@ -45,7 +46,8 @@ internal sealed partial class QueryKernel
                 last.FaceId == f.Id) { return; }
             cost = last.Cost+Vector2.Distance(last.Position,at.Point);
         }
-        path.Add(new(at.Point,f.Id,Tags(f,at.Point),step.Action,f.Sub,f.Hull,step.Operation,cost));
+        path.Add(new(at.Point,f.Id,Tags(f,at.Point),step.Action,f.Sub,f.Hull,step.Operation,cost)
+            { DropPlatformId = step.PlatformId, ForcedDrop = step.Forced });
     }
 
     private void AppendVisits(int index)
@@ -61,7 +63,25 @@ internal sealed partial class QueryKernel
         }
     }
 
+    private enum DropPass { None, Ordinary, Forced }
+    private DropPass allowedDrops, deferredDrops;
+    private int waitVisit;
+    private float waitScore;
+
     private async ValueTask<bool> Route(Location from,Location to,bool straight,bool collectDoors = false)
+    {
+        // Retries share the same snapshot, expansion counter, time limit and slice handle.
+        allowedDrops = straight ? DropPass.Forced : DropPass.None;
+        do
+        {
+            deferredDrops = DropPass.None;
+            if (await RoutePass(from,to,straight,collectDoors).ConfigureAwait(false)) return true;
+            allowedDrops = deferredDrops;
+        } while (allowedDrops != DropPass.None);
+        return false;
+    }
+
+    private async ValueTask<bool> RoutePass(Location from,Location to,bool straight,bool collectDoors)
     {
         ClearSearch();
         breakingDoors = collectDoors;
@@ -165,9 +185,30 @@ internal sealed partial class QueryKernel
         }
     }
 
+    private bool Forced(QLink edge,Location at)
+    {
+        var face = world.Face(at.Face);
+        var dest = world.Face(edge.To);
+        float height = Span(face,edge,at.Mode).Middle.Y -
+            (edge.World ? edge.Landing.Y : world.Poses[dest.Part].World(edge.Landing).Y + Rise(face,at.Mode).Y);
+        float? limit = (dest.Tags & (NavTag.Platform | NavTag.Floor)) == NavTag.Platform
+            ? profile.MaxSafePlatformDrop ?? profile.MaxSafeDrop : profile.MaxSafeDrop;
+        return height > limit;
+    }
+
     private ValueTask Explore(int index,Visit current,QLink edge,long entry,Location from,Location to,bool straight)
     {
         if (!Visible(world.Face(edge.To))) return default;
+        if (edge.Action == NavAction.Drop)
+        {
+            var required = Forced(edge,current.At) ? DropPass.Forced : DropPass.Ordinary;
+            if (required == DropPass.Forced && !profile.AllowForcedDrops) return default;
+            if (required > allowedDrops)
+            {
+                if (deferredDrops == DropPass.None || required < deferredDrops) deferredDrops = required;
+                return default;
+            }
+        }
         var crossing = Cross(current.At,edge,from.Point,to.Point,straight);
         if (!crossing.IsCompletedSuccessfully) return ResumeCross(crossing,index,current,edge,entry,to);
         if (crossing.Result) AcceptCross(index,current,edge,entry,to);
@@ -196,8 +237,10 @@ internal sealed partial class QueryKernel
             return found;
         for (int i = Math.Min(visits.Count,SmallFrontier)-1; i >= 0; i--)
         {
-            if (visits[i].Entry == entry && visits[i].At.Mode == at.Mode && visits[i].At.Face == at.Face && (i == 0 || transitions[visits[i].First + visits[i].Count - 1].Action != NavAction.BreakDoor))
-                return i;
+            var visit = visits[i];
+            if (visit.Entry != entry || visit.At.Mode != at.Mode || visit.At.Face != at.Face) continue;
+            if (i == 0 || transitions[visit.First+visit.Count-1] is not
+                ({ Action: NavAction.BreakDoor } or { Operation.Method: NavOperation.WaitForDoor })) return i;
         }
         return -1;
     }
@@ -208,9 +251,16 @@ internal sealed partial class QueryKernel
         Vector2 p = current.At.Point;
         foreach (var step in steps) { cost += Vector2.Distance(p,step.At.Point); p = step.At.Point; }
         var at = steps[^1].At;
-        // A cut competes only with other approaches. Never put a hypothetical
+        // Terminal approaches compete separately. Never put a hypothetical
         // landing in the frontier or supersede an ordinary route to this face.
-        if (steps[^1].Action == NavAction.BreakDoor)
+        if (steps[^1].Operation?.Method == NavOperation.WaitForDoor)
+        {
+            float score = cost + Vector2.Distance(p,to.Point);
+            if (waitVisit >= 0 && score >= waitScore) return;
+            waitScore = score;
+            waitVisit = visits.Count;
+        }
+        else if (steps[^1].Action == NavAction.BreakDoor)
         {
             float score = cost+Vector2.Distance(p,to.Point);
             if (doorVisit >= 0 && score >= doorScore) { return; }
@@ -263,6 +313,8 @@ internal sealed partial class QueryKernel
         var delta = edge.World ? edge.Landing-edge.Span.Middle :
             world.Poses[dest.Part].World(edge.Landing)-world.Poses[face.Part].World(edge.Span.Middle);
         var box = Box(at.Mode);
+        if (edge.Action == NavAction.Drop && (delta.Y >= 0 || edge.PlatformId is ushort platform && world.RemovedItems.Contains(platform) || at.Mode is not (NavAction.Walk or NavAction.Crouch) ||
+            Forced(edge,at) && !profile.AllowForcedDrops)) return new(false);
         QGate? door = null, arrivalDoor = null;
         QStack? stack = null;
         float stackCenter = 0;
@@ -281,6 +333,7 @@ internal sealed partial class QueryKernel
                 stack = planned;
                 stackCenter = gate.Center.Y;
             }
+            if (edge.Action == NavAction.Drop && gate.Door.Id != 0) return new(false);
             if (!gate.Open) { door = gate; }
             if (edge.ArrivalGate is ushort other)
             {
@@ -309,10 +362,17 @@ internal sealed partial class QueryKernel
             if (at.Mode != NavAction.Crouch || Mode(dest,land) is not { } fallback) { return new(false); }
             mode = fallback;
         }
+        if (edge.Action == NavAction.Drop && mode == NavAction.Swim && Forced(edge,at)) return new(false);
+        bool shaft = at.Mode == NavAction.Drop || mode == NavAction.Drop;
+        if (shaft && (face.Sub != dest.Sub || face.Hull == null || dest.Hull == null ||
+            edge.Action == NavAction.Dock || face.Hull != dest.Hull && edge.Gate == null ||
+            edge.Gate is ushort hatch &&
+            world.Gates[hatch] is not { Horizontal:false, Open:true, Door.Id: > 0 })) return new(false);
         var otherBox = Box(mode);
         bool Connected(Vector2 p)
         {
             var q = p+delta;
+            if (shaft && (p.Y > at.Point.Y+.01f || q.Y > p.Y+.01f)) return false;
             if (Mode(dest,q,mode == NavAction.Crouch) != mode || !Clear(face,at.Point,p,box) || !Clear(dest,q,q,otherBox)) { return false; }
             if (p == q) { return true; } // Both endpoint checks above already cover a zero-length seam.
             if (face.Sea != dest.Sea && edge.Gate is ushort gateId)
@@ -347,7 +407,7 @@ internal sealed partial class QueryKernel
 
     private bool CompleteDoor(bool reached,Location at,QGate gate,Vector2 via)
     {
-        if (!reached) return BreakDoor(at,gate,via);
+        if (!reached) return DoorApproach(at,gate,via);
         operation = lastOperation;
         if (steps.Count == 0)
             steps.Add(new(at with { Point = lastOperation.Position },NavAction.Door,lastOperation));
@@ -384,7 +444,8 @@ internal sealed partial class QueryKernel
     {
         var face = world.Face(at.Face);
         var dest = world.Face(edge.To);
-        if (steps.Count > 0 && steps[^1].Action == NavAction.BreakDoor) { return true; }
+        if (steps.Count > 0 && (steps[^1].Action == NavAction.BreakDoor ||
+            steps[^1].Operation?.Method == NavOperation.WaitForDoor)) { return true; }
         if (land != via) { steps.Add(new(at with { Point = via },at.Mode)); }
         if (afterExit is { } peerOp)
         {
@@ -400,7 +461,8 @@ internal sealed partial class QueryKernel
             steps.Add(new(new(edge.To,land,mode),mode,climb));
         }
         action = edge.Action ?? (land.Y > via.Y+32 && mode == NavAction.Swim ? NavAction.Ascend : mode);
-        steps.Add(new(new(edge.To,land,mode),action));
+        steps.Add(new(new(edge.To,land,mode),action,PlatformId:edge.PlatformId,
+            Forced:edge.Action == NavAction.Drop && Forced(edge,at)));
         return true;
     }
 

@@ -1,8 +1,54 @@
 # NavMeshQuery API
 
-Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `Microsoft.Xna.Framework.Vector2` values in world display units, with positive Y pointing up.
+Use the [NuGet reference package](../NuGet/README.md) or reference the matching client or server assembly from a local build. Both expose the [public API](../CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs) in the `PathFindingOverhaul` namespace. Positions are `System.Numerics.Vector2` values in world display units, with positive Y pointing up.
 
-## Moving to 2.0.0
+## Migrating to API 3
+
+Use PathFindingOverhaul.ReferenceAssemblies `3.0.0-preview.2` with the PFO 2.2.0 runtime and Core 3.0.0-preview.2. Check the full API version with `NavMeshQuery.ApiVersion`. Recompile both hosts. The runtime reports `NavMeshQuery.ApiMajor == 3`. The segment constraints contract stays at V1. Existing PFOS version 1 snapshots remain readable. Recapture live geometry to obtain platform IDs for older drop links. Never keep handles across a mod upgrade.
+
+### Update result handling
+
+1. Preserve `RequestId` when correlating batch and incremental results, including early failures. `SearchHandle.RequestId` identifies a continuation.
+2. Check `RouteValidation.Status` before `Valid`. A successful validation call can still report an invalid path. On `NotReady`, hold position and retry on a later frame. Do not repair from a missing snapshot. A missing snapshot returns `SafeThrough = cursor - 1`, `RepairKind.Failed` with the relevant result status, or one `Unknown` estimate per input. Handle cancellation and round changes separately.
+3. `NavQuerySession.Ready` becomes false when docking invalidates the published frame. A new submission can still race a frame change. Already admitted queries retain their submission frame. `ExportSnapshotAsync` still throws when no snapshot can be exported.
+4. A successful `FindPath` may now end at a door approach as well as a destructive work point. Always check `IsPartial`. The wait option defaults to false. Ordinary costs and reachability describe complete routes.
+
+```csharp
+var input = new NavQueryRequest(NavQueryKind.FindPath, crew, start, goal)
+{
+    RequestId = 42, KeepRoute = true, AllowDoorWait = true
+};
+var result = await NavMeshQuery.QueryAsync(input, cancellationToken: ct);
+using var route = result.Route;
+if (!result.Success || route == null) return;
+// Use the live position and the same profile and permissions for validation.
+var check = await NavMeshQuery.ValidateRouteAsync(route, cursor,
+    input with { Start = currentPosition }, ct);
+if (check.Status == NavQueryStatus.NotReady) return; // retry on a later frame
+if (check.Status != NavQueryStatus.Success || !check.Valid) return;
+if (result.RequiresDoorWait)
+{
+    var door = result.Path[^1].Interaction!.Value.PassageId;
+    // Follow the safe approach, wait for this door, then query on a newer frame.
+    return;
+}
+if (result.DestructionTarget != null) return; // separate tool policy
+// Follow the validated prefix. Retain ownership if execution spans frames.
+```
+
+### Waiting for a door
+
+Only humanoid FindPath requests can set `AllowDoorWait`. A reachable near-side point at a closed door without recognized controls can produce a final `NavOperation.WaitForDoor`. ObjectId and PassageId both identify the door item. The interaction position is the waiting point. Its cost covers the approach. A complete route has priority. A wait can take precedence over destructive work and never grants permission to cross or cut. Unknown wiring can fail to open. Recheck the actual opening, try a new path after it opens, or exclude that passage after a bounded wait. An estimate for this approach reports `Unknown` with `RemainingUnknown` and no work point.
+
+### Platform and creature changes
+
+- Set `NavQueryProfile.MaxSafeDrop` in display units and optionally `MaxSafePlatformDrop` for a one-way landing. The latter defaults to the former. Null leaves the height unrestricted. A finite nonnegative limit rejects higher drops unless `AllowForcedDrops` is true. High drops into water remain blocked.
+- Route search tries paths without platform drops first, then ordinary drops, then permitted forced drops. All passes consume one search budget, including incremental slices. A repair with an old drop or waiting point runs a fresh search. Direct traversal and local mesh queries report eligible edges without the route preference.
+- On a platform landing node check `DropPlatformId` and `ForcedDrop`. Recheck the actual departure support, speed and landing clearance before ignoring platforms. Restore collision as the feet clear the departure. A generic `Drop` action can lack a platform ID. Use `SnapshotBuilder.PlatformDrop` for a directed offline link.
+- Set `CanDescendShaft` only for a walking `Creature` that can fall down an open ladder shaft. This grants no ladder interaction or ascent. The caller must select an appropriate creature and task.
+- For game-thread vessel checks, `VesselNavigation.CheckTraversal` distinguishes a blocked segment from a busy or unavailable query. The bool wrapper remains available.
+
+## Core and game assemblies
 
 Recompile consumers with the matching package. The game assembly supplies sessions and capture. PathFindingOverhaul.Core supplies query types and the same solver for offline use. Query vectors now use System.Numerics. Convert game coordinates explicitly with new Vector2(p.X, p.Y). Never load a second Core into a consumer plugin.
 
@@ -47,7 +93,7 @@ async Task<NavQueryResult[]> Sample(Vector2 a, Vector2 b, Vector2 sea, Cancellat
 }
 ```
 
-Results follow the input order. Check `Success` before reading `Point`, `Cost`, `Path`, or `Faces`. If you request a destructive path, also check `IsPartial` before treating success as arrival. Each `NavPathNode.Interaction` specifies where and how to interact, the object ID, and the passage ID. The caller performs the action.
+Results follow the input order. Check `Success` before reading `Point`, `Cost`, `Path`, or `Faces`. For every path, also check `IsPartial` before treating success as arrival. Each `NavPathNode.Interaction` specifies where and how to interact, the object ID, and the passage ID. The caller performs the action.
 
 Use the returned `RoundId`, `SubmitFrame`, and `SnapshotFrame` to check freshness. You can record `NavMeshQuery.CurrentRoundId` and `NavMeshQuery.CurrentFrame` before submission, but another thread may advance the frame between those reads and submission. A failed query with no bound snapshot has `SnapshotFrame` set to zero.
 
@@ -123,7 +169,7 @@ Vertically adjacent openings between the same two rooms can provide combined cle
 
 ## Retained routes and live movement
 
-For a retained humanoid route, pass the current world position in `Start` to validation and repair. This checkout adds the optional `NavQueryRequest.GroundedHullId`. Set it to the current hull ID only after stable contact with a dry, level deck. Leave it null in water, in transit through a dock, during a fall, on stairs or on a ladder. It does not affect endpoint projection or ordinary searches.
+For a retained humanoid route, pass the current world position in `Start` to validation and repair. Use the optional `NavQueryRequest.GroundedHullId`. Set it to the current hull ID only after stable contact with a dry, level deck. Leave it null in water, in transit through a dock, during a fall, on stairs or on a ladder. It does not affect endpoint projection or ordinary searches.
 
 A height change to a mapped room outside the route can invalidate the current step in either direction. If the actor has passed the last stair node and a continuous walk to the outgoing point is available, validation also rejects the old cursor. Stop at `SafeThrough` and repair from the actual position. Repair can return a full replacement. Never skip interactions on the old route. If control changes, discard the old handle and pending results even when the position barely changes.
 
@@ -177,7 +223,7 @@ Combine flags with bitwise OR or use `All`. Ordinary routes take priority. Durin
 
 If no complete route or door approach is available, the indoor fallback checks the first collider on the line between projected endpoints on the same submarine. If the center clears a hole but the character's body clips its edge, the query can target a neighboring section of the same wall. Only the route to the near side is required. A wall followed by a jammed door can therefore produce a wall approach, then a door approach on a fresh query. A later obstacle may be indestructible. The swimming fallback still requires that removing one terrain body would clear the direct segment. These checks can miss indirect approaches and do not optimize damage or tool use.
 
-A successful partial result has `IsPartial = true` and exactly one `DestructionTarget`. `Point`, `Path` and `Cost` cover only the approach. `AimPoint` is a world display position. Cutting may take multiple sections or attempts. Recheck tool compatibility, supplies, line of sight, permissions and the live obstacle before acting. The API never deals damage or reserves a target. A later snapshot may still require another operation. Ordinary reachability, costs and mesh edges describe the current geometry. `NavAction.Breach` still means crossing an existing opening.
+A destructive approach has `IsPartial = true` and exactly one `DestructionTarget`. `Point`, `Path` and `Cost` cover only the approach. `AimPoint` is a world display position. Cutting may take multiple sections or attempts. Recheck tool compatibility, supplies, line of sight, permissions and the live obstacle before acting. The API never deals damage or reserves a target. A later snapshot may still require another operation. Ordinary reachability, costs and mesh edges describe the current geometry. `NavAction.Breach` still means crossing an existing opening.
 
 ## Crew obstacle clearing
 
@@ -204,6 +250,8 @@ The first caller can pass `new NavQuerySettings(Workers: 4, QueueCapacity: 256, 
 | `NotReady` | No active session or usable snapshot is available. |
 | `InvalidInput`, `NoProjection`, `Unreachable` | The input is invalid, no valid projection is nearby, or no route exists, respectively. |
 | `Cancelled`, `RoundEnded` | The caller cancelled the request, or the round or last session ended. |
+| `InProgress`, `Busy`, `Expired`, `ResourceLimit` | Continue the returned search, serialize calls, restart expired work, or reduce retained work. |
+| `QueueTimeout` | The queue deadline elapsed. |
 | `QueueFull`, `BudgetExceeded` | The queue or frame limit prevented submission, or the query exceeded its time or expansion budget. |
 | `InternalError` | An unexpected error occurred during computation. |
 

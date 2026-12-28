@@ -17,7 +17,8 @@ internal static class RouteSegments
     internal static ImmutableArray<NavSegmentConstraint> Build(RouteHandle.Data data, QuerySnapshot map)
     {
         var profile = data.Request.Profile;
-        if (profile.Type != NavQueryType.Humanoid || data.Obstacle != null) return [];
+        if (profile.Type != NavQueryType.Humanoid || data.Obstacle != null ||
+            data.Nodes[^1].Interaction?.Method == NavOperation.WaitForDoor) return [];
         var nodes = data.Nodes;
         var result = ImmutableArray.CreateBuilder<NavSegmentConstraint>(nodes.Length);
         ushort? selected = null;

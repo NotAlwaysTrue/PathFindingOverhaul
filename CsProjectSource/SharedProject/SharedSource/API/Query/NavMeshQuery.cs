@@ -20,6 +20,7 @@ public sealed class NavQuerySession : IDisposable
 public static partial class NavMeshQuery
 {
     public const int ApiMajor = 2;
+    public const string ApiVersion = "2.1.2";
     public const int SegmentConstraintsVersion = 1;
     public static Type ContractType => typeof(NavQueryRequest);
     internal static bool Owns(QueryPool pool) => ReferenceEquals(Volatile.Read(ref current),pool);
@@ -126,13 +127,13 @@ public static partial class NavMeshQuery
         CancellationToken cancellationToken = default)
     {
         var owner = Volatile.Read(ref current);
-        if (owner == null) { return Unavailable(cancellationToken); }
+        if (owner == null) { return Unavailable(cancellationToken,request.RequestId); }
         return (await owner.Submit(new[] { request }, options ?? defaults, cancellationToken, owned:true)
             .ConfigureAwait(false))[0];
     }
 
-    private static NavQueryResult Unavailable(CancellationToken token) =>
-        new(token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.NotReady, CurrentRoundId, 0, 0);
+    private static NavQueryResult Unavailable(CancellationToken token,long requestId) =>
+        new(token.IsCancellationRequested ? NavQueryStatus.Cancelled : NavQueryStatus.NotReady, CurrentRoundId, 0, 0) { RequestId = requestId };
 
     public static Task<NavQueryResult[]> QueryBatchAsync(IReadOnlyList<NavQueryRequest> requests,
         NavQueryOptions? options = null, CancellationToken cancellationToken = default)
@@ -142,7 +143,7 @@ public static partial class NavMeshQuery
         if (requests.Count == 0) { return Task.FromResult(Array.Empty<NavQueryResult>()); }
         if (owner == null)
         {
-            return Task.FromResult(Enumerable.Repeat(Unavailable(cancellationToken), requests.Count).ToArray());
+            return Task.FromResult(requests.Select(r => Unavailable(cancellationToken,r.RequestId)).ToArray());
         }
         return owner.Submit(requests, options ?? defaults, cancellationToken);
     }

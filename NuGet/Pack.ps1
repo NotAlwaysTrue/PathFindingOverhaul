@@ -13,10 +13,19 @@ if ($ExpectedVersion -and $ExpectedVersion -cne $version) {
     throw "Requested '$ExpectedVersion' does not match $id $version."
 }
 $manifest = [xml](Get-Content -LiteralPath "$root/filelist.xml" -Raw)
-# NuGet prerelease labels do not belong in the game's numeric modversion.
-$runtimeVersion = ($version -split '-', 2)[0]
-if ($manifest.contentpackage.modversion -cne $runtimeVersion) {
-    throw "PackageVersion $version does not match filelist.xml."
+# The game mod and the compiler API have independent release numbers.
+$build = [xml](Get-Content -LiteralPath "$root/CsProjectSource/BuildData.props" -Raw)
+$runtimeVersion = $build.SelectSingleNode('/Project/PropertyGroup/Version').InnerText
+if ($runtimeVersion -notmatch '^\d+\.\d+\.\d+$' -or $manifest.contentpackage.modversion -cne $runtimeVersion) {
+    throw "Runtime version $runtimeVersion does not match filelist.xml."
+}
+$coreProject = [xml](Get-Content -LiteralPath "$root/$mod.Core/$mod.Core.csproj" -Raw)
+$api = Get-Content -LiteralPath "$root/CsProjectSource/SharedProject/SharedSource/API/Query/NavMeshQuery.cs" -Raw
+if ($coreProject.Project.PropertyGroup.Version -cne $version -or
+    $coreProject.Project.PropertyGroup.PackageVersion -cne $version -or
+    $api -cnotmatch ('(?m)^\s*public const string ApiVersion = "' + [regex]::Escape($version) + '";') -or
+    $api -cnotmatch ('(?m)^\s*public const int ApiMajor = ' + $version.Split('.')[0] + ';')) {
+    throw "PackageVersion $version must agree with Core and NavMeshQuery."
 }
 
 dotnet pack $project -m:1 -c Release -o "$root/bin/Packages" | Out-Host

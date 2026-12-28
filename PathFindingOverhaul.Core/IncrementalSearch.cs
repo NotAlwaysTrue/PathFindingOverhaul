@@ -20,6 +20,7 @@ public sealed class SearchHandle : IDisposable
     private NavQueryStatus? terminal;
     private Action<SearchHandle>? release;
     private CancellationTokenRegistration cancellation;
+    public long RequestId => requestId;
     internal long Created => frame;
     internal long LastUsed { get; private set; }
     internal long Reserved { get; set; } = 8192;

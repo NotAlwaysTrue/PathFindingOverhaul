@@ -293,7 +293,7 @@ internal sealed class QueryCapture
             {
                 foreach (var drop in drops)
                 {
-                    if (indices.TryGetValue(drop.To,out int to))
+                    if (!drop.Platform.Removed && !drop.Platform.IsDisabled && indices.TryGetValue(drop.To,out int to))
                     {
                         var room = face.Region.Key.Hull;
                         ushort? gate = null;
@@ -301,10 +301,10 @@ internal sealed class QueryCapture
                         {
                             var gap = room?.ConnectedGaps.FirstOrDefault(g => !g.IsHorizontal &&
                                 g.linkedTo.Contains(drop.To.Region.Key.Hull!) && drop.Start.X >= g.Rect.Left && drop.Start.X <= g.Rect.Right);
-                            if (gap == null) continue;
+                            if (gap == null || gap.ConnectedDoor != null) continue;
                             gate = gap.ID;
                         }
-                        edges.Add(new(to,new(drop.Start.Numeric(),drop.Start.Numeric()),drop.End.Numeric(),gate,NavAction.Drop));
+                        edges.Add(new(to,new(drop.Start.Numeric(),drop.Start.Numeric()),drop.End.Numeric(),gate,NavAction.Drop,PlatformId:drop.Platform.ID));
                     }
                 }
             }
