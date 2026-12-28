@@ -19,8 +19,8 @@ public sealed class NavQuerySession : IDisposable
 /// <summary>Thread-safe queries in world display units. Await asynchronously, never block the simulation thread.</summary>
 public static partial class NavMeshQuery
 {
-    public const int ApiMajor = 2;
-    public const string ApiVersion = "2.1.2";
+    public const int ApiMajor = 3;
+    public const string ApiVersion = "3.0.0-preview.2";
     public const int SegmentConstraintsVersion = 1;
     public static Type ContractType => typeof(NavQueryRequest);
     internal static bool Owns(QueryPool pool) => ReferenceEquals(Volatile.Read(ref current),pool);
