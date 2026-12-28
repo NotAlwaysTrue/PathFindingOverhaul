@@ -150,7 +150,7 @@ internal static partial class Navigator
     {
         RoutePoint src = new(source.Face.Region, source.Point), dst = new(target.Face.Region, target.Point);
         SteeringPath? direct = null;
-        if (src.Region == dst.Region && src.Region.Key.Hull is Hull room)
+        if (src.Region == dst.Region && src.Region.Key.Hull is Hull room && policy.CanTryShortcut)
         {
             if (!src.Region.Blocked(src.World,dst.World,shape))
             {

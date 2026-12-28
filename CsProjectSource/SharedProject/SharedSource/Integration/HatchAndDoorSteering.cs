@@ -190,3 +190,192 @@ internal static class DoorApproachPenalty
 
     private static Vector2 ApproachPosition(Character character) => approach ?? character.WorldPosition;
 }
+
+// GetNodePenalty repeats GetSingleNodePenalty. Reuse just the wiring walk
+// for that pair, never the access decision, linked items or button predicate.
+[HarmonyPatch(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.CanAccessDoor))]
+internal static class DoorWiring
+{
+    private static readonly MethodInfo? scan = typeof(Item).GetMethods().SingleOrDefault(m =>
+        m.Name == nameof(Item.GetConnectedComponents) && m.IsGenericMethodDefinition &&
+        m.GetParameters() is [{ ParameterType: var first }, { ParameterType: var second }, { ParameterType: var last }] &&
+        first == typeof(bool) && second == typeof(bool) && last == typeof(Func<Connection,bool>))
+        ?.MakeGenericMethod(typeof(Controller));
+    private static readonly MethodInfo[] traversal = AccessTools.GetDeclaredMethods(typeof(Item))
+        .Where(m => m.Name == "GetConnectedComponentsRecursive" && m.IsGenericMethodDefinition &&
+            m.GetGenericArguments().Length == 1 && m.IsPrivate)
+        .SelectMany(m => new[] { m, m.MakeGenericMethod(typeof(Controller)) }).ToArray();
+    private static readonly MethodInfo? scanDefinition = scan?.GetGenericMethodDefinition();
+    private static readonly MethodInfo[] reads = typeof(Item).GetMethods()
+        .Where(m => m.Name == nameof(Item.GetComponent) && m.IsGenericMethodDefinition &&
+            m.GetGenericArguments().Length == 1 && m.GetParameters().Length == 0)
+        .SelectMany(m => new[] { m, m.MakeGenericMethod(typeof(ConnectionPanel)), m.MakeGenericMethod(typeof(Controller)),
+            m.MakeGenericMethod(typeof(WifiComponent)), m.MakeGenericMethod(typeof(CircuitBox)) })
+        .Append(AccessTools.PropertyGetter(typeof(Item),nameof(Item.Connections)))
+        .Append(AccessTools.PropertyGetter(typeof(Connection),nameof(Connection.Recipients)))
+        .Append(AccessTools.PropertyGetter(typeof(Connection),nameof(Connection.Item))).ToArray();
+
+    // Use the same recursive walk as GetConnectedComponents, retaining its
+    // visited set so a callback can rewire even a distant branch of the circuit.
+    private static readonly Action<Item,HashSet<Connection>,List<Controller>,bool,bool>? walk =
+        traversal.FirstOrDefault(m => !m.ContainsGenericParameters &&
+            m.GetParameters() is [{ ParameterType: var visited }, { ParameterType: var result },
+                { ParameterType: var ignore }, { ParameterType: var backwards }] &&
+            visited == typeof(HashSet<Connection>) && result == typeof(List<Controller>) &&
+            ignore == typeof(bool) && backwards == typeof(bool))?
+        .CreateDelegate<Action<Item,HashSet<Connection>,List<Controller>,bool,bool>>();
+
+    private sealed class Circuit
+    {
+        private readonly HashSet<Connection> visited = new();
+        private readonly HashSet<Item> items = new(ReferenceEqualityComparer.Instance);
+        // Null separates each ordered list. Replacing a single recipient at
+        // the same index must invalidate the snapshot even if counts match.
+        private readonly List<Connection?> links = new();
+        private readonly List<Controller?> components = new();
+        internal readonly List<Controller> Buttons = new();
+        private bool reusable;
+
+        internal void Read(Item item)
+        {
+            walk!(item,visited,Buttons,false,true);
+            items.Add(item);
+            foreach (var port in visited)
+            {
+                if (port.CircuitBoxConnections.Count != 0) { return; }
+                items.Add(port.Item);
+                Save(port.Recipients);
+            }
+            foreach (var owner in items)
+            {
+                // Wireless range and circuit box internals can change without
+                // editing the visible wires. Repeat the native walk for these.
+                if (owner.GetComponent<WifiComponent>() != null || owner.GetComponent<CircuitBox>() != null) { return; }
+                components.Add(owner.GetComponent<Controller>());
+                Save(owner.Connections);
+            }
+            reusable = true;
+        }
+
+        private void Save(List<Connection>? ports)
+        {
+            if (ports != null) { links.AddRange(ports); }
+            links.Add(null);
+        }
+
+        private bool Matches(List<Connection>? ports, ref int index)
+        {
+            if (ports != null)
+            {
+                foreach (var port in ports)
+                {
+                    if (port == null || links[index++] != port) { return false; }
+                }
+            }
+            return links[index++] == null;
+        }
+
+        internal bool Current()
+        {
+            if (!reusable) { return false; }
+            int index = 0, component = 0;
+            foreach (var port in visited)
+            {
+                if (port.CircuitBoxConnections.Count != 0 || !Matches(port.Recipients,ref index)) { return false; }
+            }
+            foreach (var owner in items)
+            {
+                if (components[component++] != owner.GetComponent<Controller>() ||
+                    owner.GetComponent<WifiComponent>() != null || owner.GetComponent<CircuitBox>() != null ||
+                    !Matches(owner.Connections,ref index)) { return false; }
+            }
+            return true;
+        }
+
+        internal void Clear()
+        {
+            visited.Clear();
+            items.Clear();
+            links.Clear();
+            components.Clear();
+            Buttons.Clear();
+            reusable = false;
+        }
+    }
+
+    [ThreadStatic] private static Item? source;
+    [ThreadStatic] private static Circuit? circuit, spare;
+
+    internal readonly struct Scope : IDisposable
+    {
+        private readonly Item? previous;
+        private readonly Circuit? saved;
+
+        internal Scope(Item? item)
+        {
+            previous = source;
+            saved = circuit;
+            source = item;
+            circuit = null;
+        }
+
+        public void Dispose()
+        {
+            if (circuit != null) { circuit.Clear(); spare = circuit; }
+            source = previous;
+            circuit = saved;
+        }
+    }
+
+    internal enum Reuse { None, WiringOnly, Native }
+
+    internal static Reuse Inspect(MethodInfo access)
+    {
+        static bool Foreign(Patch[] patches)
+        {
+            foreach (var patch in patches) { if (patch.owner != PathFindingOverhaul.HarmonyId) { return true; } }
+            return false;
+        }
+        // Prefixes and postfixes on CanAccessDoor still run twice. A foreign
+        // transpiler can change what the call site does with the returned list.
+        var patches = HarmonyLib.Public.Patching.PatchManager.GetPatchInfo(access);
+        if (walk == null || scan == null || scanDefinition == null || PatchChecks.Patched(scan) || PatchChecks.Patched(scanDefinition) ||
+            patches != null && (Foreign(patches.transpilers) || Foreign(patches.ilmanipulators)))
+        { return Reuse.None; }
+        foreach (var method in traversal) { if (PatchChecks.Patched(method)) { return Reuse.None; } }
+        // Snapshot validation must not duplicate externally patched reads.
+        foreach (var method in reads) { if (method == null || PatchChecks.Patched(method)) { return Reuse.None; } }
+        return patches != null && (Foreign(patches.prefixes) || Foreign(patches.postfixes) || Foreign(patches.finalizers))
+            ? Reuse.WiringOnly : Reuse.Native;
+    }
+
+    [HarmonyPriority(Priority.Last)]
+    static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        foreach (var instruction in instructions)
+        {
+            if (scan != null && instruction.Calls(scan))
+            {
+                instruction.opcode = OpCodes.Call;
+                instruction.operand = AccessTools.DeclaredMethod(typeof(DoorWiring), nameof(Connected));
+            }
+            yield return instruction;
+        }
+    }
+
+    private static List<Controller> Connected(Item item, bool recursive, bool backwards, Func<Connection,bool> filter)
+    {
+        if (item != source || !recursive || !backwards || walk == null)
+        { return item.GetConnectedComponents<Controller>(recursive,backwards,filter); }
+        if (circuit != null)
+        {
+            if (!circuit.Current()) { return item.GetConnectedComponents<Controller>(recursive,backwards,filter); }
+            NavigationMetrics.WiringHits++;
+            return circuit.Buttons;
+        }
+        circuit = spare ?? new Circuit();
+        spare = null;
+        circuit.Read(item);
+        return circuit.Buttons;
+    }
+}

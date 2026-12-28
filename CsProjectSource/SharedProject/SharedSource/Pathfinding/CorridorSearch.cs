@@ -217,12 +217,14 @@ internal static partial class Navigator
                     if (last > lo && last < hi && last != first) { Sample(line,last); }
                 }
             }
-            var clear = region.Key.Hull != null && policy.PlainInterior ? region.ClearArea(face,shape) : default;
+            // Clearance certifies geometry only. A custom penalty can distinguish
+            // nearby samples, so keep both landings and run their callbacks.
+            var clear = region.Key.Hull != null ? region.ClearArea(face,shape) : default;
             ClearCrossings(face,clear,passageShape);
             // Two near-horizontal courses through the middle of an unobstructed
             // walking band create separate labels all along the same floor.
             bool flat = face.Mode == NavAction.Walk && lines.Length == 0 && region.Platforms == null &&
-                clear.Max.Y - clear.Min.Y == 2 * Region.WalkBandHalfHeight && src.World.Y == dst.World.Y;
+                clear.Max.Y - clear.Min.Y == 2 * Region.WalkBandHalfHeight && src.World.Y == dst.World.Y && policy.PlainInterior;
             foreach (ref readonly var crossing in CollectionsMarshal.AsSpan(buffers.Clipped))
             {
                 if (shape.PetInterior && crossing.To.Region.Key.Hull?.Submarine != home) { continue; }
@@ -285,7 +287,7 @@ internal static partial class Navigator
                 ref int label = ref CollectionsMarshal.GetValueRefOrAddDefault(buffers.Labels,
                     (c.To,c.Landing,c.ArrivalGap ?? c.Gap),out bool known);
                 if (!known) { label = best.Count; best.Add(SearchCost.Infinity); }
-                buffers.Bounds.Add(new(label,policy.MinimumTravelCost(c.Via,c.Landing),
+                buffers.Bounds.Add(new(label,policy.TravelBound(c.Via,c.Landing),
                     policy.MinimumTravelCost(c.Landing,target.Point),blocker,cuts));
             }
             if (accepted < output.Count) { output.RemoveRange(accepted,output.Count-accepted); }
@@ -358,6 +360,11 @@ internal static partial class Navigator
                         ExteriorObstacles.SegmentBlocked(v.Face.Region.Key,v.Node.World,dst.World,shape)
                         ? SearchCost.Infinity : v.G + policy.Step(v.Node, dst);
                     if (float.IsFinite(cost.Travel) && cost < bestFinish) { finish = current; bestFinish = cost; }
+                    // The root and goal share a face. After the normal vetoes
+                    // and cost callback, an optimal straight leg needs no exits.
+                    // Keep normal reconstruction and its rounded-node checks.
+                    if (current == 0 && finish == 0 && src.Region.Key.Hull != null &&
+                        bestFinish.Travel <= policy.TravelBound(src.World,dst.World)) { break; }
                     if (guided && preferCorridor && finish >= 0)
                     {
                         // There may be a safer final approach within the target face.
@@ -410,7 +417,9 @@ internal static partial class Navigator
                             QueryPolicy.BelowWater(landing.Region,landing.World)) &&
                             !NavigationWorld.Usable(opening,policy.GapWidth,shape with { Crouches = false },approachBlockedDoors)) { continue; }
                     }
-                    if (!exits.Clear.Covers(v.Node.World,via.World) &&
+                    // A callback may have changed the waterline since Exits.
+                    if ((!exits.Clear.Covers(v.Node.World,via.World) ||
+                         v.Face.Mode == NavAction.Walk && via.Region.Key.Hull is { WaterVolume: > 0 }) &&
                         via.Region.Blocked(v.Node.World,via.World,shape,v.Face.Mode)) { continue; }
                     // The sweep already tested its endpoint with this footprint.
                     // Leaving water can change the footprint even in the same face.

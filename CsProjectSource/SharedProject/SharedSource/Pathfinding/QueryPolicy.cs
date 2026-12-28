@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.InteropServices;
 using Barotrauma;
 using Barotrauma.Items.Components;
 using FarseerPhysics;
@@ -25,9 +27,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private static readonly MethodInfo StartSide = AccessTools.DeclaredMethod(typeof(IndoorsSteeringManager), nameof(IndoorsSteeringManager.IsStartNodeOnCharactersSide));
     private static readonly MethodInfo Interactable = AccessTools.DeclaredMethod(typeof(Item), nameof(Item.IsInteractable),
         [typeof(Character), typeof(bool)]);
-    private readonly bool vanillaHelm = UsesNativePenalty(finder.GetNodePenalty, HelmPenalty);
-    private readonly bool vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
-    private readonly MovementRates? movement = GetMovementRates(finder, crouching);
+    private bool vanillaHelm = UsesNativePenalty(finder.GetNodePenalty, HelmPenalty);
+    private bool vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
+    private MovementRates? movement = GetMovementRates(finder, crouching);
     private EnvironmentEvaluator? evaluator;
     private Dictionary<Hull, float>? vanillaHazards;
     private bool sawVanillaHazard;
@@ -41,15 +43,37 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     private bool CanWalkDirectlyUp => vanillaCharacter &&
         finder.GetNodePenalty?.Target is IndoorsSteeringManager { character.AnimController: HumanoidAnimController { CanWalk: true } };
     internal float GapWidth => width;
-    internal SearchBudget Budget { get; } = budget ?? new(finder.isCharacter);
+    internal SearchBudget Budget => budget ??= new(finder.isCharacter);
     internal bool AllowSegments { get; set; }
     internal bool IsolatedDestination { get; set; }
     internal bool MissingDestination { get; set; }
     internal string? BlockedReason { get; private set; }
 
+    // A new drop pass has the same inputs and posture, but a callback may
+    // have retained a node, changed equipment, replaced a delegate or patched
+    // a method. Reuse the containers only, never their entries or decisions.
+    internal void Restart()
+    {
+        views?.Clear();
+        vanillaHazards?.Clear();
+        doorCosts?.Clear();
+        doorProbe = null;
+        lastLadder = null;
+        lastInteraction = false;
+        evaluator = null;
+        sawVanillaHazard = false;
+        insideOnly = nativeNodes = nativeInterior = nativeDoors = pairedPenalties = nativeInteraction = null;
+        wiringReuse = null;
+        AllowSegments = IsolatedDestination = MissingDestination = false;
+        ExpectedDoors = 0;
+        BlockedReason = null;
+        vanillaHelm = UsesNativePenalty(finder.GetNodePenalty, HelmPenalty);
+        vanillaCharacter = UsesNativePenalty(finder.GetNodePenalty, CharacterPenalty);
+        movement = GetMovementRates(finder,crouching);
+    }
+
     private static bool UsesNativePenalty(Delegate? callback, MethodInfo method) =>
-        callback?.Method == method && callback.GetInvocationList().Length == 1 &&
-        Harmony.GetPatchInfo(method)?.Owners.Any() != true;
+        callback?.Method == method && !PatchChecks.Patched(method) && PatchChecks.Single(callback);
 
     private readonly record struct MovementRates(float Walk, float Climb, float Descend, float Swim, float Fastest)
     {
@@ -72,13 +96,21 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal float MinimumTravelCost(Vector2 a, Vector2 b) =>
         ConvertUnits.ToSimUnits(Vector2.Distance(a,b)) / (movement?.Fastest ?? 1);
 
+    // With a patched edge callback Accumulate uses only walking and swimming
+    // speeds. Keep MinimumTravelCost for vanilla's public path cost and queue
+    // ordering, but use the tighter bound when excluding uncompetitive edges.
+    internal float TravelBound(Vector2 a, Vector2 b) =>
+        !vanillaCharacter && movement is { } rates
+            ? ConvertUnits.ToSimUnits(Vector2.Distance(a,b)) / Math.Max(rates.Walk,rates.Swim)
+            : MinimumTravelCost(a,b);
+
     // The approach stays within one room. It cannot use the fast ladder
     // descent rate without a descending segment and a ladder in that room.
     internal float ApproachBound(RoutePoint from, Vector2 to)
     {
+        if (movement is not { } rates || from.Region.Key.Hull == null || !PlainInterior)
+        { return TravelBound(from.World,to); }
         float distance = ConvertUnits.ToSimUnits(Vector2.Distance(from.World,to));
-        if (movement is not { } rates) { return distance; }
-        if (from.Region.Key.Hull == null || !PlainInterior) { return distance / rates.Fastest; }
         float speed = Math.Max(rates.Walk,rates.Swim);
         if (from.Region.Ladders.Count != 0 && Math.Abs(to.Y - from.World.Y) > 0.01f)
         { speed = Math.Max(speed, rates.DrySpeed(to.Y - from.World.Y, climb: true)); }
@@ -88,11 +120,11 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     private PathNode View(RoutePoint key)
     {
-        views ??= new();
-        if (views.TryGetValue(key, out var node)) { return node; }
+        views ??= Budget.RentViews();
+        ref var node = ref CollectionsMarshal.GetValueRefOrAddDefault(views,key,out _);
+        if (node != null) { return node; }
         var view = PathViews.Create(key.Region, key.World, key.Gap);
-        views[key] = node = new(view) { TempPosition = ConvertUnits.ToSimUnits(key.World - (frame?.Position ?? Vector2.Zero)) };
-        return node;
+        return node = new(view) { TempPosition = ConvertUnits.ToSimUnits(key.World - (frame?.Position ?? Vector2.Zero)) };
     }
 
     internal bool Endpoint(Face f, Vector2 p, bool first) =>
@@ -112,32 +144,33 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     // Movement permissions are resolved before the query. A caller's explicit
     // restriction also applies to exterior nodes, including task prechecks.
-    private bool PassesFilter(RoutePoint point) => filter == null ||
-        (InsideOnly ? point.Region.Key.Hull != null : filter(View(point)));
+    private bool PassesFilter(RoutePoint point, PathNode? view = null) => filter == null ||
+        (InsideOnly ? point.Region.Key.Hull != null : filter(view ?? View(point)));
 
     // AIObjectiveGoTo often supplies only n => n.Waypoint.CurrentHull != null.
     // Match the entire predicate, not the compiler-generated lambda number.
     // ExtraNodeFilter, multicast delegates and patched methods keep their callbacks.
     private static readonly MethodInfo CurrentHull = AccessTools.PropertyGetter(typeof(WayPoint),nameof(WayPoint.CurrentHull));
-    private static MethodInfo? insidePredicate;
+    // Only original game methods are keys. The combined ExtraNodeFilter
+    // closure is also common and its IL need only be rejected once.
+    private static readonly ConcurrentDictionary<MethodInfo,bool> insidePredicates = new();
     private bool? insideOnly;
     private bool InsideOnly => insideOnly ??= IsInsidePredicate(filter);
 
     private static bool IsInsidePredicate(Func<PathNode,bool>? predicate)
     {
-        if (predicate == null || predicate.Method.DeclaringType?.DeclaringType != typeof(AIObjectiveGoTo) ||
-            predicate.GetInvocationList().Length != 1) { return false; }
-        var method = predicate.Method;
-        if (Harmony.GetPatchInfo(method)?.Owners.Any() == true || Harmony.GetPatchInfo(CurrentHull)?.Owners.Any() == true)
-        { return false; }
-        if (method == insidePredicate) { return true; }
+        if (predicate?.Method is not { } method || method.DeclaringType?.DeclaringType != typeof(AIObjectiveGoTo) ||
+            PatchChecks.Patched(method) || PatchChecks.Patched(CurrentHull)) { return false; }
+        return insidePredicates.GetOrAdd(method, MatchesInsidePredicate) && PatchChecks.Single(predicate);
+    }
+
+    private static bool MatchesInsidePredicate(MethodInfo method)
+    {
         var code = PatchProcessor.GetOriginalInstructions(method);
-        if (code.Count != 6 || code[0].opcode != OpCodes.Ldarg_1 ||
-            !code[1].LoadsField(AccessTools.Field(typeof(PathNode),nameof(PathNode.Waypoint))) ||
-            !code[2].Calls(CurrentHull) || code[3].opcode != OpCodes.Ldnull ||
-            code[4].opcode != OpCodes.Cgt_Un || code[5].opcode != OpCodes.Ret) { return false; }
-        insidePredicate = method;
-        return true;
+        return code.Count == 6 && code[0].opcode == OpCodes.Ldarg_1 &&
+            code[1].LoadsField(AccessTools.Field(typeof(PathNode),nameof(PathNode.Waypoint))) &&
+            code[2].Calls(CurrentHull) && code[3].opcode == OpCodes.Ldnull &&
+            code[4].opcode == OpCodes.Cgt_Un && code[5].opcode == OpCodes.Ret;
     }
 
     // As for endpoints, a plain interior needs no temporary waypoint to
@@ -150,7 +183,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     private Character? NativeActor => vanillaCharacter ? (finder.GetNodePenalty?.Target as IndoorsSteeringManager)?.character : null;
 
-    private bool? nativeNodes, nativeInterior, nativeDoors;
+    private bool? nativeNodes, nativeInterior, nativeDoors, pairedPenalties;
+    private DoorWiring.Reuse? wiringReuse;
     private PathNode? doorProbe;
     private Dictionary<(Gap Gap, int Side), float?>? doorCosts;
     internal int ExpectedDoors { get; set; }
@@ -159,8 +193,9 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
 
     // Direct crouches stay in one hull and
     // satisfy GoTo's inside-only predicate. Keep other filters intact.
-    private bool CanUseShortcut(bool allowInsideOnly) => NativeActor != null &&
-        (filter == null || allowInsideOnly && InsideOnly) && NativeNodes;
+    internal bool CanTryShortcut => NativeActor != null && NativeNodes;
+    private bool CanUseShortcut(bool allowInsideOnly) => CanTryShortcut &&
+        (filter == null || allowInsideOnly && InsideOnly);
 
     internal bool CanApproachBlockedDoors => NativeActor?.AIController is HumanAIController && NativeNodes;
 
@@ -176,23 +211,30 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal bool PlainInterior => (filter == null && end == null || InsideOnly) && NativeInterior;
     private bool NativeInterior => nativeInterior ??= NativeActor != null && NativeNodes && UsesCrewRates &&
         (start == null || start.Target == finder.GetNodePenalty?.Target && UsesNativePenalty(start, StartSide)) &&
-        Harmony.GetPatchInfo(BlockTest)?.Owners.Any() != true &&
-        Harmony.GetPatchInfo(Traversable)?.Owners.Any() != true;
+        !PatchChecks.Patched(BlockTest) && !PatchChecks.Patched(Traversable);
+
+    private DoorWiring.Reuse WiringReuse => wiringReuse ??= DoorWiring.Inspect(DoorAccess);
+    private bool PairedDoorChecks => pairedPenalties ??= (filter == null || InsideOnly) &&
+        finder.GetSingleNodePenalty is { } node && node.Method == CharacterNodePenalty &&
+        finder.GetNodePenalty is { } edge && edge.Method == CharacterPenalty && node.Target == edge.Target &&
+        PatchChecks.Single(node) && PatchChecks.Single(edge) && WiringReuse != DoorWiring.Reuse.None;
 
     internal bool NativeDoorAccess => PlainInterior && (nativeDoors ??=
-        Harmony.GetPatchInfo(DoorAccess)?.Owners.Any() != true &&
-        Harmony.GetPatchInfo(ConnectedDoor)?.Owners.Any() != true &&
-        Harmony.GetPatchInfo(ConnectedGap)?.Owners.Any() != true &&
-        Harmony.GetPatchInfo(SetGap)?.Owners.Any() != true);
+        WiringReuse == DoorWiring.Reuse.Native &&
+        !PatchChecks.Patched(ConnectedDoor) && !PatchChecks.Patched(ConnectedGap) && !PatchChecks.Patched(SetGap));
 
-    private float? SinglePenalty(RoutePoint point, Vector2? approach)
+    private float? SinglePenalty(RoutePoint point, Vector2? approach, out PathNode? view)
     {
+        view = null;
         if (finder.GetSingleNodePenalty == null) { return 0; }
         // The native button predicate only tests which side of the door the
         // approach is on. Share its wiring traversal within this search only.
         if (point.Gap is not { ConnectedDoor: { } door } gap || !approach.HasValue ||
             point.Region.Key.Hull is not { Submarine: { } sub } hull || !NativeDoorAccess)
-        { return finder.GetSingleNodePenalty(View(point)); }
+        {
+            view = View(point);
+            return finder.GetSingleNodePenalty(view);
+        }
         // Integrated controls never consult the button-side predicate.
         var offset = approach.Value - door.Item.WorldPosition;
         var key = (gap, door.HasIntegratedButtons ? 0 : Math.Sign(NavigationWorld.DoorAxisOffset(door, offset)));
@@ -226,7 +268,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             if (!PassesFilter(point) || NavigationWorld.ConflictingToggle(gap,doors)) { return false; }
             var actor = shape.Actor!;
             if (NavigationWorld.Instance.DoorAllowed(door,actor) &&
-                (CanApproachBlockedDoors || SinglePenalty(point,approach) is float cost && float.IsFinite(cost)))
+                (CanApproachBlockedDoors || SinglePenalty(point,approach,out _) is float cost && float.IsFinite(cost)))
             { continue; }
             if (!shape.PlanStackCuts || protectedGoal == door.Item || protectedGoal == gap ||
                 !NavigationWorld.CanCutSection(door,actor)) { return false; }
@@ -245,7 +287,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     internal bool CanUseLadder(Ladder ladder, Character actor)
     {
         if (!PlainInterior || actor != NativeActor ||
-            !(nativeInteraction ??= Interactable != null && Harmony.GetPatchInfo(Interactable)?.Owners.Any() != true))
+            !(nativeInteraction ??= Interactable != null && !PatchChecks.Patched(Interactable)))
         { return ladder.Item.IsInteractable(actor); }
         if (lastLadder != ladder)
         {
@@ -397,7 +439,8 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
     {
         var origin = a.Region.Key.Hull;
         Vector2? approach = null;
-        if (b.Gap?.ConnectedDoor is Door door)
+        var door = b.Gap?.ConnectedDoor;
+        if (door != null)
         {
             RoutePoint source = passageApproach ?? a;
             Vector2 offset = source.World - door.Item.WorldPosition;
@@ -413,11 +456,18 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
         bool openWall = b.Gap is { ConnectedWall: not null } opening && NavigationWorld.OpenBreach(opening);
         // Skip vanilla's speculative button check only for the native crew
         // callbacks. Filters, costs and the returned path still see the door.
-        bool deferAccess = b.Gap?.ConnectedDoor is { CanBeTraversed: false } &&
+        bool deferAccess = door is { CanBeTraversed: false } &&
             (ignoreDoorAccess || CanApproachBlockedDoors);
         var destination = openWall || deferAccess ? b with { Gap = null } : b;
-        float? singleCost = nativeStep && destination.Gap == null ? 0f : SinglePenalty(destination,approach);
-        if (singleCost == null || !PassesFilter(b))
+        // Even patched vanilla penalties can share the physical circuit.
+        // Keep arbitrary delegates and intervening node filters fully live.
+        using var wiring = new DoorWiring.Scope(!nativeStep && destination.Gap is { Open: < 0.9f } &&
+            door is { HasIntegratedButtons: false } && PairedDoorChecks ? door.Item : null);
+        // Reuse only the node identity. Every predicate still runs in order,
+        // and a filter must see the real gap even when the penalty omits it.
+        PathNode? destinationView = null;
+        float? singleCost = nativeStep && destination.Gap == null ? 0f : SinglePenalty(destination,approach,out destinationView);
+        if (singleCost == null || !PassesFilter(b,openWall || deferAccess ? null : destinationView))
         {
             BlockedReason = b.Gap?.ConnectedDoor is Door blockedDoor ? $"Door {blockedDoor.Item.ID} rejected by access or node filter" : "Node filter or single-node callback rejected passage";
             return float.PositiveInfinity;
@@ -433,7 +483,7 @@ internal sealed class QueryPolicy(PathFinder finder, Submarine? frame, float wid
             AddDoorTime(a.Gap?.ConnectedDoor,b.Gap?.ConnectedDoor,ref cost);
             return cost.Total + Math.Max(0,singleCost.Value) / rates.Fastest;
         }
-        var destinationView = HasCallbacks ? View(destination) : null;
+        if (HasCallbacks) { destinationView ??= View(destination); }
         var sourceView = !vanillaHelm && finder.GetNodePenalty != null ? View(a) : null;
         float? penalty = sourceView != null && !nativeStep ? finder.GetNodePenalty!(sourceView,destinationView!) : singleCost;
         if (!penalty.HasValue && CanWalkDirectlyUp && Region.IsDirectAscent(a,b,NativeActor))

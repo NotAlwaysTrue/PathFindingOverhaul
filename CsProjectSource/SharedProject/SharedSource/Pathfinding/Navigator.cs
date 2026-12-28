@@ -36,13 +36,14 @@ internal static partial class Navigator
         bool allowSegments = false)
     {
         using var timing = new SimulationTime.Section();
+        FrameBudget.StartQuery();
         long time = Stopwatch.GetTimestamp();
         bool meshReady = NavigationWorld.Instance.Frozen;
         var offset = host?.Position ?? Vector2.Zero;
         var a = ConvertUnits.ToDisplayUnits(start) + offset;
         var b = ConvertUnits.ToDisplayUnits(end) + offset;
         var shape = overrideShape ?? Shape(finder, gapWidth, host ?? startHull?.Submarine, a, b);
-        var budget = new SearchBudget(shape.Character,localSwimProbe);
+        using var budget = new SearchBudget(shape.Character,localSwimProbe);
         var previous = history.GetOrCreateValue(finder);
         string cause = previous.Invalidation ?? (previous.Goal is not Vector2 old ? "New route" :
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
@@ -64,10 +65,23 @@ internal static partial class Navigator
             : null;
         bool resumedWall = false;
         SteeringPath path;
-        QueryPolicy policy;
-        QueryPolicy CreateCrouchPolicy(AgentShape low) =>
-            new(finder, host, Math.Max(gapWidth, low.Right - low.Left),
-                outsidePenalty, startFilter, endFilter, nodeFilter, crouching: true, budget: budget);
+        // A door retry can still need the standing policy after the crouch
+        // search. Keep one independent policy per posture within this Find.
+        var upright = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
+            outsidePenalty, startFilter, endFilter, nodeFilter, budget:budget);
+        QueryPolicy policy = upright;
+        QueryPolicy? lowPass = null;
+        QueryPolicy CrouchPolicy(AgentShape low)
+        {
+            float width = Math.Max(gapWidth, low.Right - low.Left);
+            if (lowPass == null || lowPass.GapWidth != width)
+            {
+                lowPass = new(finder, host, width, outsidePenalty, startFilter, endFilter, nodeFilter,
+                    crouching:true, budget:budget);
+            }
+            else { lowPass.Restart(); }
+            return lowPass;
+        }
 
         // Try standing and crouching without platform drops before admitting
         // ordinary drops, then forced ones. All passes share the same budget.
@@ -80,12 +94,12 @@ internal static partial class Navigator
             budget.DeferredDrops = DropAllowance.None;
             string label = budget.AllowedDrops == DropAllowance.Forced ? "Forced drop" : "Platform drop";
             description = $"[{label}] {cause} ({reason})";
+            upright.Restart();
+            policy = upright;
             return true;
         }
         do
         {
-            policy = new QueryPolicy(finder, host, Math.Max(gapWidth, shape.Character ? shape.Right - shape.Left : 0),
-                outsidePenalty, startFilter, endFilter, nodeFilter, budget:budget);
             if (shape.Vessel != null && host == null && Level.Loaded is Level level &&
                 finder.GetNodePenalty?.Target is Steering { navigateTactically: false } helm &&
                 end == ConvertUnits.ToSimUnits(helm.LevelEndSelected ? level.EndExitPosition : level.StartExitPosition))
@@ -109,7 +123,7 @@ internal static partial class Navigator
                 budget.ReserveForCrouch = false;
                 if (path.Unreachable && !budget.Exhausted && crouching is AgentShape low)
                 {
-                    var lowPolicy = CreateCrouchPolicy(low);
+                    var lowPolicy = CrouchPolicy(low);
                     var lowPath = SearchLeak(leak, approach.CloseEnough, a, b, low, startHull, lowPolicy, visibility,
                         $"[Crouch] {description}", currentStairs, currentPath);
                     if (!lowPath.Unreachable) { path = lowPath; policy = lowPolicy; }
@@ -133,7 +147,7 @@ internal static partial class Navigator
                     suspended.TryGetValue(currentPath,out var pendingSearch) && pendingSearch.Crouching &&
                     shape.Crouching() is AgentShape low && shape.Actor?.AnimController.InWater == false)
                 {
-                    var lowPolicy = CreateCrouchPolicy(low);
+                    var lowPolicy = CrouchPolicy(low);
                     var lowRequest = active with { Shape = low };
                     if (TakeSearch(currentPath,lowRequest,a,lowPolicy) is { } saved)
                     {
@@ -182,7 +196,7 @@ internal static partial class Navigator
                     Hull.FindHull(b) is { } destination && destination.Submarine == vessel &&
                     (fallback || origin.linkedTo.Contains(destination)))
                 {
-                    var crouchPolicy = CreateCrouchPolicy(crouched);
+                    var crouchPolicy = CrouchPolicy(crouched);
                     string lowReason = $"[Crouch] {description}";
                     SteeringRequest? lowRequest = path.Unreachable && request is { } live
                         ? live with { Shape = crouched } : null;

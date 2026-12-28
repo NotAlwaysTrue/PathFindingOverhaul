@@ -41,57 +41,80 @@ internal static class SimulationTime
 internal static class FrameBudget
 {
     private const int QueryLimit = 4;
-    private readonly record struct Waiter(IndoorsSteeringManager Manager, AIObjective Task, long Tick);
+    private const int EmergencyBurst = 3;
+    private readonly record struct Waiter(IndoorsSteeringManager Manager, AIObjective Task, long Tick,
+        SteeringPath? Continuation);
     private static readonly List<Waiter> waiting = new();
     private static IndoorsSteeringManager? reserved;
-    private static double frame;
-    private static long initialQueries;
+    private static double frame = double.NaN;
+    private static int started, urgentServed;
 
     internal static void Clear()
     {
         waiting.Clear();
         reserved = null;
         frame = double.NaN;
-        initialQueries = 0;
+        started = urgentServed = 0;
     }
 
-    private static AIObjective? Emergency(IndoorsSteeringManager manager) =>
+    private static AIObjective? CurrentTask(IndoorsSteeringManager manager) =>
         manager.character is { Removed: false, IsDead: false, AIController: HumanAIController ai } &&
         ai.PathSteering == manager && ai.ObjectiveManager.CurrentObjective is
-            { Abandon: false, Priority: >= AIObjectiveManager.EmergencyObjectivePriority } task ? task : null;
+            { Abandon: false } task ? task : null;
+
+    private static bool Urgent(AIObjective task) => task.Priority >= AIObjectiveManager.EmergencyObjectivePriority;
 
     private static void BeginFrame()
     {
         if (frame == Timing.TotalTime) { return; }
         frame = Timing.TotalTime;
-        initialQueries = NavigationMetrics.Queries;
-        // Preserve arrival order only while the same emergency keeps retrying.
+        started = 0;
+        // One reservation shared by both queues. Keep FIFO order within each
+        // priority and bound the number of urgent turns ahead of ordinary work.
+        IndoorsSteeringManager? urgent = null, ordinary = null;
         for (int i = waiting.Count - 1; i >= 0; i--)
         {
             var w = waiting[i];
-            if (w.Tick != SimulationTime.Ticks - 1 || Emergency(w.Manager) != w.Task ||
-                w.Manager.CurrentPath is { Finished: false, Unreachable: false })
-            { waiting.RemoveAt(i); }
+            if (w.Tick != SimulationTime.Ticks - 1 || CurrentTask(w.Manager) != w.Task ||
+                (w.Continuation != null ? w.Manager.CurrentPath != w.Continuation :
+                    w.Manager.CurrentPath is { Finished: false, Unreachable: false }))
+            { waiting.RemoveAt(i); continue; }
+            if (Urgent(w.Task)) { urgent = w.Manager; }
+            else { ordinary = w.Manager; }
         }
-        reserved = waiting.Count > 0 ? waiting[0].Manager : null;
+        if (ordinary == null) { urgentServed = 0; }
+        reserved = urgentServed >= EmergencyBurst ? ordinary : urgent ?? ordinary;
     }
 
     internal static bool Available => CanSeek(null);
 
-    // Only steering without a usable path may claim the fourth slot.
-    // All callers, including the oldest waiter, still obey both time limits.
-    internal static bool CanSeek(IndoorsSteeringManager? request)
+    // A synchronous FindPath cannot be queued or given an unfinished route.
+    // Charge on entry so even the first query of a tick and callbacks nested
+    // inside it reduce the work that steering and optional reviews can start.
+    internal static void StartQuery()
     {
         BeginFrame();
-        int limit = reserved == null || request == reserved ? QueryLimit : QueryLimit - 1;
-        bool full = NavigationMetrics.Queries - initialQueries >= limit;
-        if (!full && SimulationTime.HasTime) { return true; }
-        if (request != null && (full || waiting.Count > 0) && Emergency(request) is { } task)
+        if (++started > QueryLimit) { NavigationMetrics.ExcessQueries++; }
+    }
+
+    // Only mandatory steering and unfinished searches may claim the fourth slot.
+    // All callers, including the oldest waiter, still obey both time limits.
+    internal static bool CanSeek(IndoorsSteeringManager? request, SteeringPath? continuation = null)
+    {
+        BeginFrame();
+        // Early synchronous callers may already have spent all four slots.
+        bool full = started >= (reserved == null ? QueryLimit : QueryLimit - 1);
+        if (full && request == null) { return false; }
+        bool time = SimulationTime.HasTime;
+        if (!full && time) { return true; }
+        if (request != null && (full || waiting.Count > 0) && CurrentTask(request) is { } task)
         {
-            var entry = new Waiter(request, task, SimulationTime.Ticks);
+            var entry = new Waiter(request, task, SimulationTime.Ticks, continuation);
             for (int i = 0; i < waiting.Count; i++)
             {
                 if (waiting[i].Manager != request) { continue; }
+                if (request == reserved && waiting[i].Task == task && waiting[i].Continuation == continuation && time)
+                { return true; }
                 waiting[i] = entry;
                 return false;
             }
@@ -103,10 +126,16 @@ internal static class FrameBudget
     // Release only after retry throttling, just before vanilla requests the path.
     internal static void Serving(IndoorsSteeringManager manager)
     {
-        if (reserved == manager) { reserved = null; }
         for (int i = 0; i < waiting.Count; i++)
         {
-            if (waiting[i].Manager == manager) { waiting.RemoveAt(i); return; }
+            if (waiting[i].Manager != manager) { continue; }
+            if (reserved == manager)
+            {
+                reserved = null;
+                urgentServed = Urgent(waiting[i].Task) ? Math.Min(EmergencyBurst,urgentServed + 1) : 0;
+            }
+            waiting.RemoveAt(i);
+            return;
         }
     }
 }

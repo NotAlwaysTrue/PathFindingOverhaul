@@ -244,7 +244,7 @@ internal static class ReturnThroughOpenWater
         if (!NavigationSettings.Crew ||
             __instance.moveOutsideObjective is not { ExtraNodeFilter: { } filter } move ||
             filter.Method.DeclaringType?.DeclaringType != typeof(AIObjectiveReturn) ||
-            filter.GetInvocationList().Length != 1 || Harmony.GetPatchInfo(filter.Method)?.Owners.Any() == true)
+            PatchChecks.Patched(filter.Method) || filter.GetInvocationList().Length != 1)
         { return; }
 
         // Changing the destination alone can still send the diver through the

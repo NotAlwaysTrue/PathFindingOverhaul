@@ -30,7 +30,7 @@ internal static class NavigationMetrics
     private static long loadingCount, readyCount;
     private static double loadingPeak, readyPeak, firstCrew = -1;
 
-    // FrameBudget counts every query, including those before mesh preparation finishes.
+    internal static long ExcessQueries, DelayedResets, WiringHits;
     internal static long Queries => loadingCount + readyCount;
 
     internal static void RecordQuery(bool ready, bool crew, double ms)
@@ -49,7 +49,8 @@ internal static class NavigationMetrics
     }
 
     internal static string QueryStats =>
-        $"Path query P95 {queries.P95:F2} ms ({Queries} queries). ";
+        $"Path query P95 {queries.P95:F2} ms ({Queries} queries). " +
+        $"Queries beyond frame limit {ExcessQueries}, repeated resets delayed {DelayedResets}, wiring scans saved {WiringHits}. ";
 
     internal static string ReadyStats =>
         $"Before mesh ready {loadingCount} queries, peak {loadingPeak:F2} ms. " +
@@ -80,6 +81,7 @@ internal static class NavigationMetrics
         overBudget = navigationOverBudget = 0;
         peak = navigationPeak = 0;
         loadingCount = readyCount = 0;
+        ExcessQueries = DelayedResets = WiringHits = 0;
         loadingPeak = readyPeak = 0;
         firstCrew = -1;
     }

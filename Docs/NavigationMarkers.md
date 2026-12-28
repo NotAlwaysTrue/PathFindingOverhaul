@@ -39,6 +39,9 @@ In multiplayer, only the server owner and clients with the `ManageSettings` perm
 | Ready | Count, rolling P95 and peak after the mesh is frozen. |
 | First crew | Duration of the first ready query for a human AI, or pending until such a request occurs. |
 | Timed navigation peak | Highest time spent in the measured navigation sections of a simulation update. It can include multiple queries. |
+| Queries beyond frame limit | Searches started after the first four in a simulation tick. Synchronous callers still receive a full result. When time remains, one queued crew search can proceed even if synchronous calls consumed the quota. During sustained contention, up to three emergency turns precede an ordinary turn. Optional reviews cannot claim this slot. |
+| Repeated resets delayed | Requests to rebuild a cleared route that waited for the existing 0.25-second retry window. Each delay counts once, even if the same bot waits several ticks. |
+| Wiring scans saved | Repeated circuit traversals avoided within one movement step. Button access checks and route penalties still run. |
 
 Peak and count fields reset with the round. Background warmup runs once per loaded assembly on runtimes with a JIT compiler. It may overlap loading. Its duration cannot be added to round preparation to calculate total latency. A partial warmup leaves any remaining compilation to normal execution.
 

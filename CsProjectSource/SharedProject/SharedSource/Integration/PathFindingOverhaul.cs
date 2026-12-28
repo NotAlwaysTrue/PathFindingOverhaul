@@ -10,7 +10,8 @@ namespace PathFindingOverhaul;
 
 public sealed partial class PathFindingOverhaul : IBarotraumaPlugin
 {
-    private readonly Harmony harmony = new("NotAlwaysTrue.PathFindingOverhaul");
+    internal const string HarmonyId = "NotAlwaysTrue.PathFindingOverhaul";
+    private readonly Harmony harmony = new(HarmonyId);
     internal static IDebugConsole Console { get; private set; } = null!;
     internal static IGameNetwork Network { get; private set; } = null!;
     private bool ready;
@@ -68,6 +69,7 @@ public sealed partial class PathFindingOverhaul : IBarotraumaPlugin
         StuckRecovery.Clear();
         ObstacleSteering.Clear();
         FrameBudget.Clear();
+        RouteInvalidation.Clear();
         Swimming.Clear();
         EnvironmentCostWorld.Clear();
         AvoidanceWorld.Clear();

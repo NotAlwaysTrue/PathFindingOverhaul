@@ -83,7 +83,8 @@ internal static partial class Navigator
     {
         if (!suspended.TryGetValue(previous,out var search)) { return false; }
         manager.findPathTimer = Math.Max(0,manager.findPathTimer);
-        if (search.Tick == SimulationTime.Ticks || !FrameBudget.Available) { return true; }
+        if (search.Tick == SimulationTime.Ticks || !FrameBudget.CanSeek(manager,previous)) { return true; }
+        FrameBudget.Serving(manager);
         var actor = manager.character;
         var finder = manager.PathFinder;
         finder.InsideSubmarine = actor.Submarine != null && !actor.Submarine.Info.IsRuin;
