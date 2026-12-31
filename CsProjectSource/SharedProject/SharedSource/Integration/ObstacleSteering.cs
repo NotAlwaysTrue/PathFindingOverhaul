@@ -75,6 +75,15 @@ internal static class ObstacleSteering
         NavigationSettings.Crew && actor?.AIController is HumanAIController ai
             ? ai.ObjectiveManager.GetActiveObjective() : null;
 
+    // A workstation sends miners and gatherers to a random point outside.
+    // Let the outward trip fail and pick another point instead of cutting
+    // the station. Equipment searches and the return have their own GoTo.
+    internal static bool CanBreakFor(Character actor) =>
+        NavigationSettings.ClearObstacles && actor.IsBot && GameMain.NetworkMember is not { IsClient: true } &&
+        !(Movement(actor) is AIObjectiveGoTo
+            { SourceObjective: AIObjectiveExploreOutside { homeSub.Info.IsOutpost: true } exploration } move &&
+            exploration.goToObjective == move);
+
     internal static void ClearArrival(Character actor, Door door)
     {
         if (Movement(actor) is not { } move || !arrivals.TryGetValue(move,out var attempts) ||
@@ -165,8 +174,7 @@ internal static class ObstacleSteering
     {
         var actor = steering.character;
         var door = route.BlockedDoor;
-        if (!NavigationSettings.ClearObstacles || GameMain.NetworkMember is { IsClient: true } ||
-            !actor.IsBot || actor.Removed || actor.IsDead || !actor.CanInteract || actor.IsClimbing ||
+        if (!CanBreakFor(actor) || actor.Removed || actor.IsDead || !actor.CanInteract || actor.IsClimbing ||
             actor.IsIncapacitated || !actor.CanMove || actor.BothHandsDisabled || actor.IsRagdolled ||
             objective is not { Abandon: false, IsCompleted: false, Target: { } target } ||
             target is Entity { Removed: true } || target == door?.Item || target == door?.LinkedGap)

@@ -26,6 +26,31 @@ internal static class AvoidanceWorld
         return solver.Feasible(candidate,hard) ? candidate : Vector2.Zero;
     }
 
+    private const float Horizon = 0.5f;
+
+    // Full-speed prediction can overshoot a nearby swim node or the final
+    // tool approach, where vanilla already finished the path and steers by hand.
+    private static Vector2 ShorterSwim(AvoidanceAgent self, AgentShape shape, OrcaSolver solver,
+        int hard, Vector2 desired, float speed)
+    {
+        var actor = self.Actor;
+        if (actor.CurrentHull is not { } room || actor.AIController is not HumanAIController)
+        { return Vector2.Zero; }
+
+        // Keep the same prediction horizon and validate each reduced speed
+        // against both the solver's wall constraints and the room geometry.
+        var candidate = desired.ClampLength(speed);
+        for (int i = 0; i < 4; i++)
+        {
+            candidate *= 0.5f;
+            var end = self.Position + candidate * Horizon;
+            if (Submarine.RectContains(room.WorldRect, end) && solver.Feasible(candidate, hard) &&
+                BoundaryConstraints.Fits(actor, shape, self.Position, end))
+            { return candidate; }
+        }
+        return Vector2.Zero;
+    }
+
     internal static void Prepare()
     {
         if (GameMain.NetworkMember?.IsClient == true) { return; }
@@ -91,13 +116,15 @@ internal static class AvoidanceWorld
         var result = solver.Lines.Count == 0 ? preferred : solver.Solve(preferred, desired.Length(), hard);
         if (!solver.Feasible(result, hard)) { result = Vector2.Zero; }
         var shape = AgentShape.ForCharacter(c.AIController);
-        if (!BoundaryConstraints.Fits(c, shape, self.Position, self.Position + result * 0.5f))
+        if (result != Vector2.Zero && !BoundaryConstraints.Fits(c, shape, self.Position, self.Position + result * Horizon))
         {
             // A sideways correction can enter an inaccessible region near a portal.
             // Keep the route heading and the reduction in speed, never accelerate.
-            result = Fallback(solver,hard,desired,result.Length());
-            if (!solver.Feasible(result, hard) || !BoundaryConstraints.Fits(c, shape, self.Position, self.Position + result * 0.5f))
-            { result = Vector2.Zero; }
+            float speed = result.Length();
+            var fallback = Fallback(solver,hard,desired,speed);
+            result = fallback != Vector2.Zero && fallback != result &&
+                BoundaryConstraints.Fits(c, shape, self.Position, self.Position + fallback * Horizon)
+                ? fallback : ShorterSwim(self,shape,solver,hard,desired,speed);
         }
         state.Result = result;
         __result = ConvertUnits.ToSimUnits(result);

@@ -85,8 +85,7 @@ internal readonly record struct WallApproach(MapEntity Barrier, int Section, Vec
 internal static partial class Navigator
 {
     private static bool CanClearObstacle(AgentShape shape, QueryPolicy policy) =>
-        NavigationSettings.ClearObstacles && policy.CanApproachBlockedDoors &&
-        shape.Actor is { IsBot: true } && GameMain.NetworkMember is not { IsClient: true };
+        policy.CanApproachBlockedDoors && shape.Actor is { } actor && ObstacleSteering.CanBreakFor(actor);
 
     // Only the actor-side approach is required. The next obstacle is unknown
     // until this one opens and a new search starts in the updated geometry.
