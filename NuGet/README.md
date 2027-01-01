@@ -1,6 +1,6 @@
 # PathFindingOverhaul.ReferenceAssemblies
 
-API `3.0.0-preview.2` targets the PFO `2.2.0` runtime and matching API Core DLL.
+API `3.0.0-preview.2` targets the PFO `2.2.1` runtime and matching API Core DLL.
 
 Compile a .NET 8 Barotrauma plugin against [PathFinding Overhaul](https://github.com/NotAlwaysTrue/PathFindingOverhaul). This package contains six target-specific compiler references and the shared PathFindingOverhaul.Core reference for Barotrauma 1.15.40.0.
 

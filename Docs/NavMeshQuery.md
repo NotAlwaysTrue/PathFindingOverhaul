@@ -4,7 +4,7 @@ Use the [NuGet reference package](../NuGet/README.md) or reference the matching 
 
 ## Migrating to API 3
 
-Use PathFindingOverhaul.ReferenceAssemblies `3.0.0-preview.2` with the PFO 2.2.0 runtime and Core 3.0.0-preview.2. Check the full API version with `NavMeshQuery.ApiVersion`. Recompile both hosts. The runtime reports `NavMeshQuery.ApiMajor == 3`. The segment constraints contract stays at V1. Existing PFOS version 1 snapshots remain readable. Recapture live geometry to obtain platform IDs for older drop links. Never keep handles across a mod upgrade.
+Use PathFindingOverhaul.ReferenceAssemblies `3.0.0-preview.2` with the PFO 2.2.1 runtime and Core 3.0.0-preview.2. Check the full API version with `NavMeshQuery.ApiVersion`. Recompile both hosts. The runtime reports `NavMeshQuery.ApiMajor == 3`. The segment constraints contract stays at V1. Existing PFOS version 1 snapshots remain readable. Recapture live geometry to obtain platform IDs for older drop links. Never keep handles across a mod upgrade.
 
 ### Update result handling
 
