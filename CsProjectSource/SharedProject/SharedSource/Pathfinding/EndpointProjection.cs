@@ -14,7 +14,7 @@ internal static partial class Navigator
             return AgentShape.ForVessel(sub);
         }
         if (finder.GetSingleNodePenalty?.Target is IndoorsSteeringManager manager && manager.character?.AIController is AIController ai)
-        { return AgentShape.ForCharacter(ai, width); }
+        { return AgentShape.ForCharacter(ai, width, planGaits: NavigationSettings.Creatures); }
         if (!finder.isCharacter)
         {
             // EventManager measures level progress from the reference entity,

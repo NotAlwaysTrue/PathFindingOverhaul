@@ -49,13 +49,16 @@ internal static partial class Navigator
             Vector2.DistanceSquared(old, b) > 16 ? "Target moved" : "Route refresh");
         previous.Goal = b; previous.Invalidation = null;
         string description = $"{cause} ({reason})";
-        // A pet following a target inside its own boat needs a complete indoor
-        // route. Never steer it along an unfinished search through open water.
-        bool petInside = PetNavigation.Applies(shape.Actor,host) && overrideShape == null &&
-            startFilter == null && endFilter == null && nodeFilter == null;
-        if (petInside)
+        // Pursuit supplies a start-side filter. Keep evaluating it during
+        // projection, but don't send an indoor climber on a partial sea route.
+        bool standard = overrideShape == null &&
+            endFilter == null && nodeFilter == null &&
+            (startFilter == null || startFilter.Target is IndoorsSteeringManager manager &&
+                manager.character == shape.Actor && startFilter == manager.IsStartNodeOnCharactersSide);
+        bool petInside = standard && PetNavigation.Applies(shape.Actor,host);
+        if (petInside || standard && PetNavigation.Pursuing(shape.Actor,host))
         {
-            shape = shape with { PetInterior = true, PetDrop = !shape.Climb && b.Y < a.Y &&
+            shape = shape with { PetInterior = petInside, PetDrop = !shape.Climb && b.Y < a.Y &&
                 Hull.FindHull(b) is { } goalHull && goalHull.Submarine == host && goalHull != shape.Actor!.CurrentHull };
         }
         SteeringRequest? request = allowSegments && !petInside && shape.Actor != null && !localSwimProbe
@@ -248,10 +251,15 @@ internal static partial class Navigator
             if (record.BrokenFooting(path)) { path = NoPath("Broken uphill footing without clearance to drop"); }
             else
             {
-                if (petInside) { PetNavigation.PrepareLadders(path); }
+                if (petInside || shape.PetDrop) { PetNavigation.PrepareLadders(path); }
                 record.SetActions(path, finder.GetNodePenalty?.Target as IndoorsSteeringManager, policy);
                 EnvironmentReview.Register(path,policy.Environment);
             }
+        }
+        if (allowSegments && standard && shape.Actor?.AIController is EnemyAIController enemy &&
+            enemy.PathSteering?.PathFinder == finder)
+        {
+            CreatureRetry.Observe(enemy.PathSteering,end,gapWidth,outsidePenalty,visibility,startFilter,path,budget);
         }
         double elapsed = Stopwatch.GetElapsedTime(time).TotalMilliseconds;
         NavigationMetrics.RecordQuery(meshReady, shape.Actor?.AIController is HumanAIController, elapsed);

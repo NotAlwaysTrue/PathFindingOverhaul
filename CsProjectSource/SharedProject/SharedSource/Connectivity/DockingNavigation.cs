@@ -14,6 +14,7 @@ internal sealed partial class NavigationWorld
     internal readonly record struct DockingExit(Hull Approach, Gap Hatch, PassageAnchor Anchor, Gap? Middle);
 
     private readonly Dictionary<Hull, DockingPassage> dockingPassages = new();
+    internal long DockingRevision { get; private set; }
 
     internal void ConnectDockingPassage(DockingPort port)
     {
@@ -28,6 +29,7 @@ internal sealed partial class NavigationWorld
         if (middle == null || dockingPassages.ContainsKey(a) || dockingPassages.ContainsKey(b)) { return; }
         dockingPassages.Add(a, new(first.Hull, first.Gap, middle, b));
         dockingPassages.Add(b, new(second.Hull, second.Gap, middle, a));
+        DockingRevision++;
     }
 
     internal void RemoveDockingPassage(Hull hull)
@@ -36,6 +38,7 @@ internal sealed partial class NavigationWorld
         {
             NavMeshQuery.DockingChanged();
             dockingPassages.Remove(passage.Other);
+            DockingRevision++;
             InvalidateOutsideGaps();
         }
     }

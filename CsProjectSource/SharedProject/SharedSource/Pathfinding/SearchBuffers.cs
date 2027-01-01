@@ -82,7 +82,8 @@ internal static partial class Navigator
         // cleared buffer may transfer between them.
         private static SearchBuffers? idle;
         internal bool Suspended;
-        internal readonly PriorityQueue<int, SearchCost> Open = new(), Alternatives = new();
+        internal bool SearchingOutside, SearchingOcean;
+        internal readonly PriorityQueue<int, SearchCost> Open = new(), Alternatives = new(), Outside = new(), Ocean = new();
         internal readonly List<Visit> Visits = [];
         internal readonly List<int> Trail = [];
         internal readonly Dictionary<(Face, Vector2, Gap?), int> Labels = new();
@@ -180,6 +181,9 @@ internal static partial class Navigator
             gates.Clear();
             capturedExits = 0;
             Alternatives.Clear();
+            Outside.Clear();
+            Ocean.Clear();
+            SearchingOutside = SearchingOcean = false;
             Visits.Clear();
             Trail.Clear();
             Labels.Clear();

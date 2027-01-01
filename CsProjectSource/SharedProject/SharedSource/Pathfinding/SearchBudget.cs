@@ -46,6 +46,7 @@ internal sealed class SearchBudget(bool character, bool localSwimProbe = false) 
     }
     // Helm and level-progress queries can span the entire ocean map.
     internal bool ReserveForCrouch { get; set; }
+    internal HashSet<Hull>? FailedRooms;
     private int FaceLimit => !character ? 16384 : ReserveForCrouch ? InitialFaceLimit : CharacterFaceLimit;
     private int expanded;
     private int visits = localSwimProbe ? 128 : int.MaxValue;

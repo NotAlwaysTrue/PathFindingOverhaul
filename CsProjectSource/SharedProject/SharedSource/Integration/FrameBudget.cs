@@ -45,6 +45,8 @@ internal static class FrameBudget
     private readonly record struct Waiter(IndoorsSteeringManager Manager, AIObjective Task, long Tick,
         SteeringPath? Continuation);
     private static readonly List<Waiter> waiting = new();
+    private readonly record struct CreatureWaiter(IndoorsSteeringManager Manager, AITarget? Target, long Tick);
+    private static readonly List<CreatureWaiter> creatures = new();
     private static IndoorsSteeringManager? reserved;
     private static double frame = double.NaN;
     private static int started, urgentServed;
@@ -52,6 +54,7 @@ internal static class FrameBudget
     internal static void Clear()
     {
         waiting.Clear();
+        creatures.Clear();
         reserved = null;
         frame = double.NaN;
         started = urgentServed = 0;
@@ -69,6 +72,14 @@ internal static class FrameBudget
         if (frame == Timing.TotalTime) { return; }
         frame = Timing.TotalTime;
         started = 0;
+        for (int i = creatures.Count - 1; i >= 0; i--)
+        {
+            var entry = creatures[i];
+            if (entry.Tick + 1 < SimulationTime.Ticks ||
+                entry.Manager.character is not { Removed: false, IsDead: false, AIController: EnemyAIController ai } ||
+                ai.PathSteering != entry.Manager || ai.SelectedAiTarget != entry.Target)
+            { creatures.RemoveAt(i); }
+        }
         // One reservation shared by both queues. Keep FIFO order within each
         // priority and bound the number of urgent turns ahead of ordinary work.
         IndoorsSteeringManager? urgent = null, ordinary = null;
@@ -106,8 +117,27 @@ internal static class FrameBudget
         bool full = started >= (reserved == null ? QueryLimit : QueryLimit - 1);
         if (full && request == null) { return false; }
         bool time = SimulationTime.HasTime;
+        // Queue only active steering calls. Do not dispatch a stored request:
+        // the current call owns the live goal, callbacks and clearance.
+        // Repeated calls keep their slot. Once served, a continuing actor
+        // joins the tail behind its peers on the next budget miss.
+        if (request?.character?.AIController is EnemyAIController enemy)
+        {
+            bool available = !full && time && (reserved == null || CurrentTask(reserved) is not { } taskAhead ||
+                !Urgent(taskAhead));
+            if (creatures.Count == 0 && available) { return true; }
+            var entry = new CreatureWaiter(request,enemy.SelectedAiTarget,SimulationTime.Ticks);
+            for (int i = 0; i < creatures.Count; i++)
+            {
+                if (creatures[i].Manager != request) { continue; }
+                creatures[i] = entry;
+                return i == 0 && available;
+            }
+            creatures.Add(entry);
+            return false;
+        }
         if (!full && time) { return true; }
-        if (request != null && (full || waiting.Count > 0) && CurrentTask(request) is { } task)
+        if (request != null && CurrentTask(request) is { } task)
         {
             var entry = new Waiter(request, task, SimulationTime.Ticks, continuation);
             for (int i = 0; i < waiting.Count; i++)
@@ -118,7 +148,7 @@ internal static class FrameBudget
                 waiting[i] = entry;
                 return false;
             }
-            if (full) { waiting.Add(entry); }
+            if (full || !time && Urgent(task)) { waiting.Add(entry); }
         }
         return false;
     }
@@ -126,6 +156,11 @@ internal static class FrameBudget
     // Release only after retry throttling, just before vanilla requests the path.
     internal static void Serving(IndoorsSteeringManager manager)
     {
+        if (manager.character?.AIController is EnemyAIController)
+        {
+            if (creatures.Count != 0 && creatures[0].Manager == manager) { creatures.RemoveAt(0); }
+            return;
+        }
         for (int i = 0; i < waiting.Count; i++)
         {
             if (waiting[i].Manager != manager) { continue; }

@@ -20,6 +20,7 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
     internal bool PetInterior { get; init; }
     // A one-way fall through an open hatch never grants climbing ability.
     internal bool PetDrop { get; init; }
+    internal bool StableGait { get; init; }
     internal int WalkOffset => Crouches ? Crouch.HeightFromFloor : StandingOffset;
 
     // Use the controller's resting angle, never the live rotation while falling or swimming.
@@ -75,7 +76,7 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
         return new(-x, -y, x, y, true, null);
     }
 
-    internal static AgentShape ForCharacter(AIController ai, float minWidth = 0)
+    internal static AgentShape ForCharacter(AIController ai, float minWidth = 0, bool planGaits = false)
     {
         var actor = ai.Character;
         var shape = Swimmer(Math.Max(minWidth, ConvertUnits.ToDisplayUnits(ai.ColliderWidth)), ConvertUnits.ToDisplayUnits(ai.ColliderLength)) with
@@ -88,6 +89,22 @@ internal readonly record struct AgentShape(int Left, int Bottom, int Right, int 
         {
             float angle = grounded.ColliderStandAngleInRadians;
             float cos = Math.Abs(MathF.Cos(angle)), sin = Math.Abs(MathF.Sin(angle));
+            // Plan once for the envelope of both resting postures. Steering
+            // can otherwise invalidate its own path by starting to run.
+            if (planGaits && ai is EnemyAIController && actor.CurrentHull != null &&
+                actor.AnimController is FishAnimController { InWater: false } fish &&
+                fish.FishWalkParams is { } walk && fish.FishRunParams is { } run &&
+                (grounded == walk || grounded == run) &&
+                walk.ColliderStandAngleInRadians != run.ColliderStandAngleInRadians)
+            {
+                float other = (grounded == walk ? run.ColliderStandAngleInRadians : walk.ColliderStandAngleInRadians);
+                sin = Math.Max(sin, Math.Abs(MathF.Sin(other)));
+                cos = Math.Max(cos, Math.Abs(MathF.Cos(other)));
+                var body = fish.TryGetCollider(0,out var primary) && primary != null ? primary : fish.Collider;
+                int second = CenterHeight(ConvertUnits.ToDisplayUnits(fish.ColliderHeightFromFloor),
+                    ConvertUnits.ToDisplayUnits(body.Radius), ConvertUnits.ToDisplayUnits(body.Height), other);
+                shape = shape with { StandingOffset = Math.Max(shape.StandingOffset,second), StableGait = true };
+            }
             var size = ConvertUnits.ToDisplayUnits(new Vector2(ai.ColliderWidth, ai.ColliderLength));
             shape = shape with { GroundedHalfSize = new(
                 (int)MathF.Ceiling(Math.Max(minWidth, cos * size.X + sin * size.Y) / 2 - 0.001f),

@@ -200,6 +200,8 @@ internal static partial class Navigator
                 if (float.IsFinite(cost)) { return Straight(cost, tiles.Append(dst.Region).Distinct().ToArray(),shape,src,dst); }
             }
         }
+        if (source.Face.Mode == NavAction.Walk && target.Face.Mode == NavAction.Walk &&
+            HatchTurn(src,dst,shape,policy,reason) is { } turn) { return turn; }
         return SearchCorridor(start, end, shape, policy, reason, home, source, target, direct:direct, request:request);
 
         SteeringPath Straight(float length, Region[] regions, AgentShape posture, RoutePoint first, RoutePoint last)

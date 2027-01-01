@@ -55,6 +55,9 @@ internal static partial class Navigator
         bool partial = false;
         var open = buffers.Open;
         var alternatives = buffers.Alternatives;
+        bool indoorPursuit = !shape.PetInterior && src.Region.Key.Hull?.Submarine == home &&
+            dst.Region.Key.Hull?.Submarine == home && home != null &&
+            PetNavigation.Pursuing(shape.Actor,home) && !Wet(src) && !Wet(dst);
         var best = buffers.Best;
         var visits = buffers.Visits;
         if (resume == null)
@@ -65,6 +68,13 @@ internal static partial class Navigator
             open.Enqueue(0,new(policy.MinimumTravelCost(source.Point,target.Point)));
         }
         var crossings = buffers.Ranges;
+        // Real airlock detours involve expensive exterior sweeps. Share
+        // that work across live steering ticks. Synchronous callers and
+        // ordinary indoor paths retain their existing budgets.
+        const int exteriorSlice = 48;
+        bool sliceExterior = request.HasValue && shape.Actor?.AIController is EnemyAIController &&
+            home != null && src.Region.Key.Hull?.Submarine == home && dst.Region.Key.Hull?.Submarine == home;
+        int sliceEnd = crossings.Count + exteriorSlice;
         // Exits are fully materialized for one face before the next expansion.
         var parts = buffers.Parts;
         var equipment = buffers.Lines;
@@ -89,6 +99,30 @@ internal static partial class Navigator
         }
         // Resume at the exits from the proposed corridor while they can improve the route.
         if (!paused && !RefinementComplete()) { Explore(alternatives, false); }
+        // The ordinary alternatives include perfectly good detours through
+        // other rooms. Only defer the first actual crossing out of the boat.
+        if (!paused && finish < 0 && direct == null && buffers.Outside.Count > 0)
+        {
+            var entrances = PetNavigation.Returns(dst.Region.Key.Hull!,shape,policy.GapWidth);
+            buffers.SearchingOutside = true;
+            while (buffers.Outside.TryDequeue(out int index, out var priority))
+            {
+                var departure = visits[visits[index].Parent].Face.Region;
+                if (entrances == null || PetNavigation.HasReturn(entrances,departure,buffers.Exits[visits[index].Exit].Gap,shape))
+                { alternatives.Enqueue(index,priority); }
+            }
+            Explore(alternatives,false);
+        }
+        // A return through another hatch normally stays on the hull mesh.
+        // Visiting distant moving ice first makes that local search stale
+        // on every tick. Keep the ocean frontier for genuine obstructions.
+        if (!paused && finish < 0 && direct == null && buffers.Ocean.Count > 0)
+        {
+            buffers.SearchingOcean = true;
+            while (buffers.Ocean.TryDequeue(out int index, out var priority))
+            { alternatives.Enqueue(index,priority); }
+            Explore(alternatives,false);
+        }
 
         bool RefinementComplete() => partial || finish >= 0 && obstacleGoal != null && visits[finish].BlockedDoor != null ||
             guided && finish >= 0 && bestFinish.Doors == 0 && crossings.Count >= RefinementFaceLimit &&
@@ -380,7 +414,9 @@ internal static partial class Navigator
                     // exists, keep relaxing known exits without growing the search.
                     if (shape.Character && crossings.Count >= SearchBudget.InitialFaceLimit &&
                         bestFinish.Doors == 0) { continue; }
-                    if (!budget.TryExpand())
+                    bool yieldExterior = sliceExterior && v.Face.Region.Key.Hull == null &&
+                        finish < 0 && direct == null && crossings.Count >= sliceEnd;
+                    if (yieldExterior || !budget.TryExpand())
                     {
                         if (!request.HasValue || finish >= 0 || direct != null) { continue; }
                         // Retry this exact expansion, with its original queue and
@@ -403,7 +439,7 @@ internal static partial class Navigator
                     if (knownCost <= v.G) { continue; }
                     ref readonly var c = ref exitSpan[index];
                     var crossingPoint = c.Via;
-                    if (shape.PetDrop && !PetNavigation.AllowsDescent(v.Face,v.Node.World,c))
+                    if (shape.PetDrop && !PetNavigation.AllowsDescent(v.Face,v.Node.World,c,shape.Actor!))
                     { continue; }
                     var lowerBound = v.G + policy.ApproachBound(v.Node,crossingPoint) + bounds.Crossing;
                     if (lowerBound + bounds.Remaining >= bestFinish || knownCost <= lowerBound) { continue; }
@@ -470,6 +506,19 @@ internal static partial class Navigator
                         continue;
                     }
                     var frame = c.To.Region.Key.Frame;
+                    if (indoorPursuit && v.Face.Region.Key.Hull?.Submarine == home &&
+                        c.To.Region.Key.Hull == null && c.To.Region.Key.Surface == null &&
+                        !buffers.SearchingOutside)
+                    {
+                        buffers.Outside.Enqueue(next,score + bounds.Remaining);
+                        continue;
+                    }
+                    if (indoorPursuit && buffers.SearchingOutside && !buffers.SearchingOcean &&
+                        v.Face.Region.Key.Exterior == home && frame != home)
+                    {
+                        buffers.Ocean.Enqueue(next,score + bounds.Remaining);
+                        continue;
+                    }
                     if (guided && preferCorridor)
                     {
                         if (buffers.Preferred.TryGetValue(c.To.Region,out var guide))
@@ -507,7 +556,19 @@ internal static partial class Navigator
             partial = true;
         }
         if (finish < 0 && budget.Exhausted) { return direct ?? NoPath(budget.Failure); }
-        if (finish < 0) { return direct ?? NoPath(policy.BlockedReason ?? "No connected triangle corridor with sufficient clearance"); }
+        if (finish < 0)
+        {
+            if (direct == null && (indoorPursuit || shape.PetInterior) && shape.Actor?.AIController is EnemyAIController)
+            {
+                var rooms = budget.FailedRooms ??= [];
+                if (dst.Region.Key.Hull is Hull goalRoom) { rooms.Add(goalRoom); }
+                foreach (var face in crossings.Keys)
+                {
+                    if (face.Region.Key.Hull is Hull room) { rooms.Add(room); }
+                }
+            }
+            return direct ?? NoPath(policy.BlockedReason ?? "No connected triangle corridor with sufficient clearance");
+        }
         var trail = buffers.Trail;
         Door? terminalDoor = null;
         Gap? terminalStack = null;

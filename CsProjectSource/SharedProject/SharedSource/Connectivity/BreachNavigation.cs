@@ -212,6 +212,17 @@ internal sealed partial class NavigationWorld
         }
     }
 
+    // A visible hole need not have a landing for this collider. On a
+    // frozen mesh only indexed breaches contribute new crossings.
+    internal bool HasBreachLink(Hull room, Gap gap, AgentShape shape)
+    {
+        if (!frozen || gap.ConnectedWall == null) { return true; }
+        if (GetBreachIndex(shape)?.Regions.GetValueOrDefault(RegionKey.Room(room)) is not { } exits)
+        { return false; }
+        foreach (var exit in exits) { if (exit.Gap == gap) { return true; } }
+        return false;
+    }
+
     private IEnumerable<RegionKey> BreachNeighbors(RegionKey key, AgentShape shape, float width)
     {
         if (GetBreachIndex(shape)?.Regions.GetValueOrDefault(key) is not { } exits) { yield break; }

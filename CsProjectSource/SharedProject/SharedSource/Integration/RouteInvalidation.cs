@@ -115,7 +115,11 @@ internal static class RouteInvalidation
 
     private static readonly ConditionalWeakTable<IndoorsSteeringManager, Retry> retries = new();
 
-    internal static void Clear() => retries.Clear();
+    internal static void Clear()
+    {
+        retries.Clear();
+        CreatureRetry.Clear();
+    }
 
     private static bool CompleteRoute(SteeringPath? path) =>
         path is { Finished: false, Unreachable: false } &&
@@ -198,6 +202,10 @@ internal static class RouteInvalidation
             __instance.findPathTimer = -1;
         }
         bool needsPath = previous == null || previous.Finished || previous.Unreachable;
+        if (needsPath && __instance.character?.AIController is EnemyAIController &&
+            endNodeFilter == null && nodeFilter == null &&
+            CreatureRetry.Waiting(__instance,target,minGapSize,outsideNodePenalty,checkVisibility,startNodeFilter))
+        { __result = Vector2.Zero; return false; }
         bool due = needsPath && __instance.findPathTimer < 0;
         if (!FrameBudget.CanSeek(due ? __instance : null) && __instance.findPathTimer <= 0)
         {

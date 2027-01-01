@@ -37,12 +37,45 @@ internal static partial class Navigator
         private readonly Vector2 offset = source.Face.Region.Offset;
         private readonly Vector2 position = start;
         private readonly DropAllowance allowed = budget.AllowedDrops, deferred = budget.DeferredDrops;
+        private readonly AITarget? pursuit = (request.Shape.Actor?.AIController as EnemyAIController)?.SelectedAiTarget;
+        private double retryAfter;
+
+        // A moving goal or terrain can invalidate every slice. Delay only a
+        // replacement frontier, never a queue that actually made progress.
+        // Restore still checks the full request and the complete snapshot.
+        internal void NoteReplacement(SuspendedSearch prior)
+        {
+            if (request.Shape.Actor?.AIController is EnemyAIController &&
+                Buffers != prior.Buffers && pursuit == prior.pursuit)
+            { retryAfter = Timing.TotalTime + 0.25; }
+        }
+
+        internal bool Waiting(Character actor) =>
+            Timing.TotalTime < retryAfter && actor.AIController is EnemyAIController ai &&
+            ai.SelectedAiTarget == pursuit && actor.Submarine == request.Host &&
+            revision == NavigationWorld.Instance.QueryRevision && breaches == NavigationWorld.Instance.BreachRevision &&
+            permissions == NavigationWorld.Instance.DoorRevision(actor);
 
         internal bool Restore(SteeringRequest next, Vector2 from, QueryPolicy policy)
         {
             var world = NavigationWorld.Instance;
-            if (Tick >= SimulationTime.Ticks || next != request || revision != world.QueryRevision ||
+            if (Tick >= SimulationTime.Ticks || revision != world.QueryRevision ||
                 breaches != world.BreachRevision || permissions != world.DoorRevision(next.Shape.Actor)) { return false; }
+            if (next.Shape.Actor?.AIController is EnemyAIController ai && ai.SelectedAiTarget != pursuit) { return false; }
+            if (next != request)
+            {
+                // Only absorb sub-pixel jitter. Keep costs and stored nodes
+                // anchored to the original endpoint, not a drifting goal.
+                if (Wall != null || pursuit == null || next with { Goal = request.Goal } != request ||
+                    Vector2.DistanceSquared(next.Goal,request.Goal) > 0.005f * 0.005f ||
+                    Target.Face.Region.Key.Hull is not { } room || room.Submarine != next.Host) { return false; }
+                var end = ConvertUnits.ToDisplayUnits(next.Goal) + room.Submarine.Position;
+                var current = Endpoint(end,next.Shape,null,policy,false,next.Visibility,preferred:next.Host);
+                var stored = Target.Point + Source.Face.Region.Offset - offset;
+                if (current.Face != Target.Face || Vector2.DistanceSquared(current.Point,stored) > 1 ||
+                    Target.Face.Region.Blocked(stored,current.Point,next.Shape,Target.Face.Mode) ||
+                    next.Visibility && !Visible(end,stored,Target.Face.Region)) { return false; }
+            }
             var delta = Source.Face.Region.Offset - offset;
             if (!Buffers.Current(delta) || !Source.Face.Allows(next.Shape) || !Target.Face.Allows(next.Shape)) { return false; }
             if (Wall != null)
@@ -83,7 +116,8 @@ internal static partial class Navigator
     {
         if (!suspended.TryGetValue(previous,out var search)) { return false; }
         manager.findPathTimer = Math.Max(0,manager.findPathTimer);
-        if (search.Tick == SimulationTime.Ticks || !FrameBudget.CanSeek(manager,previous)) { return true; }
+        if (search.Tick == SimulationTime.Ticks || search.Waiting(manager.character) ||
+            !FrameBudget.CanSeek(manager,previous)) { return true; }
         FrameBudget.Serving(manager);
         var actor = manager.character;
         var finder = manager.PathFinder;
@@ -92,6 +126,7 @@ internal static partial class Navigator
         var path = Find(finder,actor.SimPosition,goal,actor.Submarine,width,start,end,filter,outside,
             actor.CurrentHull,visible,"Continue search",currentStairs:actor.AnimController.Stairs,
             currentPath:previous,allowSegments:true);
+        if (suspended.TryGetValue(path,out var pending)) { pending.NoteReplacement(search); }
         // Preserve only the common, already traversed prefix. Different branches
         // can have the same length but require different doors or ladders.
         int skip = 0;

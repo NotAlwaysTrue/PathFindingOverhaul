@@ -24,6 +24,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal ObstacleTool? ApproachTool { get; set; }
     internal bool IsApproach => blockedDoor != null || BlockedWall != null || BlockedExterior != null;
     internal bool HasContinuation { get; init; }
+    internal Gap? TurnGap { get; init; }
     // SteeringPath.Cost also includes the accumulated heuristic for vanilla path switching.
     internal float TravelCost { get; init; } = float.PositiveInfinity;
     internal int RegionCount => regions.Length;
@@ -394,6 +395,7 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
     internal bool Valid(SteeringPath path)
     {
         using var timing = new SimulationTime.Section();
+        if (TurnGap != null && (TurnGap.Removed || !PetNavigation.SafeDrop(TurnGap,shape.Actor!))) { return false; }
         if (BrokenFooting(path)) { return false; }
         if (footing != null)
         {
@@ -406,8 +408,17 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
         if (blockedDoor?.Item.Removed == true || blockedDoor?.CanBeTraversed == true) { return false; }
         if (BlockedWall is { } wall && !wall.Intact) { return false; }
         if (BlockedExterior is { } ice && !ice.Intact) { return false; }
-        if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor &&
-            AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
+        if (shape.StandingOffset > 0 && shape.Actor is { AnimController.CanWalk: true } actor)
+        {
+            if (shape.StableGait && actor.AIController is EnemyAIController ai)
+            {
+                var live = AgentShape.ForCharacter(ai,ai.MinGapSize,planGaits:true);
+                if (!live.StableGait || live.StandingOffset != shape.StandingOffset ||
+                    live.GroundedHalfSize.X > shape.GroundedHalfSize.X ||
+                    live.GroundedHalfSize.Y > shape.GroundedHalfSize.Y) { return false; }
+            }
+            else if (AgentShape.StandingHeight(actor.AnimController) != shape.StandingOffset) { return false; }
+        }
         // A fall or a change of control can put the walker on another deck.
         // A detour back to the old node doesn't make that node a direct step.
         // Discard before a reachability flood consumes the next seek's budget.
@@ -458,7 +469,8 @@ internal sealed class RouteRecord(AgentShape shape, Region[] regions, Gap[] gaps
                 { ai.PathSteering.checkDoorsTimer = 0; }
             }
             else if (n.ConnectedGap is Gap g && gates != null && gates.TryGetValue(g,out var gate) &&
-                (!NavigationWorld.Usable(g,0,shape) || DoorState(g) != gate.State ||
+                (shape.PetDrop && !g.IsHorizontal && !PetNavigation.SafeDrop(g,shape.Actor!) ||
+                !NavigationWorld.Usable(g,0,shape) || DoorState(g) != gate.State ||
                 !g.IsRoomToRoom && Vector2.DistanceSquared(g.Position,gate.Location) > 32*32)) { return false; }
             if (i > 0 && n.ConnectedGap is { ConnectedWall.Submarine: Submarine wallFrame } opening &&
                 path.Nodes[i - 1] is WayPoint approach && approach.ConnectedGap == opening &&
